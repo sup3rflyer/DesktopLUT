@@ -206,11 +206,16 @@ every injected state is lost.
 - On Windows 11 25H2, keep the `OverlaysEnabled` inline patch that returns TRUE when independent flip was disabled.
   Leaving it original lets full-screen windows bypass composition (the LUT silently stops on maximize) while
   PresentMon still reports "Composed: Flip".
-- Hook levels for bisecting: `DesktopLUT_HookLevel.flag` in `%SYSTEMROOT%\Temp` (a digit, 0 = nothing hooked … 5 =
-  everything; without the file the level is 4; letters after the digit pick individual patches). The DLL runs as
-  `Window Manager\DWM-1`, so the file needs Everyone read.
+- Hook levels for bisecting: `DesktopLUT_HookLevel.flag` in `%ProgramData%\DesktopLUT` (a digit, 0 = nothing hooked …
+  5 = everything; without the file the level is 4; letters after the digit pick individual patches). Only an
+  administrator can create it there; it inherits the folder's ACEs, so `dwm.exe` (`Window Manager\DWM-<n>`) can read
+  it without any `icacls`.
 - Checking a hook change: GDI screen capture never shows the hook's output. Judge by eye (a LUT that swaps R and G is
-  the quick test) or with a meter. The DLL logs to `%SYSTEMROOT%\Temp\DesktopLUT_dwmhook.log`.
+  the quick test) or with a meter. The DLL logs to `%ProgramData%\DesktopLUT\hook\DesktopLUT_dwmhook.log`.
+- The hook folder `%ProgramData%\DesktopLUT` (`src/dwm_hook_staging.*`, `shared/dwm_hook_paths.h`,
+  `shared/dwm_hook_security.h`): made by the elevated host with a protected DACL, checked before every use, refused
+  (never repaired) when it is not as DesktopLUT makes it. Never stage hook files anywhere else and never give a hook
+  file or object a NULL DACL; grant `dwm.exe` through the Window Manager group `S-1-5-90-0`, never `DWM-1`.
 - Pacing problems under hardware-accelerated GPU scheduling (HAGS) with DWM composing a heavy window happen with the
   DLL inert too. They are not a hook defect.
 - While injected, the hook keeps every window on every display composed (no independent flip, no multiplane

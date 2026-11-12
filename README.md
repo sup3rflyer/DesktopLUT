@@ -53,8 +53,8 @@ The profile tells HDR games and apps the same peak brightness Windows reported b
 
 - **Color profiles.** `DesktopLUT_*.icm` files in `C:\Windows\System32\spool\drivers\color`, set as your displays' profiles (for your user account). They stay active after DesktopLUT exits: that is how the MHC layer works without it running.
 - **Run at startup.** If you turn it on, a scheduled task named `DesktopLUT` starts DesktopLUT at sign-in with administrator rights, without the prompt.
-- **DWM hook mode.** `DwmHook.dll` is copied to `C:\Windows\Temp` and loaded into `dwm.exe`, the Windows compositor, while DesktopLUT runs. It is unloaded when DesktopLUT exits.
-- **`C:\Windows\Temp`.** The hook's log (`DesktopLUT_dwmhook.log`, up to 20 MB) and a few small `DesktopLUT_*` files.
+- **DWM hook mode.** `DwmHook.dll` is copied to `C:\ProgramData\DesktopLUT` and loaded into `dwm.exe`, the Windows compositor, while DesktopLUT runs. It is unloaded when DesktopLUT exits. Only administrators can change that folder; `dwm.exe` can read it and write only to its `hook` subfolder. If someone else made a folder of that name first, DesktopLUT does not use it: it says so and uses overlay mode.
+- **`C:\ProgramData\DesktopLUT`.** It stays when DesktopLUT exits: the staged `DwmHook.dll` and, in `hook`, the hook's log (`DesktopLUT_dwmhook.log`, up to 20 MB) and a few small `DesktopLUT_*` files. Versions up to 3.0.0 kept these in `C:\Windows\Temp`; DesktopLUT deletes them there the first time it loads or unloads the hook.
 - **The HDR peak Windows reports.** With the Windows tone map on Auto or Bypass, Windows is told the display peaks at 10000 nits.
 - **Its own folder.** `DesktopLUT.ini` (all settings: DesktopLUT keeps none in the registry), crash dumps and logs.
 
@@ -71,7 +71,7 @@ Settings → ABOUT → **REMOVE EVERYTHING…** lists what goes and what stays, 
 1. stops DesktopLUT's processing and unloads the DWM hook from `dwm.exe`,
 2. sets the HDR peak Windows reports back to the panel's, where DesktopLUT had changed it,
 3. takes DesktopLUT's profiles off every connected display and deletes them (your own profiles stay),
-4. deletes the startup task and DesktopLUT's files in `C:\Windows\Temp`,
+4. deletes the startup task, DesktopLUT's files in `C:\Windows\Temp` (older versions) and the `C:\ProgramData\DesktopLUT` folder (only if DesktopLUT made it),
 5. and exits.
 
 Then delete the DesktopLUT folder. Each display is left with what Windows uses without DesktopLUT: your own profile if you associated one, otherwise none.
