@@ -13,10 +13,13 @@
 //   DesktopLUT_ profile taken out of both association lists (SDR and Advanced Color), after an identity profile of
 //   ours was made the default so the hardware LUT ends neutral (Windows keeps the LAST associated MHC2 transform); the
 //   Calibration Loader run, so Windows applies whatever default is left (the user's own, or none); the DesktopLUT_*.icm
-//   files deleted from the colour directory; the logon task and the old Run-key entry deleted; DesktopLUT's files in
-//   %SystemRoot%\Temp (and DesktopLUT_*.icm in %TEMP%) deleted.
+//   files deleted from the colour directory; the logon task and the old Run-key entry deleted; what older versions
+//   left in %SystemRoot%\Temp (and DesktopLUT_*.icm in %TEMP%) deleted; the hook folder (%ProgramData%\DesktopLUT:
+//   the staged DLL, the hook's log, routing and tune files) deleted, only when it is the folder DesktopLUT made
+//   (dwm_hook_staging.h: owned by Administrators / SYSTEM with exactly our access list), every entry by handle.
 // Never touched: anything whose name is outside the DesktopLUT_ namespace (the staged DwmHook.dll excepted, and only
-// after the snapshot proved it is ours), the user's own profiles and their order, DesktopLUT's own folder.
+// after the snapshot proved it is ours), a %ProgramData%\DesktopLUT that DesktopLUT did not make, the user's own
+// profiles and their order, DesktopLUT's own folder.
 
 #include <functional>
 #include <string>
@@ -45,6 +48,8 @@ struct State {
     bool startupTask = false;                // the "DesktopLUT" logon task exists
     bool runKey = false;                     // the pre-task HKCU Run entry exists
     std::vector<std::wstring> tempFiles;     // full paths (files, and our directories) to delete
+    std::wstring hookFolder;                 // %ProgramData%\DesktopLUT when it exists ("" = absent)
+    bool hookFolderOurs = false;             // ... and it is the folder DesktopLUT makes (else it is left alone)
 };
 
 enum class StepKind {
@@ -56,6 +61,7 @@ enum class StepKind {
     DeleteProfiles,     // DesktopLUT_*.icm in the colour directory
     DeleteStartup,      // the logon task and the Run-key entry
     DeleteTemp,         // our files in %SystemRoot%\Temp and %TEMP%
+    DeleteHookFolder,   // %ProgramData%\DesktopLUT, when it is ours
 };
 
 struct Step {
@@ -116,6 +122,9 @@ public:
     virtual int DeleteStartup(std::wstring& err) = 0;
     virtual std::vector<std::wstring> TempFiles() = 0;
     virtual bool DeleteTempPath(const std::wstring& path) = 0;
+    // The hook folder, checked again at call time (never one DesktopLUT did not make). 1 = deleted, 0 = absent,
+    // -1 = failed or refused (err set).
+    virtual int DeleteHookFolder(std::wstring& err) = 0;
 };
 
 // Runs every step in order; a failed step never stops the later ones. `progress(i)` before step i (may be empty).

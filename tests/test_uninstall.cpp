@@ -114,6 +114,17 @@ struct FakeSystem : uninst::System {
         task = runKey = false;
         return 1;
     }
+    std::wstring hookFolder;            // the hook folder that exists ("" = none)
+    bool hookFolderOurs = true;         // made by DesktopLUT (else the system half refuses it)
+    bool hookFolderLocked = false;      // a dwm.exe still maps the DLL in it
+    int DeleteHookFolder(std::wstring& err) override {
+        log.push_back("delhookfolder");
+        if (hookFolder.empty()) return 0;
+        if (!hookFolderOurs) { err = L"Left alone: it is owned by S-1-5-21-1-2-3-1001"; return -1; }
+        if (hookFolderLocked) { err = L"Not deleted (error 5)"; return -1; }
+        hookFolder.clear();
+        return 1;
+    }
     std::vector<std::wstring> TempFiles() override { return tempFiles; }
     bool DeleteTempPath(const std::wstring& path) override {
         if (!uninst::IsOurTempPath(path)) violations.push_back("delete temp " + N(path));
@@ -177,6 +188,8 @@ void MakePc(State& s, FakeSystem& sys) {
                      L"DesktopLUT_Mon2_HDR_P0_400.icm", L"DesktopLUT_Display0_SDR_Identity.icm" };
     s.profileFiles.assign(sys.colorFiles.begin(), sys.colorFiles.end());
     s.tempFiles = sys.tempFiles;
+    sys.hookFolder = s.hookFolder = L"C:\\ProgramData\\DesktopLUT";
+    s.hookFolderOurs = sys.hookFolderOurs = true;
 }
 
 int IndexOf(const Plan& p, StepKind k, int display = -1) {
@@ -195,7 +208,7 @@ TEST_CASE("uninstall: unarmed (the test exe), the real half refuses and touches 
     FakeSystem sys;
     MakePc(s, sys);   // a non-empty plan: every kind of step
     const Plan p = uninst::BuildPlan(s);
-    REQUIRE(p.steps.size() == 9);
+    REQUIRE(p.steps.size() == 10);
     const uninst::Result r = uninst::RunInApp(p, s);
     CHECK(r.anyFailed);
     REQUIRE(r.steps.size() == p.steps.size());
@@ -246,7 +259,7 @@ TEST_CASE("uninstall: the plan, from a PC with two connected displays and one th
               peak = IndexOf(p, StepKind::ReportedPeak), pa = IndexOf(p, StepKind::DisplayProfiles, 0),
               benq = IndexOf(p, StepKind::DisplayProfiles, 1), loader = IndexOf(p, StepKind::ReloadCalibration),
               files = IndexOf(p, StepKind::DeleteProfiles), task = IndexOf(p, StepKind::DeleteStartup),
-              temp = IndexOf(p, StepKind::DeleteTemp);
+              temp = IndexOf(p, StepKind::DeleteTemp), hookFolder = IndexOf(p, StepKind::DeleteHookFolder);
     CHECK(stop == 0);
     CHECK(hook == 1);
     CHECK(peak == 2);
@@ -256,7 +269,8 @@ TEST_CASE("uninstall: the plan, from a PC with two connected displays and one th
     CHECK(files > loader);
     CHECK(task > files);
     CHECK(temp > task);
-    CHECK(p.steps.size() == 9);
+    CHECK(hookFolder > temp);   // last: long after the DLL was unloaded (step 1)
+    CHECK(p.steps.size() == 10);
     CHECK(IndexOf(p, StepKind::DisplayProfiles, 2) < 0);   // not connected: nothing to ask Windows
     CHECK(p.steps[(size_t)stop].detail == "Stop");
     CHECK(p.steps[(size_t)hook].detail == "Unload from dwm.exe");
@@ -266,6 +280,8 @@ TEST_CASE("uninstall: the plan, from a PC with two connected displays and one th
     CHECK(p.steps[(size_t)files].detail == "6 files in the colour directory");
     CHECK(p.steps[(size_t)task].detail == "Delete");
     CHECK(p.steps[(size_t)temp].detail == "4 files");
+    CHECK(p.steps[(size_t)hookFolder].label == "HOOK FOLDER");
+    CHECK(p.steps[(size_t)hookFolder].detail == "Delete C:\\ProgramData\\DesktopLUT");
 
     // What stays: the folder, and the display that is not connected (its associations cannot be reached).
     REQUIRE(p.stays.size() == 2);
@@ -282,6 +298,7 @@ TEST_CASE("uninstall: the plan, from a PC with two connected displays and one th
     CHECK(e.steps[1].detail == "Not loaded");
     CHECK(e.steps[(size_t)IndexOf(e, StepKind::DeleteProfiles)].detail == "None");
     CHECK(e.steps[(size_t)IndexOf(e, StepKind::DeleteStartup)].detail == "None");
+    CHECK(e.steps[(size_t)IndexOf(e, StepKind::DeleteHookFolder)].detail == "None");
     CHECK(e.stays.size() == 1);
 }
 
@@ -338,6 +355,9 @@ TEST_CASE("uninstall: the run takes every association and file of ours, leaves t
     CHECK(sys.At("loader") < sys.At("del DesktopLUT_Mon0_SDR_P0_100.icm"));
     CHECK(sys.At("del DesktopLUT_Mon0_SDR_P0_100.icm") < sys.At("task"));
     CHECK(sys.At("task") < sys.At("deltemp C:\\Windows\\Temp\\DwmHook.dll"));
+    CHECK(sys.At("unload") < sys.At("delhookfolder"));
+    CHECK(sys.At("deltemp C:\\Windows\\Temp\\DwmHook.dll") < sys.At("delhookfolder"));
+    CHECK(sys.hookFolder.empty());
     CHECK(sys.At("peak " + N(kLg)) == (size_t)-1);   // not connected: never asked
 
     // Files: every DesktopLUT_*.icm, the identities made on the way and the absent display's included.
@@ -482,4 +502,40 @@ TEST_CASE("uninstall: a PC in SDR only, nothing running, nothing to unload") {
     CHECK(sys.displays[kBenq].lists[0].empty());
     CHECK(sys.displays[kBenq].defaults[0].empty());
     CHECK(sys.colorFiles.empty());
+}
+
+TEST_CASE("uninstall: the hook folder goes only when DesktopLUT made it, and a refusal is reported") {
+    {
+        State s;
+        FakeSystem sys;
+        MakePc(s, sys);
+        s.hookFolderOurs = sys.hookFolderOurs = false;   // someone else's %ProgramData%\DesktopLUT
+        const Plan p = uninst::BuildPlan(s);
+        const int i = IndexOf(p, StepKind::DeleteHookFolder);
+        REQUIRE(i >= 0);
+        CHECK(p.steps[(size_t)i].detail == "Not made by DesktopLUT: left alone");
+        const uninst::Result r = uninst::Execute(p, s, sys);
+        CHECK(r.steps[(size_t)i].outcome == Outcome::Failed);
+        CHECK(r.steps[(size_t)i].note.find("Left alone") == 0);
+        CHECK(sys.hookFolder == L"C:\\ProgramData\\DesktopLUT");   // still there
+        CHECK(r.steps[(size_t)IndexOf(p, StepKind::DeleteTemp)].outcome == Outcome::Done);   // the rest ran
+    }
+    {
+        State s;
+        FakeSystem sys;
+        MakePc(s, sys);
+        sys.hookFolderLocked = true;   // the unload failed and dwm.exe still maps the DLL
+        const Plan p = uninst::BuildPlan(s);
+        const uninst::Result r = uninst::Execute(p, s, sys);
+        const uninst::StepResult& hf = r.steps[(size_t)IndexOf(p, StepKind::DeleteHookFolder)];
+        CHECK(hf.outcome == Outcome::Failed);
+        CHECK(hf.note == "Not deleted (error 5)");
+    }
+    {
+        State s;   // nothing there
+        FakeSystem sys;
+        const Plan p = uninst::BuildPlan(s);
+        const uninst::Result r = uninst::Execute(p, s, sys);
+        CHECK(r.steps[(size_t)IndexOf(p, StepKind::DeleteHookFolder)].outcome == Outcome::Nothing);
+    }
 }

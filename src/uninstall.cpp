@@ -162,6 +162,10 @@ Plan BuildPlan(const State& s) {
     for (const std::wstring& t : s.tempFiles) if (IsOurTempPath(t)) temp++;
     p.steps.push_back({ StepKind::DeleteTemp, -1, "TEMP FILES",
                         temp ? Count(temp, "file", "files") : std::string("None") });
+    p.steps.push_back({ StepKind::DeleteHookFolder, -1, "HOOK FOLDER",
+                        s.hookFolder.empty() ? std::string("None")
+                        : s.hookFolderOurs ? "Delete " + Narrow(s.hookFolder)
+                                           : "Not made by DesktopLUT: left alone" });
 
     p.stays.push_back({ "FOLDER", "Exe, DLL, INI and your files. Delete it yourself." });
     for (const Display& d : s.displays) {
@@ -266,6 +270,13 @@ Result Execute(const Plan& plan, const State& state, System& sys, const std::fun
                 else failed++;
             }
             r = FilesResult(deleted, failed, 0, refused);
+            break;
+        }
+        case StepKind::DeleteHookFolder: {
+            std::wstring err;
+            const int v = sys.DeleteHookFolder(err);
+            r.outcome = v > 0 ? Outcome::Done : v == 0 ? Outcome::Nothing : Outcome::Failed;
+            r.note = v > 0 ? "Deleted" : v == 0 ? "None" : (err.empty() ? std::string("Failed") : Narrow(err));
             break;
         }
         }

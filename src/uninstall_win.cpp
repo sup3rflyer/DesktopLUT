@@ -5,6 +5,7 @@
 #include "uninstall_win.h"
 
 #include "displayconfig.h"
+#include "dwm_hook_staging.h"   // the hook folder, the old %SystemRoot%\Temp names, by-handle deletes
 #include "dwm_inject.h"
 #include "globals.h"
 #include "gui.h"
@@ -45,14 +46,8 @@ std::wstring SystemColorDir() {
     return std::wstring(sysDir) + L"\\spool\\drivers\\color\\";
 }
 
-std::wstring Expand(const wchar_t* src) {
-    wchar_t buf[MAX_PATH] = {};
-    const DWORD n = ExpandEnvironmentStringsW(src, buf, MAX_PATH);
-    return (n == 0 || n > MAX_PATH) ? std::wstring() : std::wstring(buf);
-}
-
-std::wstring SystemTempDir() {   // %SystemRoot%\Temp\ (the hook's staging, its log, routing and tune files)
-    std::wstring d = Expand(L"%SystemRoot%\\Temp\\");
+std::wstring SystemTempDir() {   // %SystemRoot%\Temp\ (up to 3.0.0: the hook's staging, its log, routing and tune files)
+    std::wstring d = SystemTempFolder();
     return d.size() > 6 ? d : std::wstring();   // never a bare "\Temp\"
 }
 
@@ -86,43 +81,28 @@ std::vector<std::wstring> List(const std::wstring& dir, const wchar_t* pattern, 
     return out;
 }
 
-// The staged DLL in %SystemRoot%\Temp is called DwmHook.dll, outside the DesktopLUT_ namespace: it is ours only when
-// it carries the names our DLL alone uses (its heartbeat event, its log file).
-bool StagedDllIsOurs(const std::wstring& path) {
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER size = {};
-    std::vector<char> data;
-    if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart < 64ll * 1024 * 1024) {
-        data.resize((size_t)size.QuadPart);
-        DWORD got = 0;
-        if (!ReadFile(f, data.data(), (DWORD)data.size(), &got, nullptr)) got = 0;
-        data.resize(got);
-    }
-    CloseHandle(f);
-    const wchar_t* wide = L"Global\\DesktopLUT_DwmHook_Active";
-    const char* wideBytes = reinterpret_cast<const char*>(wide);
-    const size_t wideLen = wcslen(wide) * sizeof(wchar_t);
-    const char* narrow = "DesktopLUT_dwmhook.log";
-    return std::search(data.begin(), data.end(), wideBytes, wideBytes + wideLen) != data.end() ||
-           std::search(data.begin(), data.end(), narrow, narrow + strlen(narrow)) != data.end();
+// Deletes a file, or a directory with everything in it. Never follows a link out of it: a reparse point is removed
+// itself, not what it points at. By handle all the way down (dwm_hook_staging.h DeleteTreeByPath): each level is
+// opened relative to its parent's handle, so a directory swapped for a junction after it was listed is still never
+// entered (the old path-based walk checked for a reparse point, then descended by path: a race in a folder every
+// user can write, such as %SystemRoot%\Temp). Missing already = done.
+bool DeleteTree(const std::wstring& path) {
+    const DWORD e = DeleteTreeByPath(path);
+    return e == 0 || e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
 }
 
-// Deletes a file, or a directory with everything in it. Never follows a link out of it: a reparse point is removed
-// itself, not what it points at. Missing already = done.
-bool DeleteTree(const std::wstring& path) {
-    const DWORD attr = GetFileAttributesW(path.c_str());
-    if (attr == INVALID_FILE_ATTRIBUTES) {
-        const DWORD e = GetLastError();
-        return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
-    }
-    if (attr & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(path.c_str(), attr & ~FILE_ATTRIBUTE_READONLY);
-    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) return DeleteFileW(path.c_str()) != 0;
-    if (!(attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        for (const std::wstring& n : List(path + L"\\", L"*", true, true)) DeleteTree(path + L"\\" + n);
-    }
-    return RemoveDirectoryW(path.c_str()) != 0;
+// The hook folder (%ProgramData%\DesktopLUT): "" when absent; *ours = it is the folder DesktopLUT makes.
+std::wstring HookFolderState(bool* ours) {
+    *ours = false;
+    const HookFolderLayout layout = HookFolderLayoutUnder(ProgramDataFolder());
+    if (layout.root.empty()) return {};
+    HookDir parent, root;
+    if (OpenPlainDirectory(layout.parent, parent)) return {};
+    const std::wstring why = OpenHookFolderAt(parent.get(), DWM_HOOK_DIR_NAME_W, DwmHookFolderKind::ReadOnlyForDwm,
+                                              HookFolderPolicy::Product(), /*create=*/false, root);
+    if (why == L"not found") return {};
+    *ours = why.empty();
+    return layout.root;
 }
 
 // What the settings record for one display: its profile, every cached variant, the refresh-trim stash, a live
@@ -151,7 +131,7 @@ std::wstring DisplayNameOf(const MonitorSettings* ms, const std::wstring& fallba
 State Collect(const std::vector<MonitorSettings>& saved, bool inApp) {
     State s;
     s.engineRunning = inApp && g_gui.isRunning;
-    s.hookResident = IsDwmHookActive();
+    s.hookResident = DwmHookMayBeResident();   // also a DLL this process loaded that went inert (no heartbeat)
 
     std::vector<DisplayInfo> live;
     EnumerateDisplaysForMaxTml(live);
@@ -203,6 +183,7 @@ State Collect(const std::vector<MonitorSettings>& saved, bool inApp) {
     for (const std::wstring& n : List(SystemColorDir(), L"DesktopLUT_*.icm", true, false))
         if (IsOurProfileName(n)) s.profileFiles.push_back(n);
     StartupEntriesPresent(s.startupTask, s.runKey);
+    s.hookFolder = HookFolderState(&s.hookFolderOurs);
     return s;
 }
 
@@ -224,14 +205,14 @@ public:
     int UnloadHook(std::wstring& err) override {
         // Always: a DLL a crashed run left in dwm.exe is found by its module name, in every dwm.exe. Also deletes the
         // staged DLL and closes the shared memory (dwm_inject.cpp).
-        const bool was = IsDwmHookActive();
+        const bool was = DwmHookMayBeResident();
         err = UninjectDwmHook(false);
         if (!err.empty()) return -1;
         return was ? 1 : 0;
     }
 
     // (A DLL that refused to unload has closed its heartbeat: the ejection's own verdict counts too.)
-    bool HookResident() override { return IsDwmHookActive() || DwmHookLeftLoaded(); }
+    bool HookResident() override { return DwmHookMayBeResident() || DwmHookLeftLoaded(); }
 
     int RestoreReportedPeak(const Display& d) override {
         DisplayInfo di;
@@ -294,14 +275,32 @@ public:
 
     bool DeleteTempPath(const std::wstring& path) override { return IsOurTempPath(path) && DeleteTree(path); }
 
+    int DeleteHookFolder(std::wstring& err) override {
+        // Checked again now (the snapshot is a snapshot): only the folder DesktopLUT makes, then deleted by handle.
+        // The UnloadHook step ran first: a DwmHook.dll a dwm.exe still maps cannot be deleted, and that fails here.
+        const HookFolderLayout layout = HookFolderLayoutUnder(ProgramDataFolder());
+        if (layout.root.empty()) return 0;
+        HookDir parent, root;
+        if (OpenPlainDirectory(layout.parent, parent)) return 0;
+        const std::wstring why = OpenHookFolderAt(parent.get(), DWM_HOOK_DIR_NAME_W, DwmHookFolderKind::ReadOnlyForDwm,
+                                                  HookFolderPolicy::Product(), /*create=*/false, root);
+        if (why == L"not found") return 0;
+        if (!why.empty()) {
+            err = L"Left alone: " + why;
+            return -1;
+        }
+        root.Close();   // held without delete sharing while checked; nobody but an administrator can replace it now
+        const DWORD e = DeleteChildAt(parent.get(), DWM_HOOK_DIR_NAME_W);
+        if (e == 0 || e == ERROR_FILE_NOT_FOUND) return e == 0 ? 1 : 0;
+        err = L"Not deleted (error " + std::to_wstring(e) + L"; is DwmHook.dll still loaded?)";
+        return -1;
+    }
+
     static std::vector<std::wstring> CollectTempFiles() {
         std::vector<std::wstring> out;
         const std::wstring sys = SystemTempDir();
-        if (!sys.empty()) {
-            for (const std::wstring& n : List(sys, L"DesktopLUT_*", true, true)) out.push_back(sys + n);
-            const std::wstring dll = sys + L"DwmHook.dll";
-            if (GetFileAttributesW(dll.c_str()) != INVALID_FILE_ATTRIBUTES && StagedDllIsOurs(dll)) out.push_back(dll);
-        }
+        if (!sys.empty())
+            for (const std::wstring& p : LegacyHookTempEntries(sys)) out.push_back(p);   // DesktopLUT_*, our DwmHook.dll
         const std::wstring user = UserTempDir();
         if (!user.empty() && !EqualsI(user, sys))
             for (const std::wstring& n : List(user, L"DesktopLUT_*.icm", true, false)) out.push_back(user + n);

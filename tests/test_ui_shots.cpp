@@ -1013,6 +1013,8 @@ TEST_CASE("ui shots: every theme, page and scale renders offscreen (DLUT_UI_SHOT
                     for (int k = 0; k < 23; k++) st.profileFiles.push_back(L"DesktopLUT_Mon0_HDR_P" + std::to_wstring(k) + L"_9.icm");
                     st.tempFiles = { L"C:\\Windows\\Temp\\DwmHook.dll", L"C:\\Windows\\Temp\\DesktopLUT_dwmhook.log",
                                      L"C:\\Windows\\Temp\\DesktopLUT_hook_routing_1234.dat" };
+                    st.hookFolder = L"C:\\ProgramData\\DesktopLUT";
+                    st.hookFolderOurs = true;
                     vs.uninstall.plan = uninst::BuildPlan(st);
                     vs.uninstall.phase = ui::UninstallView::Phase::Plan;
                     if (shot.variant == 41) {
