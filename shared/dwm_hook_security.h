@@ -178,7 +178,8 @@ enum class DwmHookObjectKind {
     SectionShared,               // FaldStatus, MhcPreview, FaldPanel_<pid>_<gen>: the DLL maps read + write
     HostAliveMutex,              // Global\DesktopLUT_DwmHook_HostAlive_<pid>: only the DLL waits on it
     EventDllSignals,             // Local\..._FaldSettle/Content/Prime: the host waits, the DLL only SetEvents
-    EventDllOwns,                // Global\DesktopLUT_DwmHook_Active, ..._FaldPanelLive: the DLL creates, the host opens
+    EventDllOwns,                // Global\DesktopLUT_DwmHook_Active, ..._FaldPanelLive, UnloadBusy: the DLL creates, the host observes
+    EventDllOwnsHostSignals,     // Global\DesktopLUT_DwmHook_Unload_<pid>: the DLL creates & waits, the host signals
 };
 
 inline int DwmHookObjectAces(DwmHookObjectKind kind, DwmHookAceSpec* out)
@@ -211,6 +212,12 @@ inline int DwmHookObjectAces(DwmHookObjectKind kind, DwmHookAceSpec* out)
         out[n++] = { DwmHookSidSystem(), kDwmHookEventFull, 0 };
         out[n++] = { DwmHookSidWindowManagers(), kDwmHookEventFull, 0 };
         out[n++] = { DwmHookSidAdministrators(), kDwmHookEventObserve, 0 };
+        break;
+    case DwmHookObjectKind::EventDllOwnsHostSignals:
+        // Unload request event: the DLL creates and waits on it; the elevated host opens and SetEvents it.
+        out[n++] = { DwmHookSidSystem(), kDwmHookEventFull, 0 };
+        out[n++] = { DwmHookSidWindowManagers(), kDwmHookEventFull, 0 };
+        out[n++] = { DwmHookSidAdministrators(), EVENT_MODIFY_STATE | SYNCHRONIZE | READ_CONTROL, 0 };
         break;
     }
     return n;

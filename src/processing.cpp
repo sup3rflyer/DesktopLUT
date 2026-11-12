@@ -1328,9 +1328,10 @@ static void StartProcessingImpl() {
                 // takes it from the posted message once the transition is over (gui.cpp WM_DWMHOOK_START_FAILED),
                 // and the user hears about it there: the notice and the Events entry carry this error.
                 g_dwmHookStartError = err;
-                // wParam 1: the pre-flight refused (dwmcore_scan.h) — a retry would refuse again: fall back at once.
-                const WPARAM preflightRefused = DwmHookPreflightCheck().ok ? 0 : 1;
-                if (g_gui.hwndMain) PostMessage(g_gui.hwndMain, WM_DWMHOOK_START_FAILED, preflightRefused, 0);
+                // wParam 1: the pre-flight refused (dwmcore_scan.h), or the hook folder could not be secured
+                // (dwm_hook_staging.h) — a retry would refuse again: fall back at once.
+                const WPARAM noRetry = (!DwmHookPreflightCheck().ok || DwmHookStagingRefused()) ? 1 : 0;
+                if (g_gui.hwndMain) PostMessage(g_gui.hwndMain, WM_DWMHOOK_START_FAILED, noRetry, 0);
                 return;
             }
         }

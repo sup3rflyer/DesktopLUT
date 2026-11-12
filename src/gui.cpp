@@ -908,8 +908,9 @@ static void HookUnusableFallBackToOverlay(const std::wstring& why) {
 // README promised the overlay as the fall-back. Now: one retry after a short wait (a dwm.exe restarting at that
 // moment), then the watchdog's fall-back. Not during a calibration run or a live edit: no engine change under it, the
 // error is reported as before. GUI thread.
-// noRetry: the pre-flight refused (the on-disk dwmcore lacks the hook's anchor patterns: dwmcore_scan.h); dwm.exe was
-// never touched and a retry would refuse again.
+// noRetry: the pre-flight refused (the on-disk dwmcore lacks the hook's anchor patterns: dwmcore_scan.h), or the hook
+// folder could not be secured (dwm_hook_staging.h: it exists and is not as DesktopLUT makes it); dwm.exe was never
+// touched and a retry would refuse again.
 static void HandleDwmHookStartFailed(HWND hwnd, bool noRetry) {
     const std::wstring err = g_dwmHookStartError;
     if (!g_dwmHookMode.load() || g_gui.isRunning) return;   // the engine was switched, or a later start got through
@@ -920,7 +921,7 @@ static void HandleDwmHookStartFailed(HWND hwnd, bool noRetry) {
         return;
     }
     if (noRetry) {
-        std::wcout << L"[DWM Hook] Pre-flight refused: falling back to the overlay" << std::endl;
+        std::wcout << L"[DWM Hook] Pre-flight or hook folder refused: falling back to the overlay" << std::endl;
         g_dwmHookStability.OnGiveUp();
         HookUnusableFallBackToOverlay(err);
         return;

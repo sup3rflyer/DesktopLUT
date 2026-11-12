@@ -411,11 +411,12 @@ static const char* RoutingFilePath() {
 #ifdef DLUT_HOOK_TESTING   // the hook's sources compiled into the test exe: never the real hook's folder
 		char pattern[MAX_PATH] = {0};
 		snprintf(pattern, sizeof(pattern), "%%TEMP%%\\DesktopLUT_hook_routing_test_%lu.dat", (unsigned long)GetCurrentProcessId());
-#else
-		char pattern[MAX_PATH] = {0};
-		snprintf(pattern, sizeof(pattern), DWM_HOOK_ROUTING_FILE_FMT_A, (unsigned long)GetCurrentProcessId());
-#endif
 		ExpandEnvironmentStringsA(pattern, path, sizeof(path));
+#else
+		char name[64] = {0};   // hook\DesktopLUT_hook_routing_<pid>.dat (shared/dwm_hook_paths.h)
+		snprintf(name, sizeof(name), DWM_HOOK_ROUTING_NAME_FMT_A, (unsigned long)GetCurrentProcessId());
+		DwmHookWritePathA(name, path, sizeof(path));
+#endif
 	}
 	return path;
 }

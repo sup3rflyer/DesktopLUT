@@ -8,6 +8,7 @@
 #include "dwm_hook_config.h"
 #include "dwm_hook_host_alive.h"
 #include "dwm_hook_unload.h"
+#include "dwm_hook_security.h"   // explicit descriptors for heartbeat and unload events (stack-built: DllMain)
 #include "hook_log.h"
 #include "hook_lut.h"
 #include "hook_render.h"
@@ -599,13 +600,28 @@ static DWORD HostMonitorThreadBody()
 	}
 }
 
+// A Global\ event this DLL announces something with (the heartbeat, the live-delivery capability), with `sa`'s
+// descriptor. An event of that name that already existed is used only when SYSTEM, Administrators or a Window
+// Manager account made it (another session's dwm.exe, an older DLL of ours); one anybody else made is closed (NULL).
+// No allocation (DllMain): the owner is read into a stack buffer.
+static HANDLE DwmHookOwnedEvent(SECURITY_ATTRIBUTES* sa, const wchar_t* name)
+{
+	HANDLE h = CreateEventW(sa, TRUE, TRUE, name);
+	if (h && GetLastError() == ERROR_ALREADY_EXISTS && !DwmHookHandleOwnerTrusted(h)) {
+		log_to_file("WARNING: a named event of ours was created by another account - not used");
+		CloseHandle(h);
+		h = NULL;
+	}
+	return h;
+}
+
 // Read the host PID (and whether the host owns its liveness mutex) from the staging file written by the injector.
 // Stack only: DllMain calls this under the loader lock.
 static DWORD ReadHostPid(bool* aliveMutex)
 {
 	if (aliveMutex) *aliveMutex = false;
 	char pidPath[MAX_PATH] = {0};
-	ExpandEnvironmentStringsA("%SYSTEMROOT%\\Temp\\DesktopLUT_luts\\host.pid", pidPath, sizeof(pidPath));
+	if (!DwmHookStagePathA(DWM_HOOK_HOST_PID_FILE_A, pidPath, sizeof(pidPath))) return 0;
 
 	FILE* pf = fopen(pidPath, "r");
 	if (!pf) return 0;
@@ -1291,23 +1307,36 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 			// on European locales where ',' is the decimal separator.
 			setlocale(LC_NUMERIC, "C");
 
+			// Everything this DLL reads or writes is next to its own module (hook_log.h): the log needs it first.
+			DwmHookInitDirs(hModule);
 			log_to_file("DLL_PROCESS_ATTACH: DllMain entered");
+			{
+				char msg[MAX_PATH + 32];
+				snprintf(msg, sizeof(msg), "Hook folder: %s", g_hookDirs.root[0] ? g_hookDirs.root : "(unknown: no files)");
+				log_to_file(msg);
+			}
 			// The unload request event exists from the first moment of this DLL (shared/dwm_hook_unload.h): a host
 			// that finds the module finds the event, whatever state the attach is in, and never mistakes this DLL
-			// for an older one it would FreeLibrary. A request set before the unload thread exists stays pending for
-			// it. Not reset here: a stale request needs someone else still holding the name, and the host closes its
-			// handle as soon as it has set it. Every way out of the attach closes it (TeardownAfterDrain via
-			// DLL_PROCESS_DETACH after a FALSE return; the hook-level-0 exit below).
+			// for an older one it would FreeLibrary. Uses explicit DACLs (SYSTEM + Window Managers + Administrators).
 			{
-				SECURITY_DESCRIPTOR sd;
-				InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
-				SetSecurityDescriptorDacl(&sd, TRUE, NULL, FALSE);  // NULL DACL, like the heartbeat
-				SECURITY_ATTRIBUTES sa = { sizeof(sa), &sd, FALSE };
+				DwmHookSd busySd, reqSd;
 				wchar_t requestName[96], busyName[96];
 				DwmHookUnloadRequestEventName(GetCurrentProcessId(), requestName, _countof(requestName));
 				DwmHookUnloadBusyEventName(GetCurrentProcessId(), busyName, _countof(busyName));
-				g_unloadBusyEvent = CreateEventW(&sa, TRUE, FALSE, busyName);
-				g_unloadRequestEvent = CreateEventW(&sa, FALSE, FALSE, requestName);
+				if (DwmHookObjectSd(busySd, DwmHookObjectKind::EventDllOwns)) {
+					g_unloadBusyEvent = CreateEventW(&busySd.sa, TRUE, FALSE, busyName);
+					if (g_unloadBusyEvent && GetLastError() == ERROR_ALREADY_EXISTS && !DwmHookHandleOwnerTrusted(g_unloadBusyEvent)) {
+						CloseHandle(g_unloadBusyEvent);
+						g_unloadBusyEvent = NULL;
+					}
+				}
+				if (DwmHookObjectSd(reqSd, DwmHookObjectKind::EventDllOwnsHostSignals)) {
+					g_unloadRequestEvent = CreateEventW(&reqSd.sa, FALSE, FALSE, requestName);
+					if (g_unloadRequestEvent && GetLastError() == ERROR_ALREADY_EXISTS && !DwmHookHandleOwnerTrusted(g_unloadRequestEvent)) {
+						CloseHandle(g_unloadRequestEvent);
+						g_unloadRequestEvent = NULL;
+					}
+				}
 			}
 			HMODULE dwmcore = GetModuleHandle(L"dwmcore.dll");
 			if (!dwmcore) {
@@ -1372,9 +1401,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 
 			// Read monitor metadata written by the injector (DXGI can't run inside DWM)
 			{
-				char monitorsPath[MAX_PATH];
-				ExpandEnvironmentStringsA(LUT_FOLDER "\\monitors.dat", monitorsPath, sizeof(monitorsPath));
-				FILE* mf = fopen(monitorsPath, "r");
+				char monitorsPath[MAX_PATH] = {0};
+				DwmHookStagePathA(DWM_HOOK_MONITORS_FILE_A, monitorsPath, sizeof(monitorsPath));
+				FILE* mf = monitorsPath[0] ? fopen(monitorsPath, "r") : NULL;
 				if (mf) {
 					int count = 0;
 					if (fscanf(mf, "%d", &count) == 1) {
@@ -1685,9 +1714,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 				}
 			}
 
-			char lutFolderPath[MAX_PATH];
-			ExpandEnvironmentStringsA(LUT_FOLDER, lutFolderPath, sizeof(lutFolderPath));
-			if (!AddLUTs(lutFolderPath))
+			char lutFolderPath[MAX_PATH] = {0};
+			strcpy_s(lutFolderPath, g_hookDirs.stage);   // luts\ of the hook folder ("" = unknown: AddLUTs fails)
+			if (!lutFolderPath[0] || !AddLUTs(lutFolderPath))
 			{
 				log_to_file("AddLUTs FAILED — returning FALSE");
 				return FALSE;
@@ -1724,11 +1753,11 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 				// 0=none, 1=Present, 2=+IsCandidateDirectFlip, 3=+fallback DirectFlip,
 				// 4=+OverlayTestMode=5+OverlaysEnabled, 5=OverlaysEnabled via MinHook
 				{
+					// In the hook folder's root: only an administrator can put it there (no ACL edit needed: the
+					// folder's inherited ACEs let dwm.exe read it).
 					char hlPath[MAX_PATH] = {0};
-					ExpandEnvironmentStringsA(
-						"%SYSTEMROOT%\\Temp\\DesktopLUT_HookLevel.flag",
-						hlPath, sizeof(hlPath));
-					FILE* hlf = fopen(hlPath, "r");
+					DwmHookRootPathA(DWM_HOOK_LEVEL_FLAG_A, hlPath, sizeof(hlPath));
+					FILE* hlf = hlPath[0] ? fopen(hlPath, "r") : NULL;
 					if (hlf) {
 						char buf[16] = {0};
 						size_t n = fread(buf, 1, sizeof(buf) - 1, hlf);
@@ -1994,20 +2023,22 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 				}
 				LOG_ONLY_ONCE("DWM HOOK DLL INITIALIZATION. START LOGGING")
 
-				// Create heartbeat event so host can detect hook is active
+				// Create heartbeat event so host can detect hook is active. Its descriptor (shared/dwm_hook_security.h,
+				// built on the stack): SYSTEM + the Window Manager group full (another session's dwm.exe creates the
+				// same name), Administrators (the host) may open it and read its owner, nobody else anything. An event of
+				// this name somebody else made first is not ours to signal "active" with: closed, and the host's
+				// watchdog sees no hook (DwmHookOwnedEvent).
 				{
-					SECURITY_DESCRIPTOR sd;
-					InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
-					SetSecurityDescriptorDacl(&sd, TRUE, NULL, FALSE);  // NULL DACL = everyone can access
-					SECURITY_ATTRIBUTES sa = { sizeof(sa), &sd, FALSE };
-					g_heartbeatEvent = CreateEventW(&sa, TRUE, TRUE, L"Global\\DesktopLUT_DwmHook_Active");
+					DwmHookSd sd;
+					DwmHookObjectSd(sd, DwmHookObjectKind::EventDllOwns);
+					g_heartbeatEvent = DwmHookOwnedEvent(sd.Attributes(), L"Global\\DesktopLUT_DwmHook_Active");
 					if (g_heartbeatEvent)
 						log_to_file("Heartbeat event created: Global\\DesktopLUT_DwmHook_Active");
 					else
 						log_to_file("WARNING: Failed to create heartbeat event");
 					// Live FALD panel-file deliveries are taken (no re-injection for a panel-file change). Not fatal:
 					// without it the host re-injects as before.
-					g_faldPanelLiveEvent = CreateEventW(&sa, TRUE, TRUE, DWM_HOOK_FALD_PANEL_LIVE_EVENT);
+					g_faldPanelLiveEvent = DwmHookOwnedEvent(sd.Attributes(), DWM_HOOK_FALD_PANEL_LIVE_EVENT);
 					if (!g_faldPanelLiveEvent)
 						log_to_file("WARNING: FALD panel live-delivery event not created - panel file changes re-inject");
 				}

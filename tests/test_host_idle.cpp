@@ -264,6 +264,17 @@ TEST_CASE("host alive: a mutex whose owner THREAD ends is abandoned to the waite
 
 // ----- the real thing across processes: the host's own code in a child, killed ----------------------------------------
 
+static bool IsTestProcessElevated()
+{
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+    TOKEN_ELEVATION e = {};
+    DWORD n = 0;
+    const bool ok = GetTokenInformation(tok, TokenElevation, &e, sizeof(e), &n) != 0;
+    CloseHandle(tok);
+    return ok && e.TokenIsElevated;
+}
+
 static const wchar_t* const kHostChildEnv = L"DLUT_TEST_HOST_ALIVE_CHILD";
 
 // Run only as the child of the next case: takes the liveness mutex exactly as the host does at its first injection
@@ -317,6 +328,23 @@ TEST_CASE("host alive: the host process ends (killed, or exits) -> the DLL's wai
 
         wchar_t name[96];
         DwmHookHostAliveMutexName(pi.dwProcessId, name, _countof(name));
+        // The real host's mutex lets only the Window Manager group (the DLL), SYSTEM and Administrators wait on it
+        // (shared/dwm_hook_security.h): whoever could wait on it could take it when the host ends and keep the hook
+        // from ever seeing its host gone. An unelevated test is none of those: the mutex exists and is refused to it.
+        // (The wait itself — abandoned on the owner's end, HostGone — is the in-process case above, on a mutex of its
+        // own; elevated, this case runs it across processes too.)
+        if (!IsTestProcessElevated()) {
+            HANDLE m = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, name);
+            const DWORD e = m ? 0 : GetLastError();
+            CHECK(m == nullptr);
+            CHECK(e == ERROR_ACCESS_DENIED);   // there (not ERROR_FILE_NOT_FOUND), and closed to this account
+            if (m) CloseHandle(m);
+            TerminateProcess(pi.hProcess, 0);
+            WaitForSingleObject(pi.hProcess, 10000);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            continue;
+        }
         HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         HANDLE failed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         HANDLE probed = CreateEventW(nullptr, TRUE, FALSE, nullptr);

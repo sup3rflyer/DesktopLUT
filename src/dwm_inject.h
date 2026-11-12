@@ -51,6 +51,10 @@ bool DwmHookMayBeResident();
 // it (shared/dwm_hook_unload.h). It is inert and its heartbeat is closed, so IsDwmHookActive() is false for it.
 bool DwmHookLeftLoaded();
 
+// The last InjectDwmHook failed because the hook folder could not be secured (it exists and is not as DesktopLUT
+// makes it): a retry would refuse again — the start falls back to the overlay at once.
+bool DwmHookStagingRefused();
+
 // Host liveness for the DLL (shared/dwm_hook_host_alive.h): this process owns a named mutex, on a thread parked for
 // the life of the process, and the DLL blocks on it instead of polling the process list for the host's pid. Started
 // by the first injection (which then says so in host.pid). True when the mutex is held; false = it could not be
@@ -58,9 +62,10 @@ bool DwmHookLeftLoaded();
 bool EnsureDwmHookHostAlive();
 
 // Inject DwmHook.dll into dwm.exe with the given LUT configuration.
-// Stages LUT files to %SYSTEMROOT%\Temp\DesktopLUT_luts\, copies DLL,
-// elevates to SYSTEM via lsass token, and injects via CreateRemoteThread.
-// Returns empty string on success, error message on failure.
+// Stages the DLL and the LUT files in the hook folder (%ProgramData%\DesktopLUT, made and checked by
+// dwm_hook_staging.h: Administrators-owned, protected DACL; refused, not repaired, when it is not as we make it),
+// elevates to SYSTEM via lsass token only to open dwm.exe, and injects via CreateRemoteThread.
+// Returns empty string on success, error message on failure (DwmHookStagingRefused: the folder was refused).
 // stagingWarning: LUT files that could not be read are skipped (the rest is injected) and listed here.
 std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::wstring* stagingWarning = nullptr);
 

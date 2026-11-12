@@ -13,10 +13,15 @@
 #include "fald.h"
 #include "lut.h"   // LoadLUT + WriteCanonicalCube: the staged cube is the host's parse
 #include "dwmcore_scan.h"   // the pre-flight: the hook's anchor patterns in the on-disk dwmcore
+#include "../shared/dwm_hook_paths.h"
+#include "../shared/dwm_hook_security.h"
+#include "dwm_hook_staging.h"   // the hook folder (%ProgramData%\DesktopLUT) and the by-handle file operations
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <tlhelp32.h>
+#include <aclapi.h>                    // SetSecurityInfo: our DACL on a named object an older version made
+#include <sddl.h>                      // ConvertSidToStringSidW: dwm.exe's account in the log
 #include <dxgi1_6.h>
 #include <dwmapi.h>                    // DwmFlush: the FALD settle kicker's composition pacing
 #pragma comment(lib, "dwmapi.lib")
@@ -32,6 +37,7 @@
 #include <iterator>
 #include <memory>
 #include <thread>
+#include <algorithm>
 
 static std::recursive_mutex g_dwmInjectMutex;
 
@@ -163,19 +169,6 @@ static std::vector<DWORD> FindProcessesByName(const wchar_t* name)
     return pids;
 }
 
-// Expand %SYSTEMROOT% etc.
-static std::wstring ExpandEnv(const wchar_t* src)
-{
-    DWORD needed = ExpandEnvironmentStringsW(src, nullptr, 0);
-    if (needed == 0) return {};
-    std::wstring result(needed, L'\0');
-    ExpandEnvironmentStringsW(src, result.data(), needed);
-    // Remove trailing null
-    if (!result.empty() && result.back() == L'\0')
-        result.pop_back();
-    return result;
-}
-
 // Get the directory of the running executable (handles paths > MAX_PATH).
 static std::wstring GetExeDirectory()
 {
@@ -198,34 +191,52 @@ static std::wstring GetExeDirectory()
     return path;
 }
 
-// Clear the DACL on a file or directory (null DACL = unrestricted access).
-// Required so dwm.exe (SYSTEM) can read staged files.
-// Security note: files are in %SYSTEMROOT%\Temp which is already ACL-protected
-// at the directory level (only SYSTEM/Administrators can write).
-static bool ClearDACL(const std::wstring& path)
+// The staged files no longer get a DACL of their own: they live in the hook folder (dwm_hook_staging.h), whose
+// inheritable ACEs give SYSTEM and Administrators full control and the Window Manager group read + execute (the
+// DLL's own hook\ subfolder: modify). Up to 3.0.0 every staged file got a NULL DACL in %SystemRoot%\Temp — writable by
+// every local user between the copy and dwm.exe's LoadLibraryW. (bbc4643 had tried SYSTEM + Administrators only:
+// dwm.exe runs as Window Manager\DWM-<n>, neither of those, and could not load the DLL. The group grant is what it
+// was missing.)
+
+// A named object of the hook, created with its descriptor (shared/dwm_hook_security.h). An object of that name that
+// already existed is used only when SYSTEM, Administrators or a Window Manager account made it (an older host or DLL
+// of ours); one anybody else made first is closed and refused (nullptr). An existing one of ours gets our DACL (an
+// older version made it with a NULL DACL). `created` (optional): this call made it.
+template <typename CreateFn>
+static HANDLE CreateHookObject(DwmHookObjectKind kind, const wchar_t* what, CreateFn create, bool* existed = nullptr)
 {
-    SECURITY_DESCRIPTOR sd;
-    if (!InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION))
-        return false;
-    // Set a null DACL (no access restrictions)
-    if (!SetSecurityDescriptorDacl(&sd, TRUE, nullptr, FALSE))
-        return false;
+    if (existed) *existed = false;
+    DwmHookSd sd;
+    if (!DwmHookObjectSd(sd, kind)) {
+        std::wcerr << L"[DWM Hook] " << what << L": security descriptor not built (" << GetLastError() << L")" << std::endl;
+        return nullptr;
+    }
+    HANDLE h = create(sd.Attributes());
+    if (!h) return nullptr;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (existed) *existed = true;
+        if (!DwmHookHandleOwnerTrusted(h)) {
+            std::wcerr << L"[DWM Hook] " << what << L": the name was taken by another account — not used" << std::endl;
+            CloseHandle(h);
+            SetLastError(ERROR_ACCESS_DENIED);
+            return nullptr;
+        }
+        SetSecurityInfo(h, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr,
+                        nullptr, (PACL)sd.acl, nullptr);   // best effort; handles opened before keep their rights
+        SetLastError(ERROR_ALREADY_EXISTS);
+    }
+    return h;
+}
 
-    HANDLE hFile = CreateFileW(
-        path.c_str(),
-        READ_CONTROL | WRITE_DAC,
-        0,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS,
-        nullptr);
-
-    if (hFile == INVALID_HANDLE_VALUE)
-        return false;
-
-    BOOL ok = SetKernelObjectSecurity(hFile, DACL_SECURITY_INFORMATION, &sd);
-    CloseHandle(hFile);
-    return ok != FALSE;
+// A named object the DLL made, opened by the host: only when its owner is SYSTEM, Administrators or a Window Manager
+// account (an event of that name anybody else created would make the host believe a hook is there).
+static bool OpenDllObjectTrusted(const wchar_t* name)
+{
+    HANDLE h = OpenEventW(SYNCHRONIZE | READ_CONTROL, FALSE, name);
+    if (!h) return false;
+    const bool trusted = DwmHookHandleOwnerTrusted(h);
+    CloseHandle(h);
+    return trusted;
 }
 
 // RAII guard to ensure RevertToSelf() is always called on scope exit.
@@ -237,6 +248,17 @@ struct SystemImpersonationGuard {
 };
 
 // Elevate the current thread to SYSTEM by impersonating lsass.exe's token.
+//
+// Why SYSTEM: dwm.exe (Window Manager\DWM-<n>) is not ours to open. Its process DACL grants SYSTEM and its own
+// account, so an elevated administrator's OpenProcess(PROCESS_ALL_ACCESS) on it — needed for VirtualAllocEx /
+// WriteProcessMemory / CreateRemoteThread (LoadLibraryW, FreeLibrary) and the module snapshot — needs either SYSTEM or
+// an ENABLED SeDebugPrivilege. This code has done the former since the first injector (ported from dwm_lut's
+// Injector.cs, 8e48718); it never enables SeDebugPrivilege. The September 2026 audit (F04.3, decision D8) recommends
+// SeDebugPrivilege + a direct OpenProcess instead — lsass token theft trips EDR heuristics and breaks where LSA
+// protection (RunAsPPL) refuses the token — but that is not verified on 25H2 yet, and nothing in the hook folder needs
+// it: the folder and every file in it are made by the host as ITSELF (the impersonation is dropped for that part of
+// InjectDwmHook), so the token is used only while dwm.exe is opened and its threads are created. Not removed on a
+// guess: replacing it needs the on-target check the audit names (hardware test plan, sec-staging report).
 static std::wstring ElevateToSystem()
 {
     // Find lsass.exe PID
@@ -314,31 +336,10 @@ static std::wstring ElevateToSystem()
     return {};
 }
 
-// Recursively delete a directory and its contents.
-static void DeleteDirectoryRecursive(const std::wstring& dir)
-{
-    WIN32_FIND_DATAW fd{};
-    HANDLE hFind = FindFirstFileW((dir + L"\\*").c_str(), &fd);
-    if (hFind == INVALID_HANDLE_VALUE) return;
-
-    do {
-        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0)
-            continue;
-
-        std::wstring full = dir + L"\\" + fd.cFileName;
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-            DeleteDirectoryRecursive(full);
-        else
-            DeleteFileW(full.c_str());
-    } while (FindNextFileW(hFind, &fd));
-
-    FindClose(hFind);
-    RemoveDirectoryW(dir.c_str());
-}
-
 // Read a whole file (sharing reads and writes, so a writer is never blocked by us). `error` = the Win32 error of a
 // failure (ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION: someone is writing it — try again later, not a bad file).
-static bool ReadWholeFile(const std::wstring& path, std::vector<char>& out, DWORD* error)
+static bool ReadWholeFile(const std::wstring& path, std::vector<char>& out, DWORD* error,
+                          unsigned long long maxBytes = DWM_HOOK_FALD_PANEL_MAX_BYTES)
 {
     if (error) *error = 0;
     out.clear();
@@ -346,7 +347,7 @@ static bool ReadWholeFile(const std::wstring& path, std::vector<char>& out, DWOR
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (f == INVALID_HANDLE_VALUE) { if (error) *error = GetLastError(); return false; }
     LARGE_INTEGER size = {};
-    bool ok = GetFileSizeEx(f, &size) != 0 && size.QuadPart > 0 && size.QuadPart <= (LONGLONG)DWM_HOOK_FALD_PANEL_MAX_BYTES;
+    bool ok = GetFileSizeEx(f, &size) != 0 && size.QuadPart > 0 && (unsigned long long)size.QuadPart <= maxBytes;
     if (!ok && error) *error = GetLastError() ? GetLastError() : ERROR_FILE_INVALID;
     if (ok) {
         out.resize((size_t)size.QuadPart);
@@ -375,6 +376,44 @@ static bool IsProcessDwm(HANDLE hProcess)
         return _wcsicmp(filename, L"dwm.exe") == 0;
     }
     return false;
+}
+
+// Does dwm.exe's token carry the Window Manager group (S-1-5-90-0), enabled? 1 = yes, 0 = no, -1 = unreadable.
+// `account` = its user SID as text (for the log). The hook folder grants that group; this turns a LoadLibraryW that
+// could only fail into a plain reason.
+static int DwmTokenInWindowManagerGroup(HANDLE hProcess, std::wstring& account)
+{
+    account = L"(unknown account)";
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(hProcess, TOKEN_QUERY, &tok)) return -1;
+    int result = -1;
+    BYTE userBuf[SECURITY_MAX_SID_SIZE + sizeof(TOKEN_USER)] = {};
+    DWORD needed = 0;
+    if (GetTokenInformation(tok, TokenUser, userBuf, sizeof(userBuf), &needed)) {
+        LPWSTR s = nullptr;
+        if (ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(userBuf)->User.Sid, &s) && s) {
+            account = s;
+            LocalFree(s);
+        }
+    }
+    needed = 0;
+    GetTokenInformation(tok, TokenGroups, nullptr, 0, &needed);
+    if (needed > 0 && needed < 1024 * 1024) {
+        std::vector<BYTE> buf(needed);
+        if (GetTokenInformation(tok, TokenGroups, buf.data(), needed, &needed)) {
+            const TOKEN_GROUPS* g = reinterpret_cast<const TOKEN_GROUPS*>(buf.data());
+            result = 0;
+            for (DWORD i = 0; i < g->GroupCount; i++) {
+                if ((g->Groups[i].Attributes & SE_GROUP_ENABLED) && !(g->Groups[i].Attributes & SE_GROUP_USE_FOR_DENY_ONLY) &&
+                    EqualSid(g->Groups[i].Sid, DwmHookSidWindowManagers())) {
+                    result = 1;
+                    break;
+                }
+            }
+        }
+    }
+    CloseHandle(tok);
+    return result;
 }
 
 // Cached DXGI monitor info — refreshed on InjectDwmHook and InvalidateDxgiMonitorCache.
@@ -521,18 +560,53 @@ bool IsDwmHookActive()
 {
     // Lightweight check: the injected DLL creates this named event on attach, and closes it when it unloads, when
     // its host is gone, or when it finds it cannot render (it then reverts itself and stays loaded, inert).
-    // No SYSTEM elevation needed — just open and close.
-    HANDLE h = OpenEventW(SYNCHRONIZE, FALSE, L"Global\\DesktopLUT_DwmHook_Active");
-    if (h) {
-        CloseHandle(h);
-        return true;
-    }
-    return false;
+    // No SYSTEM elevation needed — just open, read its owner, close. The owner must be the DLL's account (a Window
+    // Manager account) or SYSTEM / Administrators: an event of this name another account created first is no hook.
+    return OpenDllObjectTrusted(L"Global\\DesktopLUT_DwmHook_Active");
 }
 
 bool DwmHookMayBeResident()
 {
     return g_hookDllLoadedByUs.load() || IsDwmHookActive();
+}
+
+// The last InjectDwmHook failed because the hook folder could not be secured: a retry would find the same folder.
+static std::atomic<bool> g_hookStagingRefused{ false };
+bool DwmHookStagingRefused() { return g_hookStagingRefused.load(); }
+
+// What an older DesktopLUT left in %SystemRoot%\Temp (dwm_hook_staging.h CleanLegacyHookTemp): DesktopLUT_* names and
+// a DwmHook.dll whose bytes are ours, deleted by handle. Once per process once everything is gone; a DLL an older
+// dwm.exe still maps cannot go yet and is tried again at the next injection or ejection. g_dwmInjectMutex held.
+static bool g_legacyTempClean = false;
+static void CleanLegacyHookTempOnce()
+{
+    if (g_legacyTempClean) return;
+    const std::wstring temp = SystemTempFolder();
+    if (temp.empty()) return;
+    const std::vector<std::wstring> found = LegacyHookTempEntries(temp);
+    std::vector<std::wstring> failed;
+    CleanLegacyHookTemp(temp, &failed);
+    for (const std::wstring& f : found) {
+        const bool kept = std::find(failed.begin(), failed.end(), f) != failed.end();
+        std::wcout << L"[DWM Hook] Old staging file " << f << (kept ? L": NOT deleted (in use?)" : L": deleted") << std::endl;
+    }
+    g_legacyTempClean = failed.empty();
+}
+
+// The staged DLL, once no dwm.exe maps it: deleted by handle in the checked hook folder (never made by this call).
+static void DeleteStagedHookDll()
+{
+    HookFolder folder;
+    bool notFound = false;
+    const std::wstring why = OpenHookFolder(HookFolderLayoutUnder(ProgramDataFolder()), HookFolderPolicy::Product(),
+                                            /*create=*/false, folder, &notFound);
+    if (!why.empty()) {
+        if (!notFound) std::wcerr << L"[DWM Hook] Staged DLL left in place: " << why << std::endl;
+        return;
+    }
+    const DWORD e = DeleteChildAt(folder.root.get(), kDllName);
+    if (e && e != ERROR_FILE_NOT_FOUND)
+        std::wcerr << L"[DWM Hook] Staged DLL not deleted (error " << e << L"; still mapped by a dwm.exe?)" << std::endl;
 }
 
 // ---------------------------------------------------------------------------
@@ -541,8 +615,9 @@ bool DwmHookMayBeResident()
 // The DLL's host monitor thread blocks on a mutex this process owns for as long as it lives; the kernel abandons it
 // when the process ends in any way, which wakes the DLL to revert the hook. The owner is a thread of its own, parked
 // for good: a mutex belongs to a THREAD, and one owned by whichever thread happened to inject would be abandoned as
-// soon as that thread ended. Created at the first injection, never released, never closed. NULL DACL like the other
-// hook objects: dwm.exe's identity opens it.
+// soon as that thread ended. Created at the first injection, never released, never closed. Its DACL lets only the
+// Window Manager group (the DLL) wait on it besides SYSTEM / Administrators: anyone who could wait on it could take it
+// the moment this process ends and keep the hook from ever seeing its host gone (shared/dwm_hook_security.h).
 static HANDLE g_hostAliveReady = nullptr;          // set once the owner thread knows whether it holds the mutex
 static std::atomic<int> g_hostAliveHeld{ 0 };      // 1 = held for the life of the process, -1 = could not be taken
 
@@ -550,16 +625,14 @@ static DWORD WINAPI HostAliveOwnerThread(LPVOID)
 {
     wchar_t name[96];
     DwmHookHostAliveMutexName(GetCurrentProcessId(), name, _countof(name));
-    SECURITY_DESCRIPTOR sd;
-    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
-    SetSecurityDescriptorDacl(&sd, TRUE, nullptr, FALSE);
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), &sd, FALSE };
-    HANDLE m = CreateMutexW(&sa, TRUE, name);
+    bool existed = false;
+    HANDLE m = CreateHookObject(DwmHookObjectKind::HostAliveMutex, L"Host liveness mutex",
+                                [&](SECURITY_ATTRIBUTES* sa) { return CreateMutexW(sa, TRUE, name); }, &existed);
     bool held = false;
     if (m) {
-        if (GetLastError() == ERROR_ALREADY_EXISTS) {
-            // The name outlived a previous process of this pid (a DLL of that host still has it open), or someone
-            // else made it: ours only if it can be taken now. Otherwise the DLL is told nothing and polls.
+        if (existed) {
+            // The name outlived a previous process of this pid (a DLL of that host still has it open; another
+            // account's object was refused above): ours only if it can be taken now. Otherwise the DLL polls.
             const DWORD w = WaitForSingleObject(m, 0);
             held = (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED);
         } else {
@@ -762,6 +835,7 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
     }
     std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
     g_injectedSetValid = false;   // whatever happens below, the old set no longer describes the hook
+    g_hookStagingRefused = false;
     SystemImpersonationGuard impGuard;
 
     // --- Elevate to SYSTEM ---
@@ -809,102 +883,138 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
     // dwm.exe left mid-write — odd version — would otherwise refuse every later write).
     ResetDwmHookFaldStatus();
 
-    // --- Paths ---
-    std::wstring basePath = ExpandEnv(L"%SYSTEMROOT%\\Temp\\");
-    if (basePath.empty())
-        return L"Failed to expand %SYSTEMROOT% — environment variable not set";
-    std::wstring dllDest  = basePath + kDllName;
-    std::wstring lutsDir  = basePath + L"DesktopLUT_luts\\";
+    // From here to the remote LoadLibraryW this thread works as ITSELF (the elevated administrator), not as SYSTEM:
+    // the hook folder is created with Administrators as its owner and nothing in it needs more (see ElevateToSystem).
+    impGuard.disengage();
 
-    // RAII guard: delete staged DLL on early exit (disarmed on successful injection)
-    struct StagedDllGuard {
-        std::wstring path;
-        bool active = false;
-        ~StagedDllGuard() { if (active) DeleteFileW(path.c_str()); }
-        void arm(const std::wstring& p) { path = p; active = true; }
-        void disarm() { active = false; }
-    } dllGuard;
+    // What an older version staged in %SystemRoot%\Temp (once per process; its DLL is unloaded above).
+    CleanLegacyHookTempOnce();
 
-    // --- Copy DwmHook.dll to %SYSTEMROOT%\Temp\ ---
+    // --- The hook folder (dwm_hook_staging.h): made or checked, held for the whole injection ---
+    const HookFolderPolicy policy = HookFolderPolicy::Product();
+    HookFolder folder;
+    {
+        const std::wstring why = OpenHookFolder(HookFolderLayoutUnder(ProgramDataFolder()), policy, /*create=*/true, folder);
+        if (!why.empty()) {
+            g_hookStagingRefused = true;   // a retry finds the same folder: the caller falls back at once
+            std::wcout << L"[DWM Hook] Hook folder refused: " << why << std::endl;
+            return why + L"\n\nDesktopLUT does not stage the hook anywhere else. An administrator can delete that "
+                         L"folder; DesktopLUT then creates it again.";
+        }
+    }
+    const HookFolderLayout& layout = folder.layout;
+    const std::wstring& dllDest = layout.dll;
+    std::wcout << L"[DWM Hook] Hook folder: " << layout.root << L" (checked)" << std::endl;
+
+    // luts\: made new for this injection (with its descriptor, in the same call), read by the DLL in DllMain, deleted
+    // the moment the injection returns (whatever the outcome).
+    HookDir luts, faldDir;
+    struct LutsGuard {
+        HANDLE root; HookDir* luts; HookDir* fald;
+        ~LutsGuard() {
+            fald->Close(); luts->Close();   // held without FILE_SHARE_DELETE: closed first
+            const DWORD e = DeleteChildAt(root, DWM_HOOK_STAGE_SUBDIR_W);
+            if (e && e != ERROR_FILE_NOT_FOUND)
+                std::wcerr << L"[DWM Hook] WARNING: staging folder not deleted (error " << e << L")" << std::endl;
+        }
+    } lutsGuard{ folder.root.get(), &luts, &faldDir };
+    {
+        DWORD e = DeleteChildAt(folder.root.get(), DWM_HOOK_STAGE_SUBDIR_W);   // a crashed run's leftovers
+        if (e && e != ERROR_FILE_NOT_FOUND)
+            return L"The hook's staging folder " + layout.luts + L" could not be cleared (error " + std::to_wstring(e) + L")";
+        bool created = false;
+        std::wstring why = OpenHookFolderAt(folder.root.get(), DWM_HOOK_STAGE_SUBDIR_W, DwmHookFolderKind::ReadOnlyForDwm,
+                                            policy, true, luts, &created);
+        if (why.empty() && !created) why = L"it appeared again while it was being made";
+        if (!why.empty()) return L"The hook's staging folder " + layout.luts + L" cannot be used: " + why;
+    }
+    std::wcout << L"[DWM Hook] LUT staging dir: " << layout.luts << std::endl;
+
+    // FALD panel files live in a subdirectory of it (see the staging loop below); it inherits luts\'s ACEs. A failure
+    // here is not fatal — the FALD layer simply stays off.
+    {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        const DWORD e = OpenChildAt(luts.get(), DWM_HOOK_FALD_SUBDIR_W, FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_ADD_FILE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE, kNtFileCreate, kNtDirectoryFile, h);
+        if (e) std::wcerr << L"[DWM Hook] WARNING: Failed to create FALD staging dir (error " << e
+                          << L"): the FALD layer stays off" << std::endl;
+        else faldDir.reset(h);
+    }
+
+    // --- Stage DwmHook.dll ---
+    // The bytes are read from the exe's folder and written as a NEW file into the checked folder; it inherits the
+    // folder's ACEs. Then it is held open for reading without write or delete sharing until every LoadLibraryW is done:
+    // what dwm.exe maps is exactly what was written.
     std::wstring dllSrc = GetExeDirectory() + kDllName;
-    std::wcout << L"[DWM Hook] Copying DLL: " << dllSrc << L" -> " << dllDest << std::endl;
+    std::wcout << L"[DWM Hook] Staging DLL: " << dllSrc << L" -> " << dllDest << std::endl;
 
     // The most common failure here is the DLL simply not being present next to
     // DesktopLUT.exe — either the user downloaded only the .exe, or antivirus
     // quarantined DwmHook.dll (it injects into dwm.exe, which AV flags). Detect
     // that up front and return actionable guidance instead of a bare Win32 code.
-    if (GetFileAttributesW(dllSrc.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        DWORD e = GetLastError();
-        std::wcout << L"[DWM Hook] DwmHook.dll not found at " << dllSrc
-                   << L" (" << GetLastErrorString() << L")" << std::endl;
-        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) {
-            return L"DwmHook.dll was not found next to DesktopLUT.exe.\n\n"
-                   L"Make sure both DesktopLUT.exe and DwmHook.dll from the release "
-                   L"are in the same folder. If they are, your antivirus may have "
-                   L"quarantined DwmHook.dll (it injects into dwm.exe, which AV often "
-                   L"flags) — restore it and add an exclusion, or re-download the release.\n\n"
-                   L"You can keep using overlay mode by turning off DWM Hook Mode in Settings.";
-        }
-        // Some other reason we can't see the file (permissions, etc.)
-        return L"Cannot access DwmHook.dll next to DesktopLUT.exe: " + GetLastErrorString();
-    }
-
-    // The previous DLL may have left dwm.exe's module list a moment before its image was unmapped: its file cannot be
-    // replaced until then. A few short tries, only for that.
-    bool copied = CopyFileW(dllSrc.c_str(), dllDest.c_str(), FALSE) != FALSE;
-    for (int attempt = 0; !copied && attempt < 10; attempt++) {
-        const DWORD copyError = GetLastError();
-        if (copyError != ERROR_SHARING_VIOLATION && copyError != ERROR_USER_MAPPED_FILE &&
-            copyError != ERROR_ACCESS_DENIED) break;
-        Sleep(50);
-        copied = CopyFileW(dllSrc.c_str(), dllDest.c_str(), FALSE) != FALSE;
-    }
-    if (!copied) {
-        std::wcout << L"[DWM Hook] DLL copy FAILED: " << GetLastErrorString() << std::endl;
-        return L"Failed to copy DwmHook.dll to staging: " + GetLastErrorString();
-    }
-    ClearDACL(dllDest);
-    dllGuard.arm(dllDest);
-    std::wcout << L"[DWM Hook] DLL staged OK" << std::endl;
-
-    // --- Prepare LUT staging directory ---
-    if (GetFileAttributesW(lutsDir.c_str()) != INVALID_FILE_ATTRIBUTES)
-        DeleteDirectoryRecursive(lutsDir);
-
-    if (!CreateDirectoryW(lutsDir.c_str(), nullptr)) {
-        DWORD e = GetLastError();
-        if (e != ERROR_ALREADY_EXISTS) {
-            return L"Failed to create LUT staging directory: " + GetLastErrorString();
+    std::vector<char> dllBytes;
+    {
+        DWORD e = 0;
+        if (!ReadWholeFile(dllSrc, dllBytes, &e, 64ull * 1024 * 1024)) {
+            std::wcout << L"[DWM Hook] DwmHook.dll not read at " << dllSrc << L" (error " << e << L")" << std::endl;
+            if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) {
+                return L"DwmHook.dll was not found next to DesktopLUT.exe.\n\n"
+                       L"Make sure both DesktopLUT.exe and DwmHook.dll from the release "
+                       L"are in the same folder. If they are, your antivirus may have "
+                       L"quarantined DwmHook.dll (it injects into dwm.exe, which AV often "
+                       L"flags) — restore it and add an exclusion, or re-download the release.\n\n"
+                       L"You can keep using overlay mode by turning off DWM Hook Mode in Settings.";
+            }
+            return L"Cannot read DwmHook.dll next to DesktopLUT.exe (error " + std::to_wstring(e) + L")";
         }
     }
-    ClearDACL(lutsDir);
-    std::wcout << L"[DWM Hook] LUT staging dir: " << lutsDir << std::endl;
-
-    // FALD panel files live in a subdirectory of it (see the staging loop below). Wiped with the
-    // parent after injection; a failure here is not fatal — the FALD layer simply stays off.
-    std::wstring faldDir = lutsDir + DWM_HOOK_FALD_SUBDIR_W + L"\\";
-    if (!CreateDirectoryW(faldDir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
-        std::wcerr << L"[DWM Hook] WARNING: Failed to create FALD staging dir: " << GetLastErrorString()
-                   << L" (the FALD layer stays off)" << std::endl;
-        faldDir.clear();
-    } else if (!faldDir.empty()) {
-        ClearDACL(faldDir);
+    // The previous DLL may have left dwm.exe's module list a moment before its image was unmapped: retry briefly.
+    {
+        DWORD e = DeleteChildAt(folder.root.get(), kDllName);
+        for (int attempt = 0; attempt < 10 && (e == ERROR_SHARING_VIOLATION || e == ERROR_USER_MAPPED_FILE || e == ERROR_ACCESS_DENIED); attempt++) {
+            Sleep(50);
+            e = DeleteChildAt(folder.root.get(), kDllName);
+        }
+        if (e && e != ERROR_FILE_NOT_FOUND) {
+            std::wcout << L"[DWM Hook] Previous staged DLL not replaced (error " << e << L")" << std::endl;
+            return L"The previous DwmHook.dll in " + layout.root + L" could not be replaced (error " + std::to_wstring(e) +
+                   L"): a dwm.exe may still have it loaded";
+        }
     }
+    if (DWORD e = WriteNewChildAt(folder.root.get(), kDllName, dllBytes.data(), dllBytes.size())) {
+        std::wcout << L"[DWM Hook] DLL staging FAILED (error " << e << L")" << std::endl;
+        return L"Failed to stage DwmHook.dll in " + layout.root + L" (error " + std::to_wstring(e) + L")";
+    }
+    // RAII guard: delete the staged DLL on early exit (disarmed on successful injection). By handle, in the held folder.
+    struct StagedDllGuard {
+        HANDLE root = nullptr; HANDLE pin = INVALID_HANDLE_VALUE; bool active = false;
+        ~StagedDllGuard() {
+            if (pin != INVALID_HANDLE_VALUE) CloseHandle(pin);
+            if (active) DeleteChildAt(root, kDllName);   // fails harmlessly while a dwm.exe has it mapped
+        }
+    } dllGuard;
+    dllGuard.root = folder.root.get();
+    dllGuard.active = true;
+    if (DWORD e = OpenChildAt(folder.root.get(), kDllName, GENERIC_READ, FILE_SHARE_READ, kNtFileOpen, kNtNonDirectoryFile,
+                              dllGuard.pin)) {
+        return L"The staged DwmHook.dll could not be held for loading (error " + std::to_wstring(e) + L")";
+    }
+    std::wcout << L"[DWM Hook] DLL staged OK (" << dllBytes.size() << L" bytes)" << std::endl;
 
     // --- Stage LUTs with position-based names ---
     // Not the user's file: a canonical .cube written from the host's own parse (LoadLUT). The DLL's
     // parser is stricter (header first, unindented lines, no BOM) and silently skipped files the host
     // accepts, so an eeColor .txt or an indented .cube showed "Active" and applied nothing (T1.5). This
     // is also the only place hook mode can reject a file: it is skipped and reported (stagingWarning).
-    auto stageCube = [&](const std::wstring& src, const std::wstring& dest, const wchar_t* what) -> std::wstring {
+    auto stageCube = [&](const std::wstring& src, const std::wstring& destName, const wchar_t* what) -> std::wstring {
         std::wcout << L"[DWM Hook] Staging " << what << L" LUT: " << src << std::endl;
         std::vector<float> data;
         int size = 0;
         if (!LoadLUT(src, data, size))
             return std::wstring(L"The ") + what + L" LUT is not a readable 3D LUT (.cube or eeColor .txt):\n" + src;
-        if (!WriteCanonicalCube(dest, data, size))
+        const std::string text = CanonicalCubeText(data, size);
+        if (text.empty() || WriteNewChildAt(luts.get(), destName, text.data(), text.size()) != 0)
             return std::wstring(L"Could not stage the ") + what + L" LUT for the DWM hook: " + src;
-        ClearDACL(dest);
         return {};
     };
     // The new DLL starts from the files staged below: every live delivery of the old one is over (generations 0).
@@ -915,8 +1025,7 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
         for (int hdr = 0; hdr < 2; hdr++) {
             const std::wstring& src = hdr ? mon.hdrLutPath : mon.sdrLutPath;
             if (src.empty()) continue;
-            std::wstring stageErr = stageCube(src, lutsDir + posPrefix + (hdr ? L"_hdr.cube" : L".cube"),
-                                              hdr ? L"HDR" : L"SDR");
+            std::wstring stageErr = stageCube(src, posPrefix + (hdr ? L"_hdr.cube" : L".cube"), hdr ? L"HDR" : L"SDR");
             if (!stageErr.empty()) {
                 // Skip just this LUT: the other displays keep their cubes, the tonemapper and FALD
                 // (failing the whole injection took every display's hook work down with one bad file).
@@ -931,27 +1040,29 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
         // FALD panel parameter files go in their OWN subdirectory: AddLUTs hands every
         // non-directory file named "<int>_<int>..." to the .cube parser, and these are named the
         // same way. The DLL reads them at attach (LoadFaldPanelFiles).
-        for (int hdr = 0; hdr < 2 && !faldDir.empty(); hdr++) {
+        for (int hdr = 0; hdr < 2 && faldDir.valid(); hdr++) {
             const std::wstring& src = hdr ? mon.hdrFaldPath : mon.sdrFaldPath;
             if (src.empty()) continue;
-            std::wstring dest = faldDir + posPrefix + (hdr ? L"_hdr.bin" : L".bin");
+            const std::wstring destName = posPrefix + (hdr ? L"_hdr.bin" : L".bin");
             std::wcout << L"[DWM Hook] Staging " << (hdr ? L"HDR" : L"SDR") << L" FALD panel file: pos("
                        << mon.left << L"," << mon.top << L") " << src << std::endl;
-            // Stamp BEFORE the copy: a write that lands after it is seen as a change and delivered live.
+            // Stamp BEFORE the read: a write that lands after it is seen as a change and delivered live.
             unsigned long long stampSize = 0, stampMtime = 0;
             const bool stamped = FaldPanelFileStamp(src, stampSize, stampMtime);
-            if (!CopyFileW(src.c_str(), dest.c_str(), FALSE)) {
-                std::wcerr << L"[DWM Hook] WARNING: Failed to copy FALD panel file: " << GetLastErrorString() << std::endl;
+            std::vector<char> staged;
+            DWORD readErr = 0;
+            if (!ReadWholeFile(src, staged, &readErr)) {
+                std::wcerr << L"[DWM Hook] WARNING: Failed to read FALD panel file (error " << readErr << L")" << std::endl;
+            } else if (DWORD e = WriteNewChildAt(faldDir.get(), destName, staged.data(), staged.size())) {
+                std::wcerr << L"[DWM Hook] WARNING: Failed to stage FALD panel file (error " << e << L")" << std::endl;
             } else {
-                ClearDACL(dest);
                 HookFaldPanel& held = HookFaldPanelAt(mon.left, mon.top, hdr != 0);
                 held.track.Stage(src);
                 held.wantPath = src;
                 held.wantSize = stampSize; held.wantMtime = stampMtime; held.wantStampValid = stamped;
-                // The content the hook holds, from the staged copy itself (local, and exactly what the DLL reads).
-                std::vector<char> staged;
-                held.wantHashValid = ReadWholeFile(dest, staged, nullptr);
-                held.wantHash = held.wantHashValid ? FaldPanelContentHash(staged.data(), staged.size()) : 0;
+                // The content the hook holds: exactly the bytes staged (what the DLL reads).
+                held.wantHashValid = true;
+                held.wantHash = FaldPanelContentHash(staged.data(), staged.size());
             }
         }
     }
@@ -961,22 +1072,18 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
         // Force-refresh DXGI cache at injection time (fresh factory for accurate HDR state)
         const auto& mons = EnumerateDxgiMonitors(/*forceRefresh=*/true);
 
-        std::wstring monitorsPath = lutsDir + L"monitors.dat";
-        FILE* mf = nullptr;
-        if (_wfopen_s(&mf, monitorsPath.c_str(), L"w") == 0 && mf) {
-            fprintf(mf, "%d\n", static_cast<int>(mons.size()));
-            for (const auto& mi : mons) {
-                int hdr = mi.hdr ? 1 : 0;
-                fprintf(mf, "%d %d %d %d %d %d\n", mi.left, mi.top, mi.w, mi.h, mi.bpc, hdr);
-                std::wcout << L"[DWM Hook] DXGI monitor: (" << mi.left << L"," << mi.top
-                           << L") " << mi.w << L"x" << mi.h << L" bpc=" << mi.bpc
-                           << L" hdr=" << hdr << std::endl;
-            }
-            fclose(mf);
-            ClearDACL(monitorsPath);
-        } else {
-            std::wcerr << L"[DWM Hook] WARNING: Failed to create monitors.dat" << std::endl;
+        std::string text = std::to_string(mons.size()) + "\n";
+        for (const auto& mi : mons) {
+            int hdr = mi.hdr ? 1 : 0;
+            char line[128];
+            snprintf(line, sizeof(line), "%d %d %d %d %d %d\n", mi.left, mi.top, mi.w, mi.h, mi.bpc, hdr);
+            text += line;
+            std::wcout << L"[DWM Hook] DXGI monitor: (" << mi.left << L"," << mi.top
+                       << L") " << mi.w << L"x" << mi.h << L" bpc=" << mi.bpc
+                       << L" hdr=" << hdr << std::endl;
         }
+        if (WriteNewChildAt(luts.get(), DWM_HOOK_MONITORS_FILE_W, text.data(), text.size()) != 0)
+            std::wcerr << L"[DWM Hook] WARNING: Failed to create monitors.dat" << std::endl;
     }
 
     // --- Write host PID for DLL-side orphan detection ---
@@ -984,14 +1091,9 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
     // list every 5 s inside dwm.exe (shared/dwm_hook_host_alive.h). An older DLL reads the first line only.
     {
         const bool aliveMutex = EnsureDwmHookHostAlive();
-        std::wstring pidPath = lutsDir + L"host.pid";
-        FILE* pf = nullptr;
         char text[64];
-        if (DwmHookFormatHostPidFile(text, sizeof(text), GetCurrentProcessId(), aliveMutex) > 0 &&
-            _wfopen_s(&pf, pidPath.c_str(), L"w") == 0 && pf) {
-            fputs(text, pf);
-            fclose(pf);
-            ClearDACL(pidPath);
+        const int n = DwmHookFormatHostPidFile(text, sizeof(text), GetCurrentProcessId(), aliveMutex);
+        if (n > 0 && WriteNewChildAt(luts.get(), DWM_HOOK_HOST_PID_FILE_W, text, (size_t)n) == 0) {
             std::wcout << L"[DWM Hook] Host PID " << GetCurrentProcessId() << L" written to host.pid ("
                        << (aliveMutex ? L"liveness mutex held" : L"no liveness mutex: the hook polls") << L")" << std::endl;
         } else {
@@ -1019,10 +1121,17 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
     auto dwmPids = FindProcessesByName(L"dwm.exe");
     if (dwmPids.empty()) {
         std::wcout << L"[DWM Hook] No dwm.exe processes found!" << std::endl;
-        DeleteDirectoryRecursive(lutsDir);
-        return L"No dwm.exe processes found";
+        return L"No dwm.exe processes found";   // (lutsGuard deletes the staging folder)
     }
     std::wcout << L"[DWM Hook] Found " << dwmPids.size() << L" dwm.exe process(es)" << std::endl;
+
+    // --- SYSTEM again, only to open dwm.exe and create its threads (ElevateToSystem) ---
+    err = ElevateToSystem();
+    if (!err.empty()) {
+        std::wcout << L"[DWM Hook] SYSTEM elevation FAILED: " << err << std::endl;
+        return err;
+    }
+    impGuard.engage();
 
     bool anyFailed = false;
     std::wstring firstError;
@@ -1042,6 +1151,23 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
             std::wcerr << L"[DWM Hook] PID " << pid << L" is no longer dwm.exe, skipping" << std::endl;
             CloseHandle(hProcess);
             continue;
+        }
+
+        // The hook folder grants the Window Manager group (S-1-5-90-0), nothing else of dwm.exe's account: say so
+        // plainly if this dwm.exe's token does not carry that group (its LoadLibraryW could only fail).
+        {
+            std::wstring account;
+            const int wm = DwmTokenInWindowManagerGroup(hProcess, account);
+            std::wcout << L"[DWM Hook] dwm.exe PID " << pid << L" runs as " << account << L": Window Manager group "
+                       << (wm > 0 ? L"present" : wm == 0 ? L"ABSENT" : L"not readable") << std::endl;
+            if (wm == 0) {
+                CloseHandle(hProcess);
+                anyFailed = true;
+                if (firstError.empty())
+                    firstError = L"dwm.exe (PID " + std::to_wstring(pid) + L", " + account + L") is not in the Window "
+                                 L"Manager group, the only account of it the hook folder lets read the DLL";
+                continue;
+            }
         }
 
         // Allocate memory in dwm.exe for the wide DLL path string
@@ -1163,8 +1289,7 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
         CloseHandle(hProcess);
     }
 
-    // Clean up staging LUT directory (DLL read the files during DllMain)
-    DeleteDirectoryRecursive(lutsDir);
+    // The staging folder goes when this function returns (lutsGuard: the DLL read it during DllMain).
 
     if (anyFailed) {
         // dllGuard will auto-delete the staged DLL on return
@@ -1173,7 +1298,7 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
     }
 
     // Injection succeeded — keep the staged DLL (dwm.exe has it loaded)
-    dllGuard.disarm();
+    dllGuard.active = false;
     std::wcout << L"[DWM Hook] Injection successful" << std::endl;
     g_injectedSet = monitors;
     g_injectedSetValid = true;
@@ -1256,14 +1381,12 @@ std::wstring UninjectDwmHook(bool keepOwnSession)
 
     g_hookLeftLoaded.store(anyStillLoaded);
 
-    // Clean up shared memory and DLL from staging location (a DLL that stayed loaded keeps its file mapped: the
-    // delete fails and the file stays for it)
+    // Clean up shared memory and the staged DLL (as ourselves again: SYSTEM was for dwm.exe only).
+    // A DLL that stayed loaded keeps its file mapped, so only delete when none stayed loaded.
     CloseDwmHookSharedMemory();
-    std::wstring sysTemp = ExpandEnv(L"%SYSTEMROOT%\\Temp\\");
-    if (!sysTemp.empty() && !anyStillLoaded) {
-        std::wstring dllPath = sysTemp + kDllName;
-        DeleteFileW(dllPath.c_str());
-    }
+    impGuard.disengage();
+    if (!anyStillLoaded) DeleteStagedHookDll();
+    CleanLegacyHookTempOnce();
 
     if (anyFailed) {
         std::wcout << L"[DWM Hook] Uninjection completed with errors" << std::endl;
@@ -1376,11 +1499,10 @@ static BOOL CALLBACK CollectMonitorOrigin(HMONITOR, HDC, LPRECT rc, LPARAM lp) {
 }
 
 static HANDLE CreateFaldEvent(const wchar_t* name) {
-    SECURITY_DESCRIPTOR sd;
-    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
-    SetSecurityDescriptorDacl(&sd, TRUE, nullptr, FALSE);      // dwm.exe (Window Manager\DWM-n) opens it to SetEvent
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), &sd, FALSE };
-    return CreateEventW(&sa, FALSE, FALSE, name);               // auto-reset, session namespace (Local\)
+    // dwm.exe (Window Manager\DWM-n) opens it to SetEvent, and only that (EVENT_MODIFY_STATE); nobody else may signal it
+    return CreateHookObject(DwmHookObjectKind::EventDllSignals, name, [&](SECURITY_ATTRIBUTES* sa) {
+        return CreateEventW(sa, FALSE, FALSE, name);            // auto-reset, session namespace (Local\)
+    });
 }
 
 // bits = the 1 x 1 DIB section selected into memDC: premultiplied black at `alpha`, written before every update.
@@ -1618,19 +1740,17 @@ static void SetFaldKickerWanted(bool wanted)
 
 // The FALD governors' status block (dwm_hook_config.h DwmHookFaldStatus; the DLL writes, the host reads): created
 // once and kept for the life of the process — never unmapped, so the readers (the interface, the pipe, the watchdog tick)
-// need no lock against a close. NULL DACL as the config: dwm.exe's identity opens it.
+// need no lock against a close. The Window Manager group maps it read + write (shared/dwm_hook_security.h).
 static std::atomic<DwmHookFaldStatus*> g_faldStatusPtr{ nullptr };
 static HANDLE g_faldStatusHandle = nullptr;
 
 static DwmHookFaldStatus* EnsureDwmHookFaldStatus() {   // g_dwmInjectMutex held
     DwmHookFaldStatus* b = g_faldStatusPtr.load();
     if (b) return b;
-    SECURITY_DESCRIPTOR sd;
-    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
-    SetSecurityDescriptorDacl(&sd, TRUE, nullptr, FALSE);
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), &sd, FALSE };
-    g_faldStatusHandle = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(DwmHookFaldStatus),
-                                            DWM_HOOK_FALD_STATUS_NAME);
+    g_faldStatusHandle = CreateHookObject(DwmHookObjectKind::SectionShared, L"FALD status block", [](SECURITY_ATTRIBUTES* sa) {
+        return CreateFileMappingW(INVALID_HANDLE_VALUE, sa, PAGE_READWRITE, 0, sizeof(DwmHookFaldStatus),
+                                  DWM_HOOK_FALD_STATUS_NAME);
+    });
     if (!g_faldStatusHandle) return nullptr;
     b = static_cast<DwmHookFaldStatus*>(MapViewOfFile(g_faldStatusHandle, FILE_MAP_WRITE, 0, 0, sizeof(DwmHookFaldStatus)));
     if (!b) { CloseHandle(g_faldStatusHandle); g_faldStatusHandle = nullptr; return nullptr; }
@@ -1671,18 +1791,17 @@ bool CreateDwmHookSharedMemory()
     EnsureDwmHookFaldStatus();   // the DLL opens it from its present path (not fatal without it: no status shown)
     if (g_sharedMemPtr) return true;
 
-    // NULL DACL = unrestricted access. Required because dwm.exe runs as SYSTEM and
-    // our process runs as admin — without NULL DACL, SYSTEM can't open the mapping.
-    SECURITY_DESCRIPTOR sd;
-    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
-    SetSecurityDescriptorDacl(&sd, TRUE, nullptr, FALSE);
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), &sd, FALSE };
-
+    // dwm.exe runs as Window Manager\DWM-<n>: the Window Manager group maps it READ only; SYSTEM and Administrators
+    // (this process) full; nobody else anything (shared/dwm_hook_security.h). It was a NULL DACL up to 3.0.0: any local
+    // process could rewrite the hook's configuration.
     // Head + tuning tail (dwm_hook_config.h, DwmHookSharedConfigEx). An older DLL maps only the
     // 464-byte head of this and is unaffected by the tail.
-    g_sharedMemHandle = CreateFileMappingW(
-        INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0,
-        sizeof(DwmHookSharedConfigEx), DWM_HOOK_CONFIG_NAME);
+    bool preexisting = false;
+    g_sharedMemHandle = CreateHookObject(DwmHookObjectKind::SectionHostWritesDllReads, L"Shared config",
+        [](SECURITY_ATTRIBUTES* sa) {
+            return CreateFileMappingW(INVALID_HANDLE_VALUE, sa, PAGE_READWRITE, 0, sizeof(DwmHookSharedConfigEx),
+                                      DWM_HOOK_CONFIG_NAME);
+        }, &preexisting);
 
     if (!g_sharedMemHandle) {
         std::wcerr << L"[DWM Hook] Failed to create shared memory: " << GetLastError() << std::endl;
@@ -1692,7 +1811,6 @@ bool CreateDwmHookSharedMemory()
     // A mapping of this name that already existed (an older DLL still resident in dwm.exe keeps its
     // handle open) keeps ITS size — the 464-byte head. Then the full view fails: fall back to the
     // head and write no tail (that DLL could not read one anyway).
-    const bool preexisting = (GetLastError() == ERROR_ALREADY_EXISTS);
     g_sharedMemBytes = sizeof(DwmHookSharedConfigEx);
     g_sharedMemPtr = static_cast<DwmHookSharedConfig*>(
         MapViewOfFile(g_sharedMemHandle, FILE_MAP_WRITE, 0, 0, g_sharedMemBytes));
@@ -1723,10 +1841,13 @@ bool CreateDwmHookSharedMemory()
     }
     // The live edit preview block. Not fatal: without it an edit in hook mode does not start (no acknowledgement).
     if (!g_mhcPreviewPtr) {
-        g_mhcPreviewHandle = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0,
-                                                sizeof(DwmHookMhcPreview), DWM_HOOK_MHC_PREVIEW_NAME);
+        bool previewPreexisting = false;
+        g_mhcPreviewHandle = CreateHookObject(DwmHookObjectKind::SectionShared, L"Live edit preview block",
+            [](SECURITY_ATTRIBUTES* sa) {
+                return CreateFileMappingW(INVALID_HANDLE_VALUE, sa, PAGE_READWRITE, 0, sizeof(DwmHookMhcPreview),
+                                          DWM_HOOK_MHC_PREVIEW_NAME);
+            }, &previewPreexisting);
         if (g_mhcPreviewHandle) {
-            const bool previewPreexisting = (GetLastError() == ERROR_ALREADY_EXISTS);
             g_mhcPreviewPtr = static_cast<DwmHookMhcPreview*>(
                 MapViewOfFile(g_mhcPreviewHandle, FILE_MAP_WRITE, 0, 0, sizeof(DwmHookMhcPreview)));
             if (!g_mhcPreviewPtr) {
@@ -1998,10 +2119,7 @@ static const unsigned kFaldPanelAckTicks = 3;
 
 bool DwmHookFaldPanelLiveSupported()
 {
-    HANDLE h = OpenEventW(SYNCHRONIZE, FALSE, DWM_HOOK_FALD_PANEL_LIVE_EVENT);
-    if (!h) return false;
-    CloseHandle(h);
-    return true;
+    return OpenDllObjectTrusted(DWM_HOOK_FALD_PANEL_LIVE_EVENT);   // made by the DLL, not by another account
 }
 
 // The resident hook can take a delivery now: injected by us with a known staging set, alive, a DLL that reads
@@ -2068,10 +2186,9 @@ static bool ReadFaldPanelFile(const std::wstring& path, std::vector<char>& bytes
 static bool PublishFaldPanel(int left, int top, bool hdr, const std::wstring& path, const std::vector<char>& bytes,
                              unsigned long long size, unsigned long long mtime, uint32_t* genOut, std::wstring& why)
 {
-    SECURITY_DESCRIPTOR sd;
-    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
-    SetSecurityDescriptorDacl(&sd, TRUE, nullptr, FALSE);   // dwm.exe (Window Manager\DWM-n / SYSTEM) opens it
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), &sd, FALSE };
+    DwmHookSd sd;   // the Window Manager group maps it read + write (its verdict), nobody else (dwm_hook_security.h)
+    if (!DwmHookObjectSd(sd, DwmHookObjectKind::SectionShared)) { why = L"security descriptor not built"; return false; }
+    SECURITY_ATTRIBUTES& sa = *sd.Attributes();
     const unsigned long long total = FaldPanelBlobBytes(bytes.size());
     HANDLE section = nullptr;
     DwmHookFaldPanelBlob* view = nullptr;
@@ -2437,11 +2554,12 @@ static DWORD SessionDwmPid()
     return fallback;
 }
 
-static std::wstring RoutingFilePath()
+// The routing file's name in hook\ (the DLL writes it there: shared/dwm_hook_paths.h).
+static std::wstring RoutingFileName()
 {
-    wchar_t pattern[MAX_PATH];
-    swprintf_s(pattern, DWM_HOOK_ROUTING_FILE_FMT_W, (unsigned long)SessionDwmPid());
-    return ExpandEnv(pattern);
+    wchar_t name[96];
+    swprintf_s(name, DWM_HOOK_ROUTING_NAME_FMT_W, (unsigned long)SessionDwmPid());
+    return name;
 }
 
 // Is the dwm.exe that wrote the file still the running one? Context pointers only mean
@@ -2468,16 +2586,45 @@ static std::string NormalizeCtx(std::string s)
     return s;
 }
 
+// The hook's write folder (hook\), checked, for the routing file. Never created here (only an injection makes the
+// folder): no folder, or one that is not ours, = no routing file.
+static bool OpenHookWriteFolder(HookFolder& folder)
+{
+    bool notFound = false;
+    const std::wstring why = OpenHookFolder(HookFolderLayoutUnder(ProgramDataFolder()), HookFolderPolicy::Product(),
+                                            /*create=*/false, folder, &notFound);
+    if (!why.empty() && !notFound) {
+        static bool s_warned = false;   // state.get reads this often: once per process
+        if (!s_warned) std::wcerr << L"[DWM Hook] Routing file not used: " << why << std::endl;
+        s_warned = true;
+    }
+    return why.empty();
+}
+
 DwmHookRouting ReadDwmHookRouting()
 {
     std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
     DwmHookRouting r;
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, RoutingFilePath().c_str(), L"r") != 0 || !f) return r;
-    char line[256];
+    HookFolder folder;
+    if (!OpenHookWriteFolder(folder)) return r;
+    HANDLE f = INVALID_HANDLE_VALUE;
+    if (OpenChildAt(folder.hook.get(), RoutingFileName(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    kNtFileOpen, kNtNonDirectoryFile, f))
+        return r;
+    std::string text;
+    char buf[4096];
+    DWORD got = 0;
+    while (text.size() < (1u << 20) && ReadFile(f, buf, sizeof(buf), &got, nullptr) && got > 0) text.append(buf, got);
+    CloseHandle(f);
     unsigned long pid = 0, high = 0, low = 0;
     bool haveSession = false;
-    while (fgets(line, sizeof(line), f)) {
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos) eol = text.size();
+        const std::string lineStr = text.substr(pos, (std::min)(eol - pos, (size_t)255));
+        pos = eol + 1;
+        const char* line = lineStr.c_str();
         int version = 0, l = 0, t = 0, w = 0, h = 0, bpc = 0, confirmed = 0;
         char ctx[40] = {0}, method[16] = {0};
         if (sscanf_s(line, DWM_HOOK_ROUTING_MAGIC " %d", &version) == 1) continue;
@@ -2497,7 +2644,6 @@ DwmHookRouting ReadDwmHookRouting()
             continue;
         }
     }
-    fclose(f);
     if (!haveSession) return r;   // not a routing file we understand
     r.present = true;
     r.session = std::to_string(pid) + "-" + std::to_string(high) + "-" + std::to_string(low);
@@ -2510,32 +2656,45 @@ bool WriteDwmHookRouting(const DwmHookRouting& r)
     std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
     unsigned long pid = 0, high = 0, low = 0;
     if (sscanf_s(r.session.c_str(), "%lu-%lu-%lu", &pid, &high, &low) != 3) return false;
-    std::wstring path = RoutingFilePath();
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, path.c_str(), L"w") != 0 || !f) {
-        std::wcerr << L"[DWM Hook] WARNING: cannot rewrite " << path << std::endl;
+    HookFolder folder;
+    if (!OpenHookWriteFolder(folder)) return false;
+    std::string text;
+    char line[160];
+    snprintf(line, sizeof(line), "%s 1\n", DWM_HOOK_ROUTING_MAGIC); text += line;
+    snprintf(line, sizeof(line), "session %lu %lu %lu\n", pid, high, low); text += line;
+    for (const auto& m : r.monitors) {
+        snprintf(line, sizeof(line), "mon %d %d %d %d %d\n", m.left, m.top, m.width, m.height, m.bpc);
+        text += line;
+    }
+    snprintf(line, sizeof(line), "confirmed %d\n", r.confirmed ? 1 : 0); text += line;
+    for (const auto& e : r.entries)
+        text += "ctx " + e.ctx + " " + std::to_string(e.left) + " " + std::to_string(e.top) + " " + e.method + "\n";
+    // Overwritten in place (a DWM-created file keeps its owner and its rights: dwm.exe keeps writing it), or created
+    // new with hook\'s inherited ACEs. In the checked folder, by handle.
+    HANDLE f = INVALID_HANDLE_VALUE;
+    const DWORD e = OpenChildAt(folder.hook.get(), RoutingFileName(), GENERIC_WRITE, FILE_SHARE_READ, kNtFileOverwriteIf,
+                                kNtNonDirectoryFile, f);
+    if (e) {
+        std::wcerr << L"[DWM Hook] WARNING: cannot rewrite the routing file (error " << e << L")" << std::endl;
         return false;
     }
-    fprintf(f, "%s 1\n", DWM_HOOK_ROUTING_MAGIC);
-    fprintf(f, "session %lu %lu %lu\n", pid, high, low);
-    for (const auto& m : r.monitors)
-        fprintf(f, "mon %d %d %d %d %d\n", m.left, m.top, m.width, m.height, m.bpc);
-    fprintf(f, "confirmed %d\n", r.confirmed ? 1 : 0);
-    for (const auto& e : r.entries)
-        fprintf(f, "ctx %s %d %d %s\n", e.ctx.c_str(), e.left, e.top, e.method.c_str());
-    fclose(f);
-    // Truncating the DWM-created file keeps its security descriptor (dwm.exe stays the owner
-    // and keeps write access); no DACL widening needed — a null DACL would let any local
-    // user redirect LUT routing.
-    return true;
+    DWORD wrote = 0;
+    const bool ok = WriteFile(f, text.data(), (DWORD)text.size(), &wrote, nullptr) && wrote == text.size();
+    CloseHandle(f);
+    return ok;
 }
 
 bool ClearDwmHookRouting()
 {
     std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
-    std::wstring path = RoutingFilePath();
-    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return true;
-    return DeleteFileW(path.c_str()) != 0;
+    HookFolder folder;
+    bool notFound = false;
+    const std::wstring why = OpenHookFolder(HookFolderLayoutUnder(ProgramDataFolder()), HookFolderPolicy::Product(),
+                                            /*create=*/false, folder, &notFound);
+    if (notFound) return true;     // no folder: no file
+    if (!why.empty()) return false;
+    const DWORD e = DeleteChildAt(folder.hook.get(), RoutingFileName());
+    return e == 0 || e == ERROR_FILE_NOT_FOUND;
 }
 
 std::wstring SwapDwmHookRouting(DwmHookRouting& r, int left, int top)

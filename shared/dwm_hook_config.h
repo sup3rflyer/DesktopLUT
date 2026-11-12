@@ -464,11 +464,10 @@ static inline uint32_t DwmHookBeaconClassify(float r, float g, float b, float mi
 //                                                 beacon (colour read from the back buffer corner):
 //                                                 authoritative, overrides pins/order, never a coin
 //                                                 toss; loaded as a pin by the next injection.
-// Lives OUTSIDE the LUT staging dir (which is wiped on every injection). One file PER dwm.exe
-// (pid-suffixed): the host injects into every dwm.exe on the machine (fast-user-switch / RDP /
-// lock-screen sessions each have one) and they must not overwrite each other's pins; the host
-// reads the file of the dwm.exe in its own session.
-// printf-style (the env var's percent signs are escaped for the formatter, expanded afterwards).
-#define DWM_HOOK_ROUTING_FILE_FMT_A  "%%SYSTEMROOT%%\\Temp\\DesktopLUT_hook_routing_%lu.dat"
-#define DWM_HOOK_ROUTING_FILE_FMT_W L"%%SYSTEMROOT%%\\Temp\\DesktopLUT_hook_routing_%lu.dat"
+// Lives OUTSIDE the LUT staging dir (which is wiped on every injection): in the hook folder's
+// hook\ subfolder, the one place dwm.exe may write (shared/dwm_hook_paths.h:
+// DWM_HOOK_ROUTING_NAME_FMT_*; %ProgramData%\DesktopLUT\hook\, %SystemRoot%\Temp up to 3.0.0).
+// One file PER dwm.exe (pid-suffixed): the host injects into every dwm.exe on the machine
+// (fast-user-switch / RDP / lock-screen sessions each have one) and they must not overwrite each
+// other's pins; the host reads the file of the dwm.exe in its own session.
 #define DWM_HOOK_ROUTING_MAGIC   "DesktopLUT-hook-routing"

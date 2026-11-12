@@ -1889,7 +1889,7 @@ static void SelectConvVariant(FaldMonitor* m, unsigned int v) {
     m->kEstBuf = m->kEstBufV[v]; m->kEstSRV = m->kEstSRVV[v]; m->kEst4SRV = m->kEst4SRVV[v];
 }
 
-// The auto-tune's cache file: the test seam's path ("-" = none), else %SYSTEMROOT%\Temp\DesktopLUT_fald_conv_tune.txt (the
+// The auto-tune's cache file: the test seam's path ("-" = none), else hook\DesktopLUT_fald_conv_tune.txt in the hook folder (the
 // hook's sources in the test exe: %TEMP%\DesktopLUT_fald_conv_tune_test.txt — never the real hook's file).
 static std::string ConvTuneCachePath() {
     if (!g_faldConvTuneCachePath.empty()) return g_faldConvTuneCachePath == "-" ? std::string() : g_faldConvTuneCachePath;
@@ -1897,7 +1897,7 @@ static std::string ConvTuneCachePath() {
 #ifdef DLUT_HOOK_TESTING
     ExpandEnvironmentStringsA("%TEMP%\\DesktopLUT_fald_conv_tune_test.txt", path, sizeof(path));
 #else
-    ExpandEnvironmentStringsA("%SYSTEMROOT%\\Temp\\DesktopLUT_fald_conv_tune.txt", path, sizeof(path));
+    DwmHookWritePathA(DWM_HOOK_CONV_TUNE_FILE_A, path, sizeof(path));
 #endif
     return path;
 }
@@ -2161,7 +2161,7 @@ static std::wstring g_dumpDir;        // non-empty = the next run dumps, then cl
 static const char* FaldDumpTriggerPath() {
     static char path[MAX_PATH] = {};
     if (path[0] == '\0')
-        ExpandEnvironmentStringsA("%SYSTEMROOT%\\Temp\\DesktopLUT_hook_fald_dump.txt", path, sizeof(path));
+        DwmHookWritePathA(DWM_HOOK_FALD_DUMP_TRIGGER_A, path, sizeof(path));
     return path;
 }
 

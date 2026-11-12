@@ -5,10 +5,32 @@
 
 #include <io.h>
 #include <cstdio>
+#include "../shared/dwm_hook_paths.h"
 
 // Common defines
 #define DITHER_GAMMA 2.2
-#define LUT_FOLDER "%SYSTEMROOT%\\Temp\\DesktopLUT_luts"
+
+// The hook folder (shared/dwm_hook_paths.h): taken from this DLL's own module path at the very start of
+// DLL_PROCESS_ATTACH (DwmHookInitDirs), never from the environment — dwm.exe reads and writes only next to the DLL it
+// was told to load (%ProgramData%\DesktopLUT, made and checked by the host). Static storage, no allocation (DllMain).
+// Empty until then, or when the module path cannot be written in the ANSI code page: nothing is read or written then
+// (AddLUTs fails on an empty folder, so the DLL refuses to load).
+inline DwmHookDllDirs g_hookDirs = {};
+inline void DwmHookInitDirs(HMODULE module)
+{
+	wchar_t wide[MAX_PATH] = {};
+	const DWORD n = GetModuleFileNameW(module, wide, MAX_PATH);
+	if (n == 0 || n >= MAX_PATH) return;
+	char narrow[MAX_PATH] = {};
+	BOOL lossy = FALSE;
+	const int m = WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, wide, -1, narrow, (int)sizeof(narrow), NULL, &lossy);
+	if (m <= 0 || lossy) return;
+	DwmHookDllDirsFromModulePath(narrow, &g_hookDirs);
+}
+// "<folder>\<name>" in the root, luts\ or hook\ (out = "" when the folder is unknown).
+inline bool DwmHookRootPathA(const char* name, char* out, size_t cb) { return DwmHookJoinA(out, cb, g_hookDirs.root, name); }
+inline bool DwmHookStagePathA(const char* name, char* out, size_t cb) { return DwmHookJoinA(out, cb, g_hookDirs.stage, name); }
+inline bool DwmHookWritePathA(const char* name, char* out, size_t cb) { return DwmHookJoinA(out, cb, g_hookDirs.write, name); }
 
 #define RELEASE_IF_NOT_NULL(x) { if (x != NULL) { x->Release(); x = NULL; } }
 #define _STRINGIFY(x) #x
@@ -24,7 +46,7 @@ inline const char* GetLogFilePath()
 #ifdef DLUT_HOOK_TESTING   // the hook's sources compiled into the test exe: never the real hook's log
 		ExpandEnvironmentStringsA("%TEMP%\\DesktopLUT_dwmhook_test.log", path, sizeof(path));
 #else
-		ExpandEnvironmentStringsA("%SYSTEMROOT%\\Temp\\DesktopLUT_dwmhook.log", path, sizeof(path));
+		DwmHookWritePathA(DWM_HOOK_LOG_FILE_A, path, sizeof(path));   // hook\ (empty until DwmHookInitDirs: no log)
 #endif
 	}
 	return path;
