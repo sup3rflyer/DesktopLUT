@@ -127,6 +127,7 @@
     <ClCompile Include="src\whitelist.cpp" />
     <ClCompile Include="src\framepacer.cpp" />
     <ClCompile Include="src\dwm_inject.cpp" />
+    <ClCompile Include="src\dwm_hook_staging.cpp" />
     <ClCompile Include="src\dwm_hook_build.cpp" />
     <ClCompile Include="src\dwmcore_scan.cpp" />
     <ClCompile Include="src\desktoplut_ipc_server.cpp" />
@@ -190,6 +191,8 @@
     <ClInclude Include="shared\dwm_hook_patterns.h" />
     <ClInclude Include="shared\dwm_hook_host_alive.h" />
     <ClInclude Include="shared\dwm_hook_unload.h" />
+    <ClInclude Include="shared\dwm_hook_paths.h" />
+    <ClInclude Include="shared\dwm_hook_security.h" />
     <ClInclude Include="src\windows_tonemap.h" />
     <ClInclude Include="src\refresh_trim.h" />
     <ClInclude Include="src\uninstall.h" />
@@ -228,6 +231,7 @@
     <ClInclude Include="src\whitelist_logic.h" />
     <ClInclude Include="src\framepacer.h" />
     <ClInclude Include="src\dwm_inject.h" />
+    <ClInclude Include="src\dwm_hook_staging.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="resource.rc" />

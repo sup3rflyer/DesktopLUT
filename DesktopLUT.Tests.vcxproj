@@ -109,6 +109,7 @@
     <ClCompile Include="src\whitelist.cpp" />
     <ClCompile Include="src\framepacer.cpp" />
     <ClCompile Include="src\dwm_inject.cpp" />
+    <ClCompile Include="src\dwm_hook_staging.cpp" />
     <ClCompile Include="src\dwm_hook_build.cpp" />
     <ClCompile Include="src\dwmcore_scan.cpp" />
     <ClCompile Include="shared\fald_panel.cpp" />
@@ -171,6 +172,7 @@
     <ClCompile Include="tests\test_monitor_identity.cpp" />
     <ClCompile Include="tests\test_mhc_store.cpp" />
     <ClCompile Include="tests\test_uninstall.cpp" />
+    <ClCompile Include="tests\test_hook_staging.cpp" />
     <ClCompile Include="tests\test_hub.cpp" />
     <ClCompile Include="tests\test_settings.cpp" />
     <ClCompile Include="tests\test_ini_roundtrip.cpp" />
@@ -240,8 +242,8 @@
     <ClCompile Include="dwm_hook\hook_render.cpp">
       <!-- the hook's LUT / tone-map pass, compiled as the DLL builds it, driven offscreen by tests/test_perf.cpp (opt-in:
            DLUT_PERF_*). In this exe only: its GetMonitorPositionFromContext gets a name of its own (test_lut_canonical.cpp
-           has the stub hook_lut.cpp links to) and the FALD dump-trigger probe is a no-op (it reads %SYSTEMROOT%\Temp; a
-           test never touches that folder). What dllmain.cpp gives it in the DLL, test_perf.cpp defines. -->
+           has the stub hook_lut.cpp links to) and the FALD dump-trigger probe is a no-op (it reads the hook folder next to
+           the DLL's module; a test never touches that folder). What dllmain.cpp gives it in the DLL, test_perf.cpp defines. -->
       <PreprocessorDefinitions>DLUT_HOOK_TESTING;FaldShadersReady=HookFaldShadersReady;GetMonitorPositionFromContext=HookRender_GetMonitorPositionFromContext;FaldPollDumpRequest=PerfStub_FaldPollDumpRequest;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <ClCompile Include="tests\test_perf.cpp">
