@@ -10,7 +10,8 @@ from types import SimpleNamespace
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tools" / "probes"))
+sys.path.insert(0, str(ROOT / "src"))
 
 import probe_hw_common as hc  # noqa: E402
 

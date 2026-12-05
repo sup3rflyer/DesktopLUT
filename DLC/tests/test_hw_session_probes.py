@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tools" / "probes"))
 sys.path.insert(0, str(ROOT / "src"))
 
 import probe_full_stack_spots as fs  # noqa: E402
