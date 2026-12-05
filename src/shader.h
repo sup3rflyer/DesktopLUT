@@ -9,7 +9,64 @@
 #include "../shared/mhc_scanout_hlsl.h" // DLUT_MHC_SCANOUT_HLSL (the live edit preview's MHC2 stage, CPU twin in mhc_icc.cpp)
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+
+// Typed CPU mirror of HLSL `cbuffer LUTParams : register(b0)` (37 float4s = 148 floats = 592 bytes).
+struct alignas(16) OverlayLutParamsCB {
+    // Row 0
+    float isHDR;
+    float sdrWhiteNits;
+    float maxNits;
+    float lutSize;
+    // Row 1
+    float desktopGamma;
+    float tetrahedralInterp;
+    float usePassthrough;
+    float useManualCorrection;
+    // Row 2
+    float grayscalePoints;
+    float grayscaleEnabled;
+    float tonemapEnabled;
+    float tonemapCurve;
+    // Rows 3-5: primaries matrix rows (.xyz) + white balance gains (.w)
+    float primariesRow0[4];
+    float primariesRow1[4];
+    float primariesRow2[4];
+    // Row 6
+    float pqSourcePeakCB;
+    float tonemapTargetPeak;
+    float tonemapDynamic;
+    float grayscale24;
+    // Row 7
+    float grayscalePeakNits;
+    float isFP16SDR;
+    float pqTargetPeak;
+    float pqGrayscalePeak;
+    // Rows 8-31: per-channel grayscale (32 floats each = float4[8])
+    float grayscaleR[32];
+    float grayscaleG[32];
+    float grayscaleB[32];
+    // Row 32
+    float motionBarEnabled;
+    float motionBarPosition;
+    float grayscaleICtCp;
+    float hdrDitherLsb;
+    // Rows 33-35: live MHC preview matrix rows (.xyz) + flags (.w)
+    float mhcPreviewRow0[4];
+    float mhcPreviewRow1[4];
+    float mhcPreviewRow2[4];
+    // Row 36
+    float sdrWhiteScRGB;
+    float sdrWhiteScRGBRcp;
+    float _pad[2];
+};
+static_assert(sizeof(OverlayLutParamsCB) == 592, "OverlayLutParamsCB must match HLSL cbuffer LUTParams (592 bytes)");
+static_assert(offsetof(OverlayLutParamsCB, primariesRow0) == 12 * sizeof(float), "primariesRow0 offset mismatch");
+static_assert(offsetof(OverlayLutParamsCB, grayscaleR) == 32 * sizeof(float), "grayscaleR offset mismatch");
+static_assert(offsetof(OverlayLutParamsCB, motionBarEnabled) == 128 * sizeof(float), "motionBarEnabled offset mismatch");
+static_assert(offsetof(OverlayLutParamsCB, mhcPreviewRow0) == 132 * sizeof(float), "mhcPreviewRow0 offset mismatch");
+static_assert(offsetof(OverlayLutParamsCB, sdrWhiteScRGB) == 144 * sizeof(float), "sdrWhiteScRGB offset mismatch");
 
 // Desktop gamma (HDR, overlay path; the MHC path bakes the same mapping: DesktopGammaPQ in mhc_icc.cpp).
 // In HDR, Windows composites SDR content as W * sRGB_EOTF(code), W = the display's SDR white level ("SDR

@@ -3,6 +3,7 @@
 // (Initialization code in render_init.cpp)
 
 #include "render.h"
+#include "shader.h"
 #include "windows_tonemap.h"
 #include "globals.h"
 #include "gpu.h"
@@ -386,22 +387,21 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
     D3D11_MAPPED_SUBRESOURCE mapped;
     hr = g_context->Map(g_constantBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
     if (SUCCEEDED(hr)) {
-        // Filled here, then copied into the mapping whole (every one of the 148 words is written below): its hash is the
+        // Filled here via typed OverlayLutParamsCB, then copied into the mapping whole: its hash is the
         // main pass's settings in the FALD layer's frame key (FaldRunPasses' reach reuse).
-        float cbLocal[148] = {};
-        float* cbData = cbLocal;
+        OverlayLutParamsCB cb = {};
         // Row 0: Core settings
-        cbData[0] = ctx->isHDREnabled ? 1.0f : 0.0f;
-        cbData[1] = curSdrWhiteNits;   // Windows SDR white level (desktop gamma reference)
-        cbData[2] = ctx->maxDisplayNits;
-        cbData[3] = (float)(ctx->isHDREnabled ? ctx->lutSizeHDR : ctx->lutSizeSDR);
+        cb.isHDR = ctx->isHDREnabled ? 1.0f : 0.0f;
+        cb.sdrWhiteNits = curSdrWhiteNits;   // Windows SDR white level (desktop gamma reference)
+        cb.maxNits = ctx->maxDisplayNits;
+        cb.lutSize = (float)(ctx->isHDREnabled ? ctx->lutSizeHDR : ctx->lutSizeSDR);
         // Row 1: Toggles
         // Suppress shader corrections when MHC ICC profile handles them at GPU scanout
         bool mhcPrim = ctx->isHDREnabled ? ctx->hdrMhcPrimariesActive.load() : ctx->sdrMhcPrimariesActive.load();
         bool mhcGs = ctx->isHDREnabled ? ctx->hdrMhcGrayscaleActive.load() : ctx->sdrMhcGrayscaleActive.load();
-        cbData[4] = (ctx->isHDREnabled && g_desktopGammaMode.load() && !mhcGs && !ctx->editHeld) ? 1.0f : 0.0f;  // Desktop gamma (HDR-only, MHC bakes into 1D LUT)
-        cbData[5] = curTetrahedral ? 1.0f : 0.0f; // Tetrahedral interpolation (always in hook mode)
-        cbData[6] = ctx->usePassthrough ? 1.0f : 0.0f;  // HDR passthrough (no LUT)
+        cb.desktopGamma = (ctx->isHDREnabled && g_desktopGammaMode.load() && !mhcGs && !ctx->editHeld) ? 1.0f : 0.0f;
+        cb.tetrahedralInterp = curTetrahedral ? 1.0f : 0.0f;
+        cb.usePassthrough = ctx->usePassthrough ? 1.0f : 0.0f;
         // Select color correction based on HDR state
         auto& cc = ctx->isHDREnabled ? ctx->hdrColorCorrection : ctx->sdrColorCorrection;
         // Suppress primaries/grayscale/WB when MHC handles them
@@ -409,29 +409,27 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
         bool shaderGrayscale = cc.grayscale.enabled && !mhcGs;
         bool shaderWhiteBalance = cc.primariesEnabled && !mhcPrim &&
             (cc.whiteBalanceGains[0] != 1.0f || cc.whiteBalanceGains[1] != 1.0f || cc.whiteBalanceGains[2] != 1.0f);
-        cbData[7] = (shaderPrimaries || shaderGrayscale || shaderWhiteBalance) ? 1.0f : 0.0f;  // useManualCorrection
+        cb.useManualCorrection = (shaderPrimaries || shaderGrayscale || shaderWhiteBalance) ? 1.0f : 0.0f;
         // Row 2: Grayscale control + tonemapping toggles
-        cbData[8] = (float)cc.grayscale.pointCount;
-        cbData[9] = shaderGrayscale ? 1.0f : 0.0f;
-        // Exclude tonemapping when DWM hook handles it: the hook tone maps the composed frame, this overlay's pixels
-        // included. (DD hands the overlay the PRE-hook frame — measured on the PA32 2026-10-15.)
-        cbData[10] = (ctx->isHDREnabled && cc.tonemap.enabled && !g_dwmHookMode.load() && !ctx->editHeld) ? 1.0f : 0.0f;  // tonemapEnabled
-        cbData[11] = (float)static_cast<int>(cc.tonemap.curve);  // tonemapCurve
+        cb.grayscalePoints = (float)cc.grayscale.pointCount;
+        cb.grayscaleEnabled = shaderGrayscale ? 1.0f : 0.0f;
+        cb.tonemapEnabled = (ctx->isHDREnabled && cc.tonemap.enabled && !g_dwmHookMode.load() && !ctx->editHeld) ? 1.0f : 0.0f;
+        cb.tonemapCurve = (float)static_cast<int>(cc.tonemap.curve);
         // Row 3-5: Primaries matrix (xyz) + white balance gains (w)
         // Write identity when MHC handles primaries/WB — useManualCorrection may still be true
         // for grayscale, so the shader would apply non-identity matrix/WB if we wrote them.
-        cbData[12] = shaderPrimaries ? cc.primariesMatrix[0] : 1.0f;
-        cbData[13] = shaderPrimaries ? cc.primariesMatrix[1] : 0.0f;
-        cbData[14] = shaderPrimaries ? cc.primariesMatrix[2] : 0.0f;
-        cbData[15] = shaderWhiteBalance ? cc.whiteBalanceGains[0] : 1.0f;
-        cbData[16] = shaderPrimaries ? cc.primariesMatrix[3] : 0.0f;
-        cbData[17] = shaderPrimaries ? cc.primariesMatrix[4] : 1.0f;
-        cbData[18] = shaderPrimaries ? cc.primariesMatrix[5] : 0.0f;
-        cbData[19] = shaderWhiteBalance ? cc.whiteBalanceGains[1] : 1.0f;
-        cbData[20] = shaderPrimaries ? cc.primariesMatrix[6] : 0.0f;
-        cbData[21] = shaderPrimaries ? cc.primariesMatrix[7] : 0.0f;
-        cbData[22] = shaderPrimaries ? cc.primariesMatrix[8] : 1.0f;
-        cbData[23] = shaderWhiteBalance ? cc.whiteBalanceGains[2] : 1.0f;
+        cb.primariesRow0[0] = shaderPrimaries ? cc.primariesMatrix[0] : 1.0f;
+        cb.primariesRow0[1] = shaderPrimaries ? cc.primariesMatrix[1] : 0.0f;
+        cb.primariesRow0[2] = shaderPrimaries ? cc.primariesMatrix[2] : 0.0f;
+        cb.primariesRow0[3] = shaderWhiteBalance ? cc.whiteBalanceGains[0] : 1.0f;
+        cb.primariesRow1[0] = shaderPrimaries ? cc.primariesMatrix[3] : 0.0f;
+        cb.primariesRow1[1] = shaderPrimaries ? cc.primariesMatrix[4] : 1.0f;
+        cb.primariesRow1[2] = shaderPrimaries ? cc.primariesMatrix[5] : 0.0f;
+        cb.primariesRow1[3] = shaderWhiteBalance ? cc.whiteBalanceGains[1] : 1.0f;
+        cb.primariesRow2[0] = shaderPrimaries ? cc.primariesMatrix[6] : 0.0f;
+        cb.primariesRow2[1] = shaderPrimaries ? cc.primariesMatrix[7] : 0.0f;
+        cb.primariesRow2[2] = shaderPrimaries ? cc.primariesMatrix[8] : 1.0f;
+        cb.primariesRow2[3] = shaderWhiteBalance ? cc.whiteBalanceGains[2] : 1.0f;
         // Row 6: Tonemapping parameters
         // Slot [24]: PQ-encoded source peak (avoids per-pixel pow() in pixel shader)
         if (cc.tonemap.dynamicPeak) {
@@ -440,20 +438,20 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
             // for the others — passthrough when detected <= target)
             const bool raisedFloor = cc.tonemap.curve == TonemapCurve::BT2390 || cc.tonemap.curve == TonemapCurve::BT2446A;
             float floorNits = DlutDynamicPeakFloorNits(cc.tonemap.targetPeakNits, raisedFloor);
-            cbData[24] = LinearToPQScalar(floorNits / 10000.0f);
+            cb.pqSourcePeakCB = LinearToPQScalar(floorNits / 10000.0f);
         } else {
             // Static: PQ of user-specified source peak (fallback 1000 nits)
             float srcPeak = (cc.tonemap.sourcePeakNits > 0.0f) ? cc.tonemap.sourcePeakNits : 1000.0f;
-            cbData[24] = LinearToPQScalar(srcPeak / 10000.0f);
+            cb.pqSourcePeakCB = LinearToPQScalar(srcPeak / 10000.0f);
         }
-        cbData[25] = cc.tonemap.targetPeakNits;
-        cbData[26] = cc.tonemap.dynamicPeak ? 1.0f : 0.0f;  // tonemapDynamic
-        cbData[27] = (cc.grayscale.use24Gamma && !mhcGs) ? 1.0f : 0.0f;  // grayscale24 (MHC bakes into 1D LUT)
+        cb.tonemapTargetPeak = cc.tonemap.targetPeakNits;
+        cb.tonemapDynamic = cc.tonemap.dynamicPeak ? 1.0f : 0.0f;
+        cb.grayscale24 = (cc.grayscale.use24Gamma && !mhcGs) ? 1.0f : 0.0f;  // MHC bakes into 1D LUT
         // Row 7: Grayscale peak + ACM flag
-        cbData[28] = cc.grayscale.peakNits;  // grayscalePeakNits (HDR only)
-        cbData[29] = ctx->isFP16SDR ? 1.0f : 0.0f;  // ACM: FP16 SDR, input is linear scRGB
-        cbData[30] = LinearToPQScalar(cc.tonemap.targetPeakNits / 10000.0f);  // pqTargetPeak (precomputed)
-        cbData[31] = LinearToPQScalar((std::max)(cc.grayscale.peakNits, 1.0f) / 10000.0f);  // pqGrayscalePeak (precomputed)
+        cb.grayscalePeakNits = cc.grayscale.peakNits;  // HDR only
+        cb.isFP16SDR = ctx->isFP16SDR ? 1.0f : 0.0f;  // ACM: FP16 SDR, input is linear scRGB
+        cb.pqTargetPeak = LinearToPQScalar(cc.tonemap.targetPeakNits / 10000.0f);
+        cb.pqGrayscalePeak = LinearToPQScalar((std::max)(cc.grayscale.peakNits, 1.0f) / 10000.0f);
         // Rows 8-15: Red channel grayscale (32 floats)
         // Rows 16-23: Green channel grayscale (32 floats)
         // Rows 24-31: Blue channel grayscale (32 floats)
@@ -469,13 +467,13 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
                 if (!gsRef.ictcpValid) ComputeGrayscaleICtCpOffsets(gsRef);
                 for (int i = 0; i < 32; i++) {
                     if (i < cc.grayscale.pointCount) {
-                        cbData[32 + i] = cc.grayscale.ictcpI[i];   // delta I
-                        cbData[64 + i] = cc.grayscale.ictcpCt[i];  // delta Ct
-                        cbData[96 + i] = cc.grayscale.ictcpCp[i];  // delta Cp
+                        cb.grayscaleR[i] = cc.grayscale.ictcpI[i];   // delta I
+                        cb.grayscaleG[i] = cc.grayscale.ictcpCt[i];  // delta Ct
+                        cb.grayscaleB[i] = cc.grayscale.ictcpCp[i];  // delta Cp
                     } else {
-                        cbData[32 + i] = 0.0f;  // identity: zero delta
-                        cbData[64 + i] = 0.0f;
-                        cbData[96 + i] = 0.0f;
+                        cb.grayscaleR[i] = 0.0f;  // identity: zero delta
+                        cb.grayscaleG[i] = 0.0f;
+                        cb.grayscaleB[i] = 0.0f;
                     }
                 }
             } else {
@@ -484,13 +482,13 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
                     float t = (cc.grayscale.pointCount > 1) ? (float)i / (float)(cc.grayscale.pointCount - 1) : 0.0f;
                     auto safeVal = [&](float v) -> float { return (i > 0 && v == 0.0f) ? t : v; };
                     if (i < cc.grayscale.pointCount) {
-                        cbData[32 + i] = safeVal(cc.grayscale.pointsR[i]);
-                        cbData[64 + i] = safeVal(cc.grayscale.pointsG[i]);
-                        cbData[96 + i] = safeVal(cc.grayscale.pointsB[i]);
+                        cb.grayscaleR[i] = safeVal(cc.grayscale.pointsR[i]);
+                        cb.grayscaleG[i] = safeVal(cc.grayscale.pointsG[i]);
+                        cb.grayscaleB[i] = safeVal(cc.grayscale.pointsB[i]);
                     } else {
-                        cbData[32 + i] = t;
-                        cbData[64 + i] = t;
-                        cbData[96 + i] = t;
+                        cb.grayscaleR[i] = t;
+                        cb.grayscaleG[i] = t;
+                        cb.grayscaleB[i] = t;
                     }
                 }
             }
@@ -502,13 +500,13 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
                 float identity = t * t;  // SDR sqrt distribution identity
                 auto safeVal = [&](float v) -> float { return (i > 0 && v == 0.0f) ? identity : v; };
                 if (i < cc.grayscale.pointCount) {
-                    cbData[32 + i] = safeVal(cc.grayscale.pointsR[i]);
-                    cbData[64 + i] = safeVal(cc.grayscale.pointsG[i]);
-                    cbData[96 + i] = safeVal(cc.grayscale.pointsB[i]);
+                    cb.grayscaleR[i] = safeVal(cc.grayscale.pointsR[i]);
+                    cb.grayscaleG[i] = safeVal(cc.grayscale.pointsG[i]);
+                    cb.grayscaleB[i] = safeVal(cc.grayscale.pointsB[i]);
                 } else {
-                    cbData[32 + i] = identity;
-                    cbData[64 + i] = identity;
-                    cbData[96 + i] = identity;
+                    cb.grayscaleR[i] = identity;
+                    cb.grayscaleG[i] = identity;
+                    cb.grayscaleB[i] = identity;
                 }
             }
         }
@@ -520,40 +518,41 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
             }
             float elapsed = std::chrono::duration<float>(
                 std::chrono::steady_clock::now() - s_motionBarOrigin).count();
-            cbData[128] = 1.0f;  // motionBarEnabled
-            cbData[129] = fmodf(elapsed * 0.5f, 1.0f);  // position: 0.5 traversals/sec
+            cb.motionBarEnabled = 1.0f;
+            cb.motionBarPosition = fmodf(elapsed * 0.5f, 1.0f);  // 0.5 traversals/sec
         } else {
-            cbData[128] = 0.0f;
-            cbData[129] = 0.0f;
+            cb.motionBarEnabled = 0.0f;
+            cb.motionBarPosition = 0.0f;
         }
-        cbData[130] = useICtCp ? 1.0f : 0.0f;  // grayscaleICtCp
+        cb.grayscaleICtCp = useICtCp ? 1.0f : 0.0f;
         // Live edit preview (mhc_preview.h): the stage this context pulled, in the mode it is for.
         const bool mhcPreview = ctx->mhcPreviewOn && ctx->mhcPreviewHdr == ctx->isHDREnabled;
         // HDR output dither after the LUT (shared/hdr_dither.h): +-1 LSB of 10-bit PQ, TPDF; 0 = off
-        // Processing = LUT, tonemap, a shader correction (primaries / grayscale / WB / desktop gamma) or the preview.
-        cbData[131] = DlutHdrDitherLsb(ctx->isHDREnabled,
-                                       cbData[6] < 0.5f || cbData[10] > 0.5f || cbData[7] > 0.5f
-                                           || cbData[9] > 0.5f || cbData[4] > 0.5f || mhcPreview,
-                                       g_hdrDither.load());
-        // Rows 33-35 (cbData[132..143]): the preview's as-applied matrix rows; .w = on, LUT entries, reserved.
-        for (int row = 0; row < 3; row++)
-            for (int col = 0; col < 3; col++) cbData[132 + row * 4 + col] = ctx->mhcPreviewMatrix[row * 3 + col];
-        cbData[135] = mhcPreview ? 1.0f : 0.0f;
-        cbData[139] = (float)ctx->mhcPreviewLutSize;
-        cbData[143] = 0.0f;
-        // Row 36: desktop gamma reference white in scRGB units + its reciprocal, computed here so an 80-nit
-        // white is exactly 1.0 (the scale the fixed-80-nit desktop gamma used).
+        cb.hdrDitherLsb = DlutHdrDitherLsb(ctx->isHDREnabled,
+                                           cb.usePassthrough < 0.5f || cb.tonemapEnabled > 0.5f || cb.useManualCorrection > 0.5f
+                                               || cb.grayscaleEnabled > 0.5f || cb.desktopGamma > 0.5f || mhcPreview,
+                                           g_hdrDither.load());
+        // Rows 33-35: the preview's as-applied matrix rows; .w = on, LUT entries, reserved.
+        for (int col = 0; col < 3; col++) {
+            cb.mhcPreviewRow0[col] = ctx->mhcPreviewMatrix[0 * 3 + col];
+            cb.mhcPreviewRow1[col] = ctx->mhcPreviewMatrix[1 * 3 + col];
+            cb.mhcPreviewRow2[col] = ctx->mhcPreviewMatrix[2 * 3 + col];
+        }
+        cb.mhcPreviewRow0[3] = mhcPreview ? 1.0f : 0.0f;
+        cb.mhcPreviewRow1[3] = (float)ctx->mhcPreviewLutSize;
+        cb.mhcPreviewRow2[3] = 0.0f;
+        // Row 36: desktop gamma reference white in scRGB units + its reciprocal
         const float sdrWhiteScRGB = curSdrWhiteNits / 80.0f;
-        cbData[144] = sdrWhiteScRGB;
-        cbData[145] = 1.0f / sdrWhiteScRGB;
-        cbData[146] = 0.0f;
-        cbData[147] = 0.0f;
-        std::memcpy(mapped.pData, cbLocal, sizeof(cbLocal));
+        cb.sdrWhiteScRGB = sdrWhiteScRGB;
+        cb.sdrWhiteScRGBRcp = 1.0f / sdrWhiteScRGB;
+        cb._pad[0] = 0.0f;
+        cb._pad[1] = 0.0f;
+        std::memcpy(mapped.pData, &cb, sizeof(cb));
         g_context->Unmap(g_constantBuffer, 0);
         {
             unsigned long long h = 1469598103934665603ull;
-            const unsigned char* b = (const unsigned char*)cbLocal;
-            for (size_t i = 0; i < sizeof(cbLocal); i++) { h ^= b[i]; h *= 1099511628211ull; }
+            const unsigned char* b = reinterpret_cast<const unsigned char*>(&cb);
+            for (size_t i = 0; i < sizeof(cb); i++) { h ^= b[i]; h *= 1099511628211ull; }
             ctx->mainCbHash = h;
         }
 

@@ -9,6 +9,7 @@
 #include "dwm_hook_host_alive.h"
 #include "dwm_hook_unload.h"
 #include "dwm_hook_security.h"   // explicit descriptors for heartbeat and unload events (stack-built: DllMain)
+#include "dwm_hook_scan.h"       // shared AOB matcher and RIP-relative registry-global derivation
 #include "hook_log.h"
 #include "hook_lut.h"
 #include "hook_render.h"
@@ -139,51 +140,13 @@ static unsigned char* g_overlaysEnabledPatchAddr = NULL;
 //     call [rip+<registry read helper>]
 //     mov  dword ptr [rip+<global>], eax    ; 89 /r       mod=00 rm=101
 
-static const unsigned char* FindBytesInImage(const unsigned char* hay, size_t haySize,
-                                             const unsigned char* pat, size_t patLen)
-{
-	if (patLen == 0 || haySize < patLen) return NULL;
-	const unsigned char first = pat[0];
-	for (size_t i = 0; i + patLen <= haySize; i++) {
-		if (hay[i] != first) continue;
-		size_t k = 1;
-		for (; k < patLen; k++) if (hay[i + k] != pat[k]) break;
-		if (k == patLen) return hay + i;
-	}
-	return NULL;
-}
-
-// Window (in bytes) after the name-string lea in which the storing instruction
-// must appear. Generous enough to clear the argument setup and the call, tight
-// enough that it cannot wander into an unrelated store.
-static const size_t kRegistryStoreWindow = 0x80;
-
 static int* DeriveRegistryGlobalInner(const unsigned char* modBase, size_t modSize,
                                       const unsigned char* nameUtf16, size_t nameBytes)
 {
-	// nameBytes includes the wide NUL, so this only matches whole value names.
-	const unsigned char* str = FindBytesInImage(modBase, modSize, nameUtf16, nameBytes);
-	if (str == NULL) return NULL;
-
-	for (size_t i = 0; i + 7 <= modSize; i++) {
-		const unsigned char* p = modBase + i;
-		if ((p[0] != 0x48 && p[0] != 0x4C) || p[1] != 0x8D || (p[2] & 0xC7) != 0x05)
-			continue;
-		if (p + 7 + *(const int*)(p + 3) != str)
-			continue;
-
-		const unsigned char* q   = p + 7;
-		const unsigned char* lim = q + kRegistryStoreWindow;
-		if (lim > modBase + modSize - 6) lim = modBase + modSize - 6;
-		for (; q < lim; q++) {
-			if (q[0] != 0x89 || (q[1] & 0xC7) != 0x05) continue;
-			const unsigned char* tgt = q + 6 + *(const int*)(q + 2);
-			if (tgt >= modBase && tgt + sizeof(int) <= modBase + modSize)
-				return (int*)tgt;
-			break;
-		}
-	}
-	return NULL;
+	size_t rva = 0;
+	if (!dwm_scan::DeriveRegistryGlobalRva(modBase, modSize, nameUtf16, nameBytes, rva))
+		return NULL;
+	return (int*)(modBase + rva);
 }
 
 static int* DeriveRegistryGlobal(const unsigned char* modBase, size_t modSize,
@@ -767,14 +730,8 @@ static DWORD ReadHostPid(bool* aliveMutex)
 
 bool aob_match_inverse(const void* buf1, const void* mask, const int buf_len)
 {
-	for (int i = 0; i < buf_len; ++i)
-	{
-		if (((unsigned char*)buf1)[i] != ((unsigned char*)mask)[i] && ((unsigned char*)mask)[i] != '?')
-		{
-			return true;
-		}
-	}
-	return false;
+	return dwm_scan::AobMismatch((const unsigned char*)buf1, (const unsigned char*)mask,
+	                             buf_len > 0 ? (size_t)buf_len : 0u);
 }
 
 // The 24H2-build path choice (DllMain, OS build 26100..26199 only): does this dwmcore carry the 25H2 code? Both 25H2

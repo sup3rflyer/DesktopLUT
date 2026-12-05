@@ -217,8 +217,7 @@ bool InitD3D() {
 
     // Create constant buffer for shader parameters
     D3D11_BUFFER_DESC cbDesc = {};
-    cbDesc.ByteWidth = 592;  // 148 floats (37 float4s) - grayscaleR/G/B[8] + motion bar + full-preview matrix (132-143)
-                             //   + desktop gamma SDR white (144-145)
+    cbDesc.ByteWidth = sizeof(OverlayLutParamsCB);  // 148 floats (37 float4s) = 592 bytes
     cbDesc.Usage = D3D11_USAGE_DYNAMIC;
     cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;

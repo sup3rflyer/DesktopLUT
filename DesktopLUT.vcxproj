@@ -189,6 +189,7 @@
     <ClInclude Include="src\dwm_hook_build.h" />
     <ClInclude Include="src\dwmcore_scan.h" />
     <ClInclude Include="shared\dwm_hook_patterns.h" />
+    <ClInclude Include="shared\dwm_hook_scan.h" />
     <ClInclude Include="shared\dwm_hook_host_alive.h" />
     <ClInclude Include="shared\dwm_hook_unload.h" />
     <ClInclude Include="shared\dwm_hook_paths.h" />

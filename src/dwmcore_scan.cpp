@@ -4,6 +4,7 @@
 
 #include "dwmcore_scan.h"
 #include "../shared/dwm_hook_patterns.h"
+#include "../shared/dwm_hook_scan.h"
 
 #include <windows.h>
 #include <cstring>
@@ -19,11 +20,9 @@ bool ReadAt(const std::vector<unsigned char>& f, size_t off, T& out) {
     return true;
 }
 
-// DllMain's aob_match_inverse: true = MISMATCH ('?' in the pattern matches anything).
+// Shared AOB matcher (shared/dwm_hook_scan.h): true = MISMATCH ('?' matches anything).
 bool AobMismatch(const unsigned char* buf, const unsigned char* pat, size_t len) {
-    for (size_t i = 0; i < len; ++i)
-        if (buf[i] != pat[i] && pat[i] != '?') return true;
-    return false;
+    return dwm_scan::AobMismatch(buf, pat, len);
 }
 
 int32_t ReadI32(const std::vector<unsigned char>& img, size_t off) {
@@ -54,38 +53,11 @@ DwmcoreVersion FindFixedFileVersion(const std::vector<unsigned char>& img) {
     return v;
 }
 
-// --- DllMain's registry-global derivation (DeriveRegistryGlobalInner / ResolveDisableIndependentFlip), on RVAs ---
-
-const size_t kRegistryStoreWindow = 0x80;   // dllmain.cpp kRegistryStoreWindow
-
-bool FindBytes(const std::vector<unsigned char>& img, const unsigned char* pat, size_t len, size_t& at) {
-    if (len == 0 || img.size() < len) return false;
-    for (size_t i = 0; i + len <= img.size(); i++) {
-        if (img[i] != pat[0]) continue;
-        if (memcmp(img.data() + i, pat, len) == 0) { at = i; return true; }
-    }
-    return false;
-}
+// --- Shared registry-global derivation (shared/dwm_hook_scan.h) ---
 
 bool DeriveRegistryGlobal(const std::vector<unsigned char>& img, const wchar_t* name, size_t nameBytes, size_t& out) {
-    size_t str = 0;
-    if (!FindBytes(img, reinterpret_cast<const unsigned char*>(name), nameBytes, str)) return false;
-    const size_t n = img.size();
-    for (size_t i = 0; i + 7 <= n; i++) {
-        const unsigned char* p = img.data() + i;
-        if ((p[0] != 0x48 && p[0] != 0x4C) || p[1] != 0x8D || (p[2] & 0xC7) != 0x05) continue;
-        if ((int64_t)i + 7 + ReadI32(img, i + 3) != (int64_t)str) continue;
-        size_t q = i + 7;
-        size_t lim = q + kRegistryStoreWindow;
-        if (lim > n - 6) lim = n - 6;
-        for (; q < lim; q++) {
-            if (img[q] != 0x89 || (img[q + 1] & 0xC7) != 0x05) continue;
-            const int64_t tgt = (int64_t)q + 6 + ReadI32(img, q + 2);
-            if (tgt >= 0 && (uint64_t)tgt + sizeof(int) <= n) { out = (size_t)tgt; return true; }
-            break;
-        }
-    }
-    return false;
+    return dwm_scan::DeriveRegistryGlobalRva(
+        img.data(), img.size(), reinterpret_cast<const unsigned char*>(name), nameBytes, out);
 }
 
 void ResolveDisableIndependentFlip(const std::vector<unsigned char>& img, size_t otm, DwmcoreScan& s) {

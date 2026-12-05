@@ -280,6 +280,7 @@
     <ClInclude Include="src\ipc_validate.h" />
     <ClInclude Include="src\shell_open.h" />
     <ClInclude Include="src\dwm_hook_stability.h" />
+    <ClInclude Include="shared\dwm_hook_scan.h" />
     <ClInclude Include="shared\fald_shader_set.h" />
     <ClInclude Include="tests\doctest.h" />
     <ClInclude Include="tests\fixtures\edid_samples.h" />
