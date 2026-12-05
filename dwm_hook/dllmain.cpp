@@ -282,25 +282,29 @@ static DWORD g_hostPid = 0;
 static bool g_hostAliveMutexOffered = false;   // host.pid said the host owns its liveness mutex
 static HANDLE g_hostMonitorThread = NULL;
 static HANDLE g_hostMonitorStopEvent = NULL;
-static std::atomic<bool> g_hookReverted{false};  // Set when the monitor thread reverted, prevents double-revert in DLL_PROCESS_DETACH
+static SRWLOCK g_revertLock = SRWLOCK_INIT;
+static bool g_hookRevertedDone = false;        // protected by g_revertLock: ensures concurrent callers wait for completion
+static std::atomic<bool> g_hooksInstalled{ false };
 
 // --- Leaving dwm.exe (shared/dwm_hook_unload.h) ---
 // The DLL is unmapped only after it has seen that no thread of dwm.exe is inside it. g_hookCalls counts the threads
-// inside detours (DwmHookCallScope, every detour's first statement) and the DLL's own two threads (the monitor thread,
-// the unload thread) for as long as they live; the trampoline slots are remembered so the frozen look
+// inside detours (DwmHookCallScope, every detour's first statement) and the DLL's own threads (the attach worker,
+// monitor thread, unload thread) for as long as they live; the trampoline slots are remembered so the frozen look
 // (DwmHookThreadsOutside) can also see a thread that sits on MinHook's relay jump.
 static HMODULE g_hModule = NULL;
 static DwmHookCallGate g_hookCalls;
 static void* g_trampolines[32] = {};
 static int g_numTrampolines = 0;
 static bool g_trampolinesUntracked = false;       // more hooks than slots: never claim "nobody inside"
-static bool g_unloadPrepared = false;             // the unload thread drained and tore down: DLL_PROCESS_DETACH has nothing left
+static std::atomic<bool> g_unloadPrepared{ false }; // the unload/attach-fail thread drained and tore down
 // The unload thread: parked since attach on { its stop event, the host's request } (UnloadThreadFunc). The host never
 // starts a thread in here: a thread whose start address is inside the DLL is inside it before anything can count it.
 static HANDLE g_unloadThread = NULL;
 static HANDLE g_unloadThreadStopEvent = NULL;     // manual-reset; set by DLL_PROCESS_DETACH of a plain FreeLibrary
 static HANDLE g_unloadRequestEvent = NULL;        // named, auto-reset: the host asks (DWM_HOOK_UNLOAD_REQUEST_EVENT_FMT)
 static HANDLE g_unloadBusyEvent = NULL;           // named, manual-reset: this DLL refused and stays loaded
+static HANDLE g_attachWorkerThread = NULL;        // offloads heavy attach work outside LdrpLoaderLock
+static HANDLE g_attachDoneEvent = NULL;           // named, manual-reset: signaled when attach worker finishes staging/hooks
 
 static MH_STATUS HookCreateTracked(LPVOID target, LPVOID detour, LPVOID* original)
 {
@@ -376,28 +380,147 @@ static bool DisableHooksChecked()
 	return false;
 }
 
+// Atomically patch or restore the first 3 bytes of OverlaysEnabled while every other thread of dwm.exe is frozen
+// and verified to have RIP outside [func, func + 17). Never writes 0xCC to bytes 3..16; preserves bytes 3..7 verbatim
+// via InterlockedExchange64 when 8-byte aligned (or under the full thread freeze otherwise).
+static bool PatchOverlaysEnabledSafely(unsigned char* func, const unsigned char newBytes[3], bool saveOrig)
+{
+	if (!func) return false;
+	const DWORD pid = GetCurrentProcessId(), self = GetCurrentThreadId();
+	const uintptr_t rangeBegin = (uintptr_t)func;
+	const uintptr_t rangeEnd = rangeBegin + 17;
+
+	for (int attempt = 0; attempt < 10; attempt++) {
+		DWORD tids[kDwmHookMaxFrozenThreads];
+		HANDLE held[kDwmHookMaxFrozenThreads];
+		int numTids = 0;
+
+		HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+		if (snap == INVALID_HANDLE_VALUE) return false;
+		THREADENTRY32 te{};
+		te.dwSize = sizeof(te);
+		BOOL more = Thread32First(snap, &te);
+		DWORD enumErr = more ? ERROR_SUCCESS : GetLastError();
+		bool tooMany = false;
+		while (more) {
+			if (te.th32OwnerProcessID == pid && te.th32ThreadID != self) {
+				if (numTids == kDwmHookMaxFrozenThreads) { tooMany = true; break; }
+				tids[numTids++] = te.th32ThreadID;
+			}
+			te.dwSize = sizeof(te);
+			more = Thread32Next(snap, &te);
+			if (!more) enumErr = GetLastError();
+		}
+		CloseHandle(snap);
+		if (tooMany || enumErr != ERROR_NO_MORE_FILES) return false;
+
+		int numHeld = 0;
+		bool busy = false;
+		bool unseen = false;
+		for (int i = 0; i < numTids; i++) {
+			HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+			                      FALSE, tids[i]);
+			if (!t) {
+				if (GetLastError() != ERROR_INVALID_PARAMETER) unseen = true;
+				continue;
+			}
+			if (GetProcessIdOfThread(t) != pid) { CloseHandle(t); continue; }
+			if (SuspendThread(t) == (DWORD)-1) {
+				if (WaitForSingleObject(t, 0) != WAIT_OBJECT_0) unseen = true;
+				CloseHandle(t);
+				continue;
+			}
+			held[numHeld++] = t;
+			CONTEXT ctx{};
+			ctx.ContextFlags = CONTEXT_CONTROL;
+			if (!GetThreadContext(t, &ctx)) { unseen = true; continue; }
+			const uintptr_t ip = (uintptr_t)ctx.Rip;
+			if (ip >= rangeBegin && ip < rangeEnd) busy = true;
+		}
+
+		bool patched = false;
+		if (!busy && !unseen) {
+			DWORD oldProt = 0;
+			if (VirtualProtect(func, 17, PAGE_EXECUTE_READWRITE, &oldProt)) {
+				if (saveOrig) memcpy(g_overlaysEnabledOrigBytes, func, 17);
+				if (((uintptr_t)func & 7u) == 0u) {
+					LONG64 word = 0;
+					memcpy(&word, func, sizeof(word));
+					unsigned char* wb = (unsigned char*)&word;
+					wb[0] = newBytes[0];
+					wb[1] = newBytes[1];
+					wb[2] = newBytes[2];
+					InterlockedExchange64((volatile LONG64*)func, word);
+				} else {
+					func[0] = newBytes[0];
+					func[1] = newBytes[1];
+					func[2] = newBytes[2];
+				}
+				DWORD dummy = 0;
+				VirtualProtect(func, 17, oldProt, &dummy);
+				FlushInstructionCache(GetCurrentProcess(), func, 8);
+				patched = true;
+			}
+		}
+
+		for (int i = numHeld - 1; i >= 0; i--) {
+			ResumeThread(held[i]);
+			CloseHandle(held[i]);
+		}
+		if (patched) return true;
+		if (!busy) return false;
+		Sleep(2);
+	}
+	return false;
+}
+
 // DWM's globals and the OverlaysEnabled bytes back as they were, then the hooks off (DisableHooksChecked: whoever
-// goes on to unload asks again and reads the answer). Callers hold g_hookReverted.exchange(true).
+// goes on to unload asks again and reads the answer). Serialized under g_revertLock so a concurrent caller
+// (HostMonitorThreadFunc vs UnloadNow vs DLL_PROCESS_DETACH) waits until restoration finishes rather than racing ahead.
 static void RestorePatchesAndDisableHooks()
 {
 	if (g_overlayTestModePatched && g_pOverlayTestMode != NULL) {
 		__try { *g_pOverlayTestMode = g_savedOverlayTestMode; }
 		__except (EXCEPTION_EXECUTE_HANDLER) {}
+		g_overlayTestModePatched = false;
 	}
 	if (g_disableIndependentFlipPatched && g_pDisableIndependentFlip != NULL) {
 		__try { *g_pDisableIndependentFlip = g_savedDisableIndependentFlip; }
 		__except (EXCEPTION_EXECUTE_HANDLER) {}
+		g_disableIndependentFlipPatched = false;
 	}
 	if (g_overlaysEnabledPatchAddr != NULL) {
-		DWORD oldProt;
-		if (VirtualProtect(g_overlaysEnabledPatchAddr, 17, PAGE_EXECUTE_READWRITE, &oldProt)) {
-			memcpy(g_overlaysEnabledPatchAddr, g_overlaysEnabledOrigBytes, 17);
-			VirtualProtect(g_overlaysEnabledPatchAddr, 17, oldProt, &oldProt);
-			FlushInstructionCache(GetCurrentProcess(), g_overlaysEnabledPatchAddr, 17);
-		}
+		unsigned char* addr = g_overlaysEnabledPatchAddr;
 		g_overlaysEnabledPatchAddr = NULL;
+		if (!PatchOverlaysEnabledSafely(addr, g_overlaysEnabledOrigBytes, false)) {
+			// Fallback if thread enumeration failed during detach: restore only the 3 patched bytes + flush.
+			DWORD oldProt = 0;
+			if (VirtualProtect(addr, 8, PAGE_EXECUTE_READWRITE, &oldProt)) {
+				if (((uintptr_t)addr & 7u) == 0u) {
+					LONG64 word = 0;
+					memcpy(&word, addr, sizeof(word));
+					memcpy(&word, g_overlaysEnabledOrigBytes, 3);
+					InterlockedExchange64((volatile LONG64*)addr, word);
+				} else {
+					memcpy(addr, g_overlaysEnabledOrigBytes, 3);
+				}
+				DWORD dummy = 0;
+				VirtualProtect(addr, 8, oldProt, &dummy);
+				FlushInstructionCache(GetCurrentProcess(), addr, 8);
+			}
+		}
 	}
 	DisableHooksChecked();
+}
+
+static void EnsurePatchesRestoredAndHooksDisabled()
+{
+	AcquireSRWLockExclusive(&g_revertLock);
+	if (!g_hookRevertedDone) {
+		RestorePatchesAndDisableHooks();
+		g_hookRevertedDone = true;
+	}
+	ReleaseSRWLockExclusive(&g_revertLock);
 }
 
 // Waits until no thread of dwm.exe is inside this DLL (shared/dwm_hook_unload.h): the count of threads inside reads 0
@@ -458,22 +581,28 @@ static bool DrainHookThreads(unsigned budgetMs, char* why = NULL, size_t whyByte
 
 // Everything a detour could touch, freed. Only after DrainHookThreads returned true (or, in DLL_PROCESS_DETACH of a
 // plain FreeLibrary, when the image is about to be unmapped whatever this does).
-static void TeardownAfterDrain()
+// `closeUnloadEvents`: false on the unload-thread path so g_unloadRequestEvent stays open until after
+// UninitializeStuff() and g_unloadPrepared = true, right before FreeLibraryAndExitThread.
+static void TeardownAfterDrain(bool closeUnloadEvents)
 {
 	// MinHook's trampoline pages too (also when the monitor thread did the revert: it only disables, and a hook that
 	// cannot render is unloaded by a live host on every re-injection).
 	HookUninitialize();
+	if (g_attachWorkerThread) { CloseHandle(g_attachWorkerThread); g_attachWorkerThread = NULL; }
+	CloseHandleOnce(&g_attachDoneEvent);
 	if (g_hostMonitorThread) { CloseHandle(g_hostMonitorThread); g_hostMonitorThread = NULL; }
 	if (g_hostMonitorStopEvent) { CloseHandle(g_hostMonitorStopEvent); g_hostMonitorStopEvent = NULL; }
 	if (g_unloadThread) { CloseHandle(g_unloadThread); g_unloadThread = NULL; }
 	if (g_unloadThreadStopEvent) { CloseHandle(g_unloadThreadStopEvent); g_unloadThreadStopEvent = NULL; }
-	if (g_unloadRequestEvent) { CloseHandle(g_unloadRequestEvent); g_unloadRequestEvent = NULL; }
-	if (g_unloadBusyEvent) { CloseHandle(g_unloadBusyEvent); g_unloadBusyEvent = NULL; }
 	CloseHandleOnce(&g_hookFailedEvent);
 	if (g_sharedConfig) { UnmapViewOfFile((void*)g_sharedConfig); g_sharedConfig = NULL; }
 	if (g_sharedMemHandle) { CloseHandle(g_sharedMemHandle); g_sharedMemHandle = NULL; }
 	ReleaseMhcPreviewMapping();
 	UninitializeStuff();
+	if (closeUnloadEvents) {
+		CloseHandleOnce(&g_unloadRequestEvent);
+		CloseHandleOnce(&g_unloadBusyEvent);
+	}
 }
 
 // The host is gone, or this hook cannot render: put DWM back as it was and close the heartbeat. The DLL stays loaded,
@@ -484,7 +613,7 @@ static void RevertHook(bool hostGone)
 	log_to_file(hostGone ? "Host process exited unexpectedly, reverting DWM hook..."
 	                     : "The hook's rendering resources could not be created, reverting DWM hook (the host re-injects)...");
 
-	if (!g_hookReverted.exchange(true)) RestorePatchesAndDisableHooks();
+	EnsurePatchesRestoredAndHooksDisabled();
 
 	// Close heartbeat event so the host's watchdog (this host, or a restarted one) sees the hook as gone; with it the
 	// live panel-delivery capability. Nothing else tells a host that a hook works.
@@ -623,8 +752,8 @@ static DWORD ReadHostPid(bool* aliveMutex)
 	char pidPath[MAX_PATH] = {0};
 	if (!DwmHookStagePathA(DWM_HOOK_HOST_PID_FILE_A, pidPath, sizeof(pidPath))) return 0;
 
-	FILE* pf = fopen(pidPath, "r");
-	if (!pf) return 0;
+	FILE* pf = NULL;
+	if (fopen_s(&pf, pidPath, "r") != 0 || !pf) return 0;
 
 	char text[96] = {0};
 	const size_t n = fread(text, 1, sizeof(text) - 1, pf);
@@ -684,7 +813,8 @@ static int g_suspiciousChangeCount = 0;
 static void UpdateLocalTonemapFromShared() {
 	if (!g_sharedConfig) return;
 
-	uint32_t v1 = g_sharedConfig->version;
+	const volatile uint32_t* verPtr = reinterpret_cast<const volatile uint32_t*>(&g_sharedConfig->version);
+	uint32_t v1 = *verPtr;
 	if (v1 == g_localConfigVersion) return;
 	if (v1 & 1) return;  // Odd version = writer in progress
 
@@ -697,13 +827,16 @@ static void UpdateLocalTonemapFromShared() {
 	       g_sharedHasTail ? sizeof(DwmHookSharedConfigEx) : sizeof(DwmHookSharedConfig));
 	DwmHookSharedConfig& local = localEx.head;
 
-	std::atomic_thread_fence(std::memory_order_acquire);
-	uint32_t v2 = g_sharedConfig->version;
+	std::atomic_thread_fence(std::memory_order_acq_rel);
+	uint32_t v2 = *verPtr;
 	if (v1 != v2) return;
 	const bool tailValid = g_sharedHasTail && localEx.tail.magic == DWM_HOOK_TAIL_MAGIC &&
 	                       localEx.tail.layoutVersion == DWM_HOOK_TAIL_LAYOUT_VERSION &&
 	                       localEx.tail.tuningBytes == sizeof(DwmHookFaldTuning);
 
+	AcquireSRWLockExclusive(&g_hookStateLock);
+	struct UnlockHookState { ~UnlockHookState() { ReleaseSRWLockExclusive(&g_hookStateLock); } } unlockState;
+	if (v1 == g_localConfigVersion) return;
 	g_localConfigVersion = local.version;
 
 	// Clamp numMonitors to prevent OOB from shared memory
@@ -835,12 +968,18 @@ static void UpdateLocalTonemapFromShared() {
 			tp.top = mc.top;
 			tp.enabled = (mc.tonemapEnabled != 0);
 			tp.curve = mc.tonemapCurve;
-			tp.sourcePeakNits = mc.sourcePeakNits;
-			tp.targetPeakNits = mc.targetPeakNits;
+			float srcPeak = mc.sourcePeakNits;
+			float tgtPeak = mc.targetPeakNits;
+			if (!std::isfinite(srcPeak)) srcPeak = 1000.0f;
+			if (!std::isfinite(tgtPeak)) tgtPeak = 400.0f;
+			if (srcPeak < 1.0f) srcPeak = 1.0f; else if (srcPeak > 10000.0f) srcPeak = 10000.0f;
+			if (tgtPeak < 1.0f) tgtPeak = 1.0f; else if (tgtPeak > 10000.0f) tgtPeak = 10000.0f;
+			tp.sourcePeakNits = srcPeak;
+			tp.targetPeakNits = tgtPeak;
 			tp.dynamicPeak = (mc.dynamicPeak != 0);
 			tp.lutOff = ((local.lutOffMask >> i) & 1u) != 0;
-			tp.pqSourcePeak = LinearToPQ(mc.sourcePeakNits / 10000.0f);
-			tp.pqTargetPeak = LinearToPQ(mc.targetPeakNits / 10000.0f);
+			tp.pqSourcePeak = LinearToPQ(srcPeak / 10000.0f);
+			tp.pqTargetPeak = LinearToPQ(tgtPeak / 10000.0f);
 			if (tp.dynamicPeak != prevDynamic) {
 				char msg[128];
 				snprintf(msg, sizeof(msg), "Tonemap update: mon(%d,%d) dynamic=%d src=%.0f tgt=%.0f pqSrc=%.4f pqTgt=%.4f",
@@ -985,6 +1124,27 @@ static auto CallMinHookTrampoline(Fn fn, Args... args) -> decltype(fn(args...))
 	return fn(args...);
 }
 
+// SEH-guarded rectVec reader (no C++ destructors): validates pointers and caps numRects <= 4096.
+static bool ReadRectVec(const rectVec* rv, struct tagRECT*& startOut, int& countOut)
+{
+	startOut = NULL;
+	countOut = 0;
+	__try
+	{
+		if (!rv || !rv->start || !rv->end || rv->end < rv->start) return false;
+		const ptrdiff_t diff = rv->end - rv->start;
+		if (diff < 0 || diff > 4096) return false;
+		startOut = rv->start;
+		countOut = (int)diff;
+		return true;
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER)
+	{
+		LOG_ONLY_ONCE("SEH exception reading rectVec — skipping LUT application");
+		return false;
+	}
+}
+
 long long COverlayContext_Present_hook_24h2(void* self, void* overlaySwapChain, unsigned int a3, rectVec* rectVec,
 	int a5, void* a6, bool a7)
 {
@@ -1007,7 +1167,10 @@ long long COverlayContext_Present_hook_24h2(void* self, void* overlaySwapChain, 
 			LogOverlaySwapChainInfoOnce(overlaySwapChain);
 		}
 
-		if (!rectVec || !rectVec->start || rectVec->end < rectVec->start) {
+		struct tagRECT* rects = NULL;
+		int numRects = 0;
+		if (!ReadRectVec(rectVec, rects, numRects)) {
+			MarkContextCopiesStale(self);
 			return CallMinHookTrampoline(COverlayContext_Present_orig_24h2, self, overlaySwapChain, a3, rectVec, a5, a6, a7);
 		}
 
@@ -1018,7 +1181,7 @@ long long COverlayContext_Present_hook_24h2(void* self, void* overlaySwapChain, 
 			ID3D11Texture2D* backBuffer = GetBackBuffer_25H2(overlaySwapChain);
 			if (backBuffer)
 			{
-				if (ApplyLUTDirect(self, backBuffer, rectVec->start, (int)(rectVec->end - rectVec->start)))
+				if (ApplyLUTDirect(self, backBuffer, rects, numRects))
 				{
 					SetLUTActive(self);
 					success = true;
@@ -1054,7 +1217,7 @@ long long COverlayContext_Present_hook_24h2(void* self, void* overlaySwapChain, 
 				LOG_ONLY_ONCE("Hardware protected - unsetting LUT active")
 				UnsetLUTActive(self);
 			}
-			else if (swapChain != NULL && ApplyLUT(self, swapChain, rectVec->start, (int)(rectVec->end - rectVec->start)))
+			else if (swapChain != NULL && ApplyLUT(self, swapChain, rects, numRects))
 			{
 				LOG_ONLY_ONCE("Setting LUTactive")
 				SetLUTActive(self);
@@ -1082,7 +1245,10 @@ long COverlayContext_Present_hook(void* self, void* overlaySwapChain, unsigned i
 	{
 		LOG_ONLY_ONCE("I am inside COverlayContext::Present hook inside the main if condition")
 
-		if (!rectVec || !rectVec->start || rectVec->end < rectVec->start) {
+		struct tagRECT* rects = NULL;
+		int numRects = 0;
+		if (!ReadRectVec(rectVec, rects, numRects)) {
+			MarkContextCopiesStale(self);
 			return CallMinHookTrampoline(COverlayContext_Present_orig, self, overlaySwapChain, a3, rectVec, a5, a6);
 		}
 
@@ -1100,7 +1266,7 @@ long COverlayContext_Present_hook(void* self, void* overlaySwapChain, unsigned i
 			LOG_ONLY_ONCE("Hardware protected - unsetting LUT active")
 			UnsetLUTActive(self);
 		}
-		else if (swapChain != NULL && ApplyLUT(self, swapChain, rectVec->start, (int)(rectVec->end - rectVec->start)))
+		else if (swapChain != NULL && ApplyLUT(self, swapChain, rects, numRects))
 		{
 			LOG_ONLY_ONCE("Setting LUTactive")
 			SetLUTActive(self);
@@ -1122,17 +1288,29 @@ CWindowContext_IsCandidateDirectFlipCompatbile_t* CWindowContext_IsCandidateDire
 // Check if any active processing (LUT or tonemap) requires DWM composition
 static bool HasActiveHookProcessing() {
 	if (numLuts > 0) return true;
+	AcquireSRWLockShared(&g_hookStateLock);
+	bool active = false;
 	// The tonemapper only runs on a display in HDR (RenderLUT: colorMode 1). The host sends the
 	// CONFIGURED flag so the hooks are installed at attach even while in SDR; a configured tonemapper
 	// on an SDR display must not keep every window from direct flip. Same debounced state as RenderLUT.
-	for (int i = 0; i < g_numLocalTonemap; i++) {
-		if (g_localTonemap[i].enabled && IsMonitorHdr(g_localTonemap[i].left, g_localTonemap[i].top)) return true;
+	for (int i = 0; i < g_numLocalTonemap && !active; i++) {
+		if (!g_localTonemap[i].enabled) continue;
+		for (int j = 0; j < g_numMonitorHdrStates; j++) {
+			if (g_monitorHdrStates[j].left == g_localTonemap[i].left &&
+			    g_monitorHdrStates[j].top == g_localTonemap[i].top) {
+				if (g_monitorHdrStates[j].isHdr) active = true;
+				break;
+			}
+		}
 	}
 	// FALD needs the composed frame too: a monitor with the layer on must not direct-flip past the hook
-	for (int i = 0; i < g_numLocalFald; i++) {
-		if (DwmHookFaldEnabled(g_localFald[i].flags) && FaldHasAnyPanelFile()) return true;
+	if (!active && FaldHasAnyPanelFile()) {
+		for (int i = 0; i < g_numLocalFald; i++) {
+			if (DwmHookFaldEnabled(g_localFald[i].flags)) { active = true; break; }
+		}
 	}
-	return false;
+	ReleaseSRWLockShared(&g_hookStateLock);
+	return active;
 }
 
 bool CWindowContext_IsCandidateDirectFlipCompatbile_hook(void* self, void* a2, bool a3)
@@ -1262,6 +1440,12 @@ static bool UnloadNow()
 {
 	log_to_file("Unload requested: hooks off, then waiting for dwm.exe's threads to leave the hook");
 
+	// Wait for the attach worker thread to finish exiting (so its CRT teardown completes before FreeLibraryAndExitThread).
+	if (g_attachWorkerThread && WaitForSingleObject(g_attachWorkerThread, kDwmHookUnloadDrainMs) != WAIT_OBJECT_0) {
+		log_to_file("Unload REFUSED: the attach worker thread did not end - staying loaded");
+		return false;
+	}
+
 	// The hooks first, and the answer read (whoever reverted earlier may have been told no): with a hook still live
 	// "nobody inside" would mean nothing the moment after it was seen. Refused here, nothing else has changed: the
 	// heartbeat stays open and the hook goes on working, which is what the host must go on believing.
@@ -1271,7 +1455,7 @@ static bool UnloadNow()
 	}
 	CloseHandleOnce(&g_heartbeatEvent);
 	CloseHandleOnce(&g_faldPanelLiveEvent);
-	if (!g_hookReverted.exchange(true)) RestorePatchesAndDisableHooks();
+	EnsurePatchesRestoredAndHooksDisabled();
 
 	// The monitor thread: stopped and waited for until it has ENDED. Its count goes down as its last statement, but
 	// its exit then still runs this image's per-thread CRT cleanup; outside the loader lock a join is possible.
@@ -1289,8 +1473,8 @@ static bool UnloadNow()
 		return false;
 	}
 
-	TeardownAfterDrain();
-	g_unloadPrepared = true;
+	TeardownAfterDrain(false);   // keep g_unloadRequestEvent open until g_unloadPrepared = true
+	g_unloadPrepared.store(true, std::memory_order_release);
 	log_to_file("Unload: no thread inside, resources released - unloading");
 	return true;
 }
@@ -1304,7 +1488,11 @@ static DWORD WINAPI UnloadThreadFunc(LPVOID)
 		if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) break;   // stop, or the wait failed
 		if (g_unloadBusyEvent) ResetEvent(g_unloadBusyEvent);
 		g_hookCalls.inside.fetch_sub(1, std::memory_order_acq_rel);
-		if (UnloadNow()) FreeLibraryAndExitThread(g_hModule, 0);   // does not return
+		if (UnloadNow()) {
+			CloseHandleOnce(&g_unloadRequestEvent);
+			CloseHandleOnce(&g_unloadBusyEvent);
+			FreeLibraryAndExitThread(g_hModule, 0);   // does not return
+		}
 		g_hookCalls.inside.fetch_add(1, std::memory_order_acq_rel);
 		if (g_unloadBusyEvent) SetEvent(g_unloadBusyEvent);        // the host stops waiting: still loaded
 	}
@@ -1312,146 +1500,111 @@ static DWORD WINAPI UnloadThreadFunc(LPVOID)
 	return 0;
 }
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
+// Heavy attach work — runs on a worker thread OUTSIDE LdrpLoaderLock so AOB scanning, file I/O,
+// MinHook thread freezes, and atomic OverlaysEnabled patching never deadlock under the loader lock.
+// Returns true if the DLL should stay resident (even in hookLevel=0 inert mode), false to self-unload.
+static bool AttachWorkerBody()
 {
-	switch (fdwReason)
+	log_to_file("AttachWorker: started (outside loader lock)");
 	{
-	case DLL_PROCESS_ATTACH:
+		char msg[MAX_PATH + 32];
+		snprintf(msg, sizeof(msg), "Hook folder: %s", g_hookDirs.root[0] ? g_hookDirs.root : "(unknown: no files)");
+		log_to_file(msg);
+	}
+	HMODULE dwmcore = GetModuleHandleW(L"dwmcore.dll");
+	if (!dwmcore) {
+		log_to_file("ERROR: dwmcore.dll not found — cannot set up hooks");
+		return false;
+	}
+	MODULEINFO moduleInfo;
+	if (!GetModuleInformation(GetCurrentProcess(), dwmcore, &moduleInfo, sizeof moduleInfo)) {
+		log_to_file("ERROR: GetModuleInformation failed for dwmcore.dll");
+		return false;
+	}
+
+	OSVERSIONINFOEX versionInfo;
+	ZeroMemory(&versionInfo, sizeof OSVERSIONINFOEX);
+	versionInfo.dwOSVersionInfoSize = sizeof OSVERSIONINFOEX;
+	versionInfo.dwBuildNumber = 22000;
+
+	OSVERSIONINFOEX versionInfo24h2;
+	ZeroMemory(&versionInfo24h2, sizeof OSVERSIONINFOEX);
+	versionInfo24h2.dwOSVersionInfoSize = sizeof OSVERSIONINFOEX;
+	versionInfo24h2.dwBuildNumber = 26100;
+
+	OSVERSIONINFOEX versionInfo25h2;
+	ZeroMemory(&versionInfo25h2, sizeof OSVERSIONINFOEX);
+	versionInfo25h2.dwOSVersionInfoSize = sizeof OSVERSIONINFOEX;
+	versionInfo25h2.dwBuildNumber = 26200;
+
+	ULONGLONG dwlConditionMask = 0;
+	VER_SET_CONDITION(dwlConditionMask, VER_BUILDNUMBER, VER_GREATER_EQUAL);
+
+	if (VerifyVersionInfo(&versionInfo25h2, VER_BUILDNUMBER, dwlConditionMask))
+	{
+		isWindows11_25h2 = true;
+	}
+	else if (VerifyVersionInfo(&versionInfo24h2, VER_BUILDNUMBER, dwlConditionMask))
+	{
+		// OS build 26100..26199. 24H2 and 25H2 share cumulative updates, so a patched 24H2 runs the same
+		// dwmcore.dll as 25H2 (26200 is an enablement package): the OS build does not say which code this
+		// dwmcore is. When the 25H2 set's anchors resolve, take the 25H2 path; otherwise the 24H2 path as
+		// before. Builds >= 26200 never reach this branch.
+		if (Dwmcore25h2AnchorsResolve((const unsigned char*)dwmcore, moduleInfo.SizeOfImage))
 		{
-			g_hModule = hModule;
-			// Force C locale so sscanf("%f") always uses '.' as decimal separator,
-			// regardless of the system locale. Without this, .cube LUT parsing breaks
-			// on European locales where ',' is the decimal separator.
-			setlocale(LC_NUMERIC, "C");
+			isWindows11_25h2 = true;
+			log_to_file("OS build 26100.x, but this dwmcore carries the 25H2 code: taking the 25H2 path");
+		}
+		else
+		{
+			isWindows11_24h2 = true;
+		}
+	}
+	else if (VerifyVersionInfo(&versionInfo, VER_BUILDNUMBER, dwlConditionMask))
+	{
+		isWindows11 = true;
+	}
+	else
+	{
+		isWindows11 = false;
+	}
 
-			// Everything this DLL reads or writes is next to its own module (hook_log.h): the log needs it first.
-			DwmHookInitDirs(hModule);
-			log_to_file("DLL_PROCESS_ATTACH: DllMain entered");
-			{
-				char msg[MAX_PATH + 32];
-				snprintf(msg, sizeof(msg), "Hook folder: %s", g_hookDirs.root[0] ? g_hookDirs.root : "(unknown: no files)");
-				log_to_file(msg);
-			}
-			// The unload request event exists from the first moment of this DLL (shared/dwm_hook_unload.h): a host
-			// that finds the module finds the event, whatever state the attach is in, and never mistakes this DLL
-			// for an older one it would FreeLibrary. Uses explicit DACLs (SYSTEM + Window Managers + Administrators).
-			{
-				DwmHookSd busySd, reqSd;
-				wchar_t requestName[96], busyName[96];
-				DwmHookUnloadRequestEventName(GetCurrentProcessId(), requestName, _countof(requestName));
-				DwmHookUnloadBusyEventName(GetCurrentProcessId(), busyName, _countof(busyName));
-				if (DwmHookObjectSd(busySd, DwmHookObjectKind::EventDllOwnsHostSignals)) {
-					g_unloadBusyEvent = CreateEventW(&busySd.sa, TRUE, FALSE, busyName);
-					if (g_unloadBusyEvent && GetLastError() == ERROR_ALREADY_EXISTS && !DwmHookHandleOwnerTrusted(g_unloadBusyEvent)) {
-						CloseHandle(g_unloadBusyEvent);
-						g_unloadBusyEvent = NULL;
+	// Read monitor metadata written by the injector (DXGI can't run inside DWM)
+	{
+		char monitorsPath[MAX_PATH] = {0};
+		DwmHookStagePathA(DWM_HOOK_MONITORS_FILE_A, monitorsPath, sizeof(monitorsPath));
+		FILE* mf = NULL;
+		if (monitorsPath[0] && fopen_s(&mf, monitorsPath, "r") == 0 && mf) {
+			int count = 0;
+			if (fscanf_s(mf, "%d", &count) == 1) {
+				for (int i = 0; i < count && g_numMonitorHdrStates < 16; i++) {
+					int left, top, w, h, bpc, hdr;
+					if (fscanf_s(mf, "%d %d %d %d %d %d", &left, &top, &w, &h, &bpc, &hdr) == 6) {
+						auto& ms = g_monitorHdrStates[g_numMonitorHdrStates];
+						ms.left = left; ms.top = top;
+						ms.width = (UINT)w; ms.height = (UINT)h;
+						ms.bpc = (UINT)bpc; ms.isHdr = (hdr != 0);
+
+						char msg[256];
+						snprintf(msg, sizeof(msg), "monitors.dat: (%d,%d) %s bpc=%u %ux%u",
+							left, top, ms.isHdr ? "HDR" : "SDR", ms.bpc, ms.width, ms.height);
+						log_to_file(msg);
+
+						g_numMonitorHdrStates++;
 					}
 				}
-				if (DwmHookObjectSd(reqSd, DwmHookObjectKind::EventDllOwnsHostSignals)) {
-					g_unloadRequestEvent = CreateEventW(&reqSd.sa, FALSE, FALSE, requestName);
-					if (g_unloadRequestEvent && GetLastError() == ERROR_ALREADY_EXISTS && !DwmHookHandleOwnerTrusted(g_unloadRequestEvent)) {
-						CloseHandle(g_unloadRequestEvent);
-						g_unloadRequestEvent = NULL;
-					}
-				}
 			}
-			HMODULE dwmcore = GetModuleHandle(L"dwmcore.dll");
-			if (!dwmcore) {
-				log_to_file("ERROR: dwmcore.dll not found — cannot set up hooks");
-				return FALSE;
-			}
-			MODULEINFO moduleInfo;
-			if (!GetModuleInformation(GetCurrentProcess(), dwmcore, &moduleInfo, sizeof moduleInfo)) {
-				log_to_file("ERROR: GetModuleInformation failed for dwmcore.dll");
-				return FALSE;
-			}
-
-			OSVERSIONINFOEX versionInfo;
-			ZeroMemory(&versionInfo, sizeof OSVERSIONINFOEX);
-			versionInfo.dwOSVersionInfoSize = sizeof OSVERSIONINFOEX;
-			versionInfo.dwBuildNumber = 22000;
-
-
-			OSVERSIONINFOEX versionInfo24h2;
-			ZeroMemory(&versionInfo24h2, sizeof OSVERSIONINFOEX);
-			versionInfo24h2.dwOSVersionInfoSize = sizeof OSVERSIONINFOEX;
-			versionInfo24h2.dwBuildNumber = 26100;
-
-
-			OSVERSIONINFOEX versionInfo25h2;
-			ZeroMemory(&versionInfo25h2, sizeof OSVERSIONINFOEX);
-			versionInfo25h2.dwOSVersionInfoSize = sizeof OSVERSIONINFOEX;
-			versionInfo25h2.dwBuildNumber = 26200;
-
-
-			ULONGLONG dwlConditionMask = 0;
-			VER_SET_CONDITION(dwlConditionMask, VER_BUILDNUMBER, VER_GREATER_EQUAL);
-
-			if (VerifyVersionInfo(&versionInfo25h2, VER_BUILDNUMBER, dwlConditionMask))
-			{
-				isWindows11_25h2 = true;
-			}
-			else if (VerifyVersionInfo(&versionInfo24h2, VER_BUILDNUMBER, dwlConditionMask))
-			{
-				// OS build 26100..26199. 24H2 and 25H2 share cumulative updates, so a patched 24H2 runs the same
-				// dwmcore.dll as 25H2 (26200 is an enablement package): the OS build does not say which code this
-				// dwmcore is. When the 25H2 set's anchors resolve, take the 25H2 path; otherwise the 24H2 path as
-				// before. Builds >= 26200 never reach this branch.
-				if (Dwmcore25h2AnchorsResolve((const unsigned char*)dwmcore, moduleInfo.SizeOfImage))
-				{
-					isWindows11_25h2 = true;
-					log_to_file("OS build 26100.x, but this dwmcore carries the 25H2 code: taking the 25H2 path");
-				}
-				else
-				{
-					isWindows11_24h2 = true;
-				}
-			}
-			else if (VerifyVersionInfo(&versionInfo, VER_BUILDNUMBER, dwlConditionMask))
-			{
-				isWindows11 = true;
-			}
-			else
-			{
-				isWindows11 = false;
-			}
-
-			// Read monitor metadata written by the injector (DXGI can't run inside DWM)
-			{
-				char monitorsPath[MAX_PATH] = {0};
-				DwmHookStagePathA(DWM_HOOK_MONITORS_FILE_A, monitorsPath, sizeof(monitorsPath));
-				FILE* mf = monitorsPath[0] ? fopen(monitorsPath, "r") : NULL;
-				if (mf) {
-					int count = 0;
-					if (fscanf(mf, "%d", &count) == 1) {
-						for (int i = 0; i < count && g_numMonitorHdrStates < 16; i++) {
-							int left, top, w, h, bpc, hdr;
-							if (fscanf(mf, "%d %d %d %d %d %d", &left, &top, &w, &h, &bpc, &hdr) == 6) {
-								auto& ms = g_monitorHdrStates[g_numMonitorHdrStates];
-								ms.left = left; ms.top = top;
-								ms.width = (UINT)w; ms.height = (UINT)h;
-								ms.bpc = (UINT)bpc; ms.isHdr = (hdr != 0);
-
-								char msg[256];
-								snprintf(msg, sizeof(msg), "monitors.dat: (%d,%d) %s bpc=%u %ux%u",
-									left, top, ms.isHdr ? "HDR" : "SDR", ms.bpc, ms.width, ms.height);
-								log_to_file(msg);
-
-								g_numMonitorHdrStates++;
-							}
-						}
-					}
-					fclose(mf);
-					char msg[64];
-					snprintf(msg, sizeof(msg), "Loaded %d monitors from monitors.dat", g_numMonitorHdrStates);
-					log_to_file(msg);
-				} else {
-					log_to_file("WARNING: monitors.dat not found, position matching disabled");
-				}
-				g_hdrStatesDetected = true;
-				// Twin-panel routing pins persisted by this dwm.exe's previous injection (25H2).
-				LoadRoutingPins();
-			}
+			fclose(mf);
+			char msg[64];
+			snprintf(msg, sizeof(msg), "Loaded %d monitors from monitors.dat", g_numMonitorHdrStates);
+			log_to_file(msg);
+		} else {
+			log_to_file("WARNING: monitors.dat not found, position matching disabled");
+		}
+		g_hdrStatesDetected = true;
+		// Twin-panel routing pins persisted by this dwm.exe's previous injection (25H2).
+		LoadRoutingPins();
+	}
 
 			// Open shared memory for live IPC from host
 			{
@@ -1735,13 +1888,15 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 			strcpy_s(lutFolderPath, g_hookDirs.stage);   // luts\ of the hook folder ("" = unknown: AddLUTs fails)
 			if (!lutFolderPath[0] || !AddLUTs(lutFolderPath))
 			{
-				log_to_file("AddLUTs FAILED — returning FALSE");
-				return FALSE;
+				log_to_file("AddLUTs FAILED — unloading");
+				return false;
 			}
 			// FALD panel parameter files, from the subdirectory beside the .cube files. Read here and
-			// only here: the host deletes the whole staging directory the moment injection returns.
+			// only here: the host deletes the whole staging directory after g_attachDoneEvent is signaled.
 			// A missing or unreadable file is not fatal — the layer simply stays off for that monitor.
 			FaldLoadPanelFiles(lutFolderPath);
+			// Read host.pid now before the host cleans up the staging directory.
+			g_hostPid = ReadHostPid(&g_hostAliveMutexOffered);
 			{
 				char msg[256];
 				snprintf(msg, sizeof(msg), "AddLUTs OK: numLuts=%d hooks=%s",
@@ -1761,10 +1916,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 
 			{
 				if (MH_Initialize() != MH_OK) {
-				log_to_file("ERROR: MH_Initialize failed");
-				return FALSE;
-			}
-			MH_STATUS mhStatus;
+					log_to_file("ERROR: MH_Initialize failed");
+					return false;
+				}
+				MH_STATUS mhStatus;
 
 				// Read hook level override before creating hooks.
 				// 0=none, 1=Present, 2=+IsCandidateDirectFlip, 3=+fallback DirectFlip,
@@ -1774,8 +1929,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 					// folder's inherited ACEs let dwm.exe read it).
 					char hlPath[MAX_PATH] = {0};
 					DwmHookRootPathA(DWM_HOOK_LEVEL_FLAG_A, hlPath, sizeof(hlPath));
-					FILE* hlf = hlPath[0] ? fopen(hlPath, "r") : NULL;
-					if (hlf) {
+					FILE* hlf = NULL;
+					if (hlPath[0] && fopen_s(&hlf, hlPath, "r") == 0 && hlf) {
 						char buf[16] = {0};
 						size_t n = fread(buf, 1, sizeof(buf) - 1, hlf);
 						if (n >= 1 && buf[0] >= '0' && buf[0] <= '5') {
@@ -1817,7 +1972,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 					if (mhStatus != MH_OK) {
 						log_to_file("ERROR: MH_CreateHook failed for COverlayContext::Present");
 						HookUninitialize();
-						return FALSE;
+						return false;
 					}
 					LOG_ONLY_ONCE("Hook L1: Present")
 				}
@@ -1983,7 +2138,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 				}
 				else if (isWindows11_25h2 && g_hookLevel >= 4 && COverlayContext_OverlaysEnabled_orig != NULL)
 				{
-					// 25H2 production: inline-patch OverlaysEnabled. MinHook trampoline crashes on KB5089549+.
+					// 25H2 production: inline-patch OverlaysEnabled atomically with threads frozen outside [func, func+17)
+					// and without writing 0xCC to bytes 3..16. MinHook trampoline crashes on KB5089549+.
 					// If DisableIndependentFlip was patched: return TRUE (iFlip suppressed globally;
 					// full-monitor windows stay composed so the LUT covers them).
 					// If not: return FALSE (fail-safe: force composition, same effect as the
@@ -1992,18 +2148,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 					if (func[0] == 0x83 && func[1] == 0x3D && func[6] == 0x05 &&
 					    func[7] == 0x74 && func[8] == 0x09)
 					{
-						DWORD oldProt;
-						if (VirtualProtect(func, 17, PAGE_EXECUTE_READWRITE, &oldProt)) {
-							memcpy(g_overlaysEnabledOrigBytes, func, 17);
+						const unsigned char patch[3] = { 0xB0, (unsigned char)(g_disableIndependentFlipPatched ? 0x01 : 0x00), 0xC3 };
+						if (PatchOverlaysEnabledSafely(func, patch, true)) {
 							g_overlaysEnabledPatchAddr = func;
-							func[0] = 0xB0; func[1] = g_disableIndependentFlipPatched ? 0x01 : 0x00;
-							func[2] = 0xC3;                   // ret
-							for (int p = 3; p < 17; p++) func[p] = 0xCC;  // int3 padding
-							VirtualProtect(func, 17, oldProt, &oldProt);
-							FlushInstructionCache(GetCurrentProcess(), func, 17);
 							LOG_ONLY_ONCE(g_disableIndependentFlipPatched
-						? "OverlaysEnabled inline-patched (mov al,1; ret)"
-						: "OverlaysEnabled inline-patched (mov al,0; ret) — DisableIndependentFlip unavailable")
+								? "OverlaysEnabled inline-patched atomically (mov al,1; ret)"
+								: "OverlaysEnabled inline-patched atomically (mov al,0; ret) — DisableIndependentFlip unavailable")
+						} else {
+							LOG_ONLY_ONCE("WARNING: OverlaysEnabled atomic inline-patch skipped (thread busy or freeze failed)")
 						}
 					}
 				}
@@ -2019,24 +2171,25 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 					LOG_ONLY_ONCE("DIAG: hookLevel=0 — no hooks activated, memory patches only")
 					HookUninitialize();
 					// No hooks, no unload thread: nobody would serve a request. The host's FreeLibrary is safe here.
-					if (g_unloadRequestEvent) { CloseHandle(g_unloadRequestEvent); g_unloadRequestEvent = NULL; }
-					break;  // Inert mode: skip heartbeat + host monitor
+					CloseHandleOnce(&g_unloadRequestEvent);
+					return true;  // Inert mode: stay loaded, skip heartbeat + host monitor
 				}
 				// The monitor thread's events exist before a hook can run: the first present may report a failed
 				// initialisation (NoteRenderInitFailed) before the thread below is created.
 				g_hostMonitorStopEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
 				g_hookFailedEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+				g_hooksInstalled.store(true, std::memory_order_release);
 				if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
 					log_to_file("ERROR: MH_EnableHook failed");
 					// Some hooks may be live already and a thread inside one: off again, and that thread out, before
-					// the trampolines go and this DLL is unmapped (returning FALSE unloads it).
-					DisableHooksChecked();   // (logs when it could not; this path cannot refuse)
+					// the trampolines go and this DLL is unmapped.
+					EnsurePatchesRestoredAndHooksDisabled();
 					if (!DrainHookThreads(kDwmHookDetachDrainMs))
 						log_to_file("WARNING: a thread of dwm.exe is still inside a hook that could not be enabled");
 					CloseHandleOnce(&g_hookFailedEvent);
 					CloseHandleOnce(&g_hostMonitorStopEvent);
 					HookUninitialize();
-					return FALSE;
+					return false;
 				}
 				LOG_ONLY_ONCE("DWM HOOK DLL INITIALIZATION. START LOGGING")
 
@@ -2061,11 +2214,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 				}
 
 				// Start the monitor thread: the host gone (an orphaned injection) and this hook unable to render both
-				// end in a revert there. It blocks on the host's liveness mutex (opened on that thread, not here
-				// under the loader lock); the process-list poll is only its fallback. Without a host pid it still
-				// serves the hook-failed report.
+				// end in a revert there. It blocks on the host's liveness mutex; the process-list poll is only its
+				// fallback. Without a host pid it still serves the hook-failed report.
 				{
-					g_hostPid = ReadHostPid(&g_hostAliveMutexOffered);
 					if (g_hostPid == 0)
 						log_to_file("WARNING: No host.pid found — orphan detection disabled");
 					if (g_hostMonitorStopEvent && g_hookFailedEvent) {
@@ -2104,14 +2255,93 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 						log_to_file("Unload thread started (the host asks by event; no FreeLibrary from outside)");
 					} else {
 						log_to_file("WARNING: no unload thread - the host falls back to FreeLibrary");
-						if (g_unloadRequestEvent) { CloseHandle(g_unloadRequestEvent); g_unloadRequestEvent = NULL; }
+						CloseHandleOnce(&g_unloadRequestEvent);
 					}
 				}
 
-				break;
+				return true;
 			}
-			log_to_file("Hook condition not met — returning FALSE");
-			return FALSE;
+			log_to_file("Hook condition not met — self-unloading");
+			return false;
+}
+
+static DWORD WINAPI AttachWorkerThreadFunc(LPVOID)
+{
+	const bool ok = AttachWorkerBody();
+	if (g_attachDoneEvent) SetEvent(g_attachDoneEvent);
+	if (ok) {
+		g_hookCalls.inside.fetch_sub(1, std::memory_order_acq_rel);
+		return 0;
+	}
+	// Failed to attach: tear down everything outside the loader lock and self-unload cleanly.
+	EnsurePatchesRestoredAndHooksDisabled();
+	TeardownAfterDrain(false);
+	g_unloadPrepared.store(true, std::memory_order_release);
+	CloseHandleOnce(&g_unloadRequestEvent);
+	CloseHandleOnce(&g_unloadBusyEvent);
+	g_hookCalls.inside.fetch_sub(1, std::memory_order_acq_rel);
+	FreeLibraryAndExitThread(g_hModule, 0);
+}
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
+{
+	switch (fdwReason)
+	{
+	case DLL_PROCESS_ATTACH:
+		{
+			// Minimal work under LdrpLoaderLock: init dirs, create synchronization events, and offload
+			// AOB scanning, LUT/FALD staging, MinHook, and inline patching to AttachWorkerThreadFunc.
+			g_hModule = hModule;
+			// Force C locale so sscanf("%f") always uses '.' as decimal separator,
+			// regardless of the system locale.
+			setlocale(LC_NUMERIC, "C");
+			DwmHookInitDirs(hModule);
+
+			// Create unload & attach-done events with explicit DACLs (stack-built: zero heap allocation).
+			{
+				DwmHookSd busySd, reqSd, doneSd;
+				wchar_t requestName[96], busyName[96], doneName[96];
+				const DWORD pid = GetCurrentProcessId();
+				DwmHookUnloadRequestEventName(pid, requestName, _countof(requestName));
+				DwmHookUnloadBusyEventName(pid, busyName, _countof(busyName));
+				DwmHookAttachDoneEventName(pid, doneName, _countof(doneName));
+				if (DwmHookObjectSd(busySd, DwmHookObjectKind::EventDllOwnsHostSignals)) {
+					g_unloadBusyEvent = CreateEventW(&busySd.sa, TRUE, FALSE, busyName);
+					if (g_unloadBusyEvent && GetLastError() == ERROR_ALREADY_EXISTS && !DwmHookHandleOwnerTrusted(g_unloadBusyEvent)) {
+						CloseHandle(g_unloadBusyEvent);
+						g_unloadBusyEvent = NULL;
+					}
+				}
+				if (DwmHookObjectSd(reqSd, DwmHookObjectKind::EventDllOwnsHostSignals)) {
+					g_unloadRequestEvent = CreateEventW(&reqSd.sa, FALSE, FALSE, requestName);
+					if (g_unloadRequestEvent && GetLastError() == ERROR_ALREADY_EXISTS && !DwmHookHandleOwnerTrusted(g_unloadRequestEvent)) {
+						CloseHandle(g_unloadRequestEvent);
+						g_unloadRequestEvent = NULL;
+					}
+				}
+				if (DwmHookObjectSd(doneSd, DwmHookObjectKind::EventDllOwns)) {
+					g_attachDoneEvent = CreateEventW(&doneSd.sa, TRUE, FALSE, doneName);
+					if (g_attachDoneEvent) {
+						if (GetLastError() == ERROR_ALREADY_EXISTS && !DwmHookHandleOwnerTrusted(g_attachDoneEvent)) {
+							CloseHandle(g_attachDoneEvent);
+							g_attachDoneEvent = NULL;
+						} else {
+							ResetEvent(g_attachDoneEvent);
+						}
+					}
+				}
+			}
+
+			g_hookCalls.inside.fetch_add(1, std::memory_order_acq_rel);
+			g_attachWorkerThread = CreateThread(NULL, 0, AttachWorkerThreadFunc, NULL, 0, NULL);
+			if (!g_attachWorkerThread) {
+				g_hookCalls.inside.fetch_sub(1, std::memory_order_acq_rel);
+				CloseHandleOnce(&g_attachDoneEvent);
+				CloseHandleOnce(&g_unloadRequestEvent);
+				CloseHandleOnce(&g_unloadBusyEvent);
+				return FALSE;
+			}
+			return TRUE;
 		}
 	case DLL_PROCESS_DETACH:
 		// lpReserved != NULL => the process (dwm.exe) is terminating, not an explicit
@@ -2124,10 +2354,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 		if (lpReserved != NULL) {
 			break;
 		}
-		if (g_unloadPrepared) {
-			// The normal way out: the unload thread saw every thread leave, tore everything down outside the loader
-			// lock and called FreeLibraryAndExitThread. Nothing is left to do here.
-			log_to_file("DLL_PROCESS_DETACH: unloaded by the unload thread");
+		if (g_unloadPrepared.load(std::memory_order_acquire)) {
+			// The normal way out: the unload or failed-attach thread saw every thread leave, tore
+			// everything down outside the loader lock and called FreeLibraryAndExitThread.
+			log_to_file("DLL_PROCESS_DETACH: unloaded cleanly outside loader lock");
 			break;
 		}
 		// A plain FreeLibrary (a host from before the unload thread, or one that could not open its event). This
@@ -2150,10 +2380,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 		CloseHandleOnce(&g_heartbeatEvent);
 		CloseHandleOnce(&g_faldPanelLiveEvent);
 
-		// Only revert hooks/overlay mode if not already done by the monitor thread
-		if (!g_hookReverted.exchange(true)) RestorePatchesAndDisableHooks();
+		// Wait for any concurrent revert to complete, or do it now.
+		EnsurePatchesRestoredAndHooksDisabled();
 
-		{
+		if (g_hooksInstalled.load(std::memory_order_acquire) || g_hookCalls.inside.load(std::memory_order_acquire) != 0) {
 			char why[224] = "";
 			if (!DrainHookThreads(kDwmHookDetachDrainMs, why, sizeof(why))) {
 				char msg[352];
@@ -2161,7 +2391,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 				log_to_file(msg);
 			}
 		}
-		TeardownAfterDrain();
+		TeardownAfterDrain(true);
 		log_to_file("DLL_PROCESS_DETACH: cleanup complete");
 		break;
 	default:

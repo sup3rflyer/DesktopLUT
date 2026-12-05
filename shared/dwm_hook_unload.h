@@ -44,17 +44,22 @@
 #include <string.h>
 #include <wchar.h>
 
-// Both carry the pid of the dwm.exe the DLL is in (one DLL per session's dwm.exe). NULL DACL like the heartbeat.
+// Both carry the pid of the dwm.exe the DLL is in (one DLL per session's dwm.exe). Explicit DACL via dwm_hook_security.h.
 #define DWM_HOOK_UNLOAD_REQUEST_EVENT_FMT L"Global\\DesktopLUT_DwmHook_Unload_%lu"       // auto-reset: the host sets it
 #define DWM_HOOK_UNLOAD_BUSY_EVENT_FMT    L"Global\\DesktopLUT_DwmHook_UnloadBusy_%lu"   // manual-reset: the DLL refused
+#define DWM_HOOK_ATTACH_DONE_EVENT_FMT    L"Global\\DesktopLUT_DwmHook_AttachDone_%lu"   // manual-reset: worker finished staging/attach
 
 inline void DwmHookUnloadRequestEventName(unsigned long dwmPid, wchar_t* out, size_t cch)
 {
-    swprintf(out, cch, DWM_HOOK_UNLOAD_REQUEST_EVENT_FMT, dwmPid);
+    swprintf_s(out, cch, DWM_HOOK_UNLOAD_REQUEST_EVENT_FMT, dwmPid);
 }
 inline void DwmHookUnloadBusyEventName(unsigned long dwmPid, wchar_t* out, size_t cch)
 {
-    swprintf(out, cch, DWM_HOOK_UNLOAD_BUSY_EVENT_FMT, dwmPid);
+    swprintf_s(out, cch, DWM_HOOK_UNLOAD_BUSY_EVENT_FMT, dwmPid);
+}
+inline void DwmHookAttachDoneEventName(unsigned long dwmPid, wchar_t* out, size_t cch)
+{
+    swprintf_s(out, cch, DWM_HOOK_ATTACH_DONE_EVENT_FMT, dwmPid);
 }
 
 constexpr unsigned kDwmHookUnloadDrainMs  = 3000;   // the unload thread's wait for the threads inside (a present: milliseconds);
@@ -127,8 +132,8 @@ inline int DwmHookThreadsOutside(const DwmHookCodeRange* ranges, int numRanges, 
     info = DwmHookLook{};
     const DWORD pid = GetCurrentProcessId(), self = GetCurrentThreadId();
 
-    static DWORD tids[kDwmHookMaxFrozenThreads];
-    static HANDLE held[kDwmHookMaxFrozenThreads];
+    DWORD tids[kDwmHookMaxFrozenThreads];
+    HANDLE held[kDwmHookMaxFrozenThreads];
     int numTids = 0;
 
     // Pass 1: this process's threads, by id.

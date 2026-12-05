@@ -39,12 +39,29 @@ UINT numVerts;
 UINT stride;
 UINT offset;
 
-D3D11_TEXTURE2D_DESC backBufferDesc;
 D3D11_TEXTURE2D_DESC textureDesc[2];
 
 ID3D11SamplerState* samplerState;
 ID3D11Texture2D* texture[2];
 ID3D11ShaderResourceView* textureView[2];
+
+ID3D11BlendState* defaultBlendState = NULL;
+ID3D11RasterizerState* defaultRasterizerState = NULL;
+ID3D11DepthStencilState* defaultDepthStencilState = NULL;
+
+// Protects g_monitorHdrStates, g_localTonemap, g_localFald across Present and DirectFlip threads.
+SRWLOCK g_hookStateLock = SRWLOCK_INIT;
+
+static void* s_cachedContexts[16] = {};
+static int s_numCachedContexts = 0;
+
+struct ComReleaseGuard {
+	IUnknown* p = NULL;
+	explicit ComReleaseGuard(IUnknown* ptr = NULL) : p(ptr) {}
+	~ComReleaseGuard() { if (p) p->Release(); }
+	ComReleaseGuard(const ComReleaseGuard&) = delete;
+	ComReleaseGuard& operator=(const ComReleaseGuard&) = delete;
+};
 
 ID3D11SamplerState* noiseSamplerState;
 ID3D11ShaderResourceView* noiseTextureView;
@@ -291,11 +308,16 @@ int g_numMonitorHdrStates = 0;
 bool g_hdrStatesDetected = false;
 
 bool IsMonitorHdr(int left, int top) {
+	AcquireSRWLockShared(&g_hookStateLock);
+	bool hdr = false;
 	for (int i = 0; i < g_numMonitorHdrStates; i++) {
-		if (g_monitorHdrStates[i].left == left && g_monitorHdrStates[i].top == top)
-			return g_monitorHdrStates[i].isHdr;
+		if (g_monitorHdrStates[i].left == left && g_monitorHdrStates[i].top == top) {
+			hdr = g_monitorHdrStates[i].isHdr;
+			break;
+		}
 	}
-	return false;  // default to SDR if unknown (safer — avoids PQ pipeline on SDR content)
+	ReleaseSRWLockShared(&g_hookStateLock);
+	return hdr;  // default to SDR if unknown (safer — avoids PQ pipeline on SDR content)
 }
 
 // Cache: map cOverlayContext pointers to monitor positions (populated via swapchain in ApplyLUT)
@@ -371,6 +393,7 @@ static void EvictContext(int cacheIndex) {
 
 void ResetContextRouting() {
 	g_numContextPosCache = 0;
+	s_numCachedContexts = 0;
 }
 
 void CacheContextPosition(void* context, int left, int top) {
@@ -427,13 +450,13 @@ static const char* RoutingFilePath() {
 static bool g_routingRolled = false;
 
 static int ReadConfirmedFromFile() {
-	FILE* f = fopen(RoutingFilePath(), "r");
-	if (!f) return 0;
+	FILE* f = NULL;
+	if (fopen_s(&f, RoutingFilePath(), "r") != 0 || !f) return 0;
 	int confirmed = 0;
 	char line[256];
 	while (fgets(line, sizeof(line), f)) {
 		int v = 0;
-		if (sscanf(line, "confirmed %d", &v) == 1) { confirmed = v; break; }
+		if (sscanf_s(line, "confirmed %d", &v) == 1) { confirmed = v; break; }
 	}
 	fclose(f);
 	return confirmed;
@@ -457,8 +480,8 @@ void LoadRoutingPins() {
 	g_routingPinsValid = false;
 	g_routingConfirmed = false;
 	g_routingRolled = false;
-	FILE* f = fopen(RoutingFilePath(), "r");
-	if (!f) {
+	FILE* f = NULL;
+	if (fopen_s(&f, RoutingFilePath(), "r") != 0 || !f) {
 		log_to_file("routing: no persisted state (first injection for this dwm.exe, or cleared)");
 		return;
 	}
@@ -472,12 +495,12 @@ void LoadRoutingPins() {
 		int l = 0, t = 0, w = 0, h = 0, bpc = 0;
 		unsigned long long ptr = 0;
 		char method[16] = {0};
-		if (sscanf(line, DWM_HOOK_ROUTING_MAGIC " %d", &version) == 1) continue;
-		if (sscanf(line, "session %lu %lu %lu", &pid, &high, &low) == 3) {
+		if (sscanf_s(line, DWM_HOOK_ROUTING_MAGIC " %d", &version) == 1) continue;
+		if (sscanf_s(line, "session %lu %lu %lu", &pid, &high, &low) == 3) {
 			sessionOk = (pid == myPid && high == myHigh && low == myLow);
 			continue;
 		}
-		if (sscanf(line, "mon %d %d %d %d %d", &l, &t, &w, &h, &bpc) == 5) {
+		if (sscanf_s(line, "mon %d %d %d %d %d", &l, &t, &w, &h, &bpc) == 5) {
 			monLines++;
 			for (int m = 0; m < g_numMonitorHdrStates; m++) {
 				const MonitorHdrState& ms = g_monitorHdrStates[m];
@@ -488,8 +511,8 @@ void LoadRoutingPins() {
 			}
 			continue;
 		}
-		if (sscanf(line, "confirmed %d", &confirmed) == 1) continue;
-		if (sscanf(line, "ctx %llx %d %d %15s", &ptr, &l, &t, method) >= 3) {
+		if (sscanf_s(line, "confirmed %d", &confirmed) == 1) continue;
+		if (sscanf_s(line, "ctx %llx %d %d %15s", &ptr, &l, &t, method, (unsigned)_countof(method)) >= 3) {
 			// A provisional entry was a GUESS that had not been settled by liveness evidence
 			// when the file was last written; it must not become a pin (the next injection
 			// re-derives it — a dead twin never presents, so the vacant position is the free one).
@@ -537,8 +560,8 @@ void LoadRoutingPins() {
 }
 
 void SaveRoutingState() {
-	FILE* f = fopen(RoutingFilePath(), "w");
-	if (!f) {
+	FILE* f = NULL;
+	if (fopen_s(&f, RoutingFilePath(), "w") != 0 || !f) {
 		log_to_file("routing: WARNING cannot write the routing state file");
 		return;
 	}
@@ -668,10 +691,10 @@ void MarkContextCopiesStale(void* context)
 // Draw `rect` of the back buffer from a source texture of texW x texH (UVs are rect / tex size).
 // The quad of `rect` (screen and texture coordinates) into the vertex buffer and bound, without the draw: for a draw
 // whose instance count the GPU decides (DrawInstancedIndirect: 4 vertices of the strip).
-static void SetRectangleTex(struct tagRECT* rect, float texW, float texH)
+static void SetRectangleTex(struct tagRECT* rect, float bbW, float bbH, float texW, float texH)
 {
-	float width = (float)backBufferDesc.Width;
-	float height = (float)backBufferDesc.Height;
+	float width = bbW;
+	float height = bbH;
 
 	float screenLeft = rect->left / width;
 	float screenTop = rect->top / height;
@@ -703,9 +726,9 @@ static void SetRectangleTex(struct tagRECT* rect, float texW, float texH)
 	deviceContext->IASetVertexBuffers(0, 1, &vertexBuffer, &stride, &offset);
 }
 
-static void DrawRectangleTex(struct tagRECT* rect, float texW, float texH)
+static void DrawRectangleTex(struct tagRECT* rect, float bbW, float bbH, float texW, float texH)
 {
-	SetRectangleTex(rect, texW, texH);
+	SetRectangleTex(rect, bbW, bbH, texW, texH);
 	deviceContext->Draw(numVerts, 0);
 }
 
@@ -784,12 +807,12 @@ static void MhcPreviewSync() {
 		                                              sizeof(DwmHookMhcPreview));
 		if (!s_mhcView) { CloseHandle(s_mhcMap); s_mhcMap = NULL; return; }
 	}
-	const uint32_t v1 = s_mhcView->version;
+	const uint32_t v1 = *reinterpret_cast<const volatile uint32_t*>(&s_mhcView->version);
 	if (v1 & 1) return;   // the host is writing: next present
 	std::atomic_thread_fence(std::memory_order_acquire);
 	memcpy(&s_mhcCopy, (const void*)s_mhcView, offsetof(DwmHookMhcPreview, ackGen));
-	std::atomic_thread_fence(std::memory_order_acquire);
-	if (s_mhcView->version != v1) return;
+	std::atomic_thread_fence(std::memory_order_acq_rel);
+	if (*reinterpret_cast<const volatile uint32_t*>(&s_mhcView->version) != v1) return;
 	if (s_mhcCopy.magic != DWM_HOOK_MHC_PREVIEW_MAGIC || s_mhcCopy.gen != want) return;   // block not written yet
 
 	// From here this generation is settled either way: applied and acknowledged, or refused once.
@@ -944,10 +967,10 @@ void InitializeStuff(ID3D11Device* inputDevice)
 			initData.SysMemPitch = lut->size * 4 * sizeof(float);
 			initData.SysMemSlicePitch = lut->size * lut->size * 4 * sizeof(float);
 
-			ID3D11Texture3D* tex;
+			ID3D11Texture3D* tex = NULL;
 			EXECUTE_WITH_LOG(device->CreateTexture3D(&desc, &initData, &tex))
+			ComReleaseGuard texGuard(tex);
 			EXECUTE_WITH_LOG(device->CreateShaderResourceView((ID3D11Resource*)tex, NULL, &luts[i].textureView))
-			tex->Release();
 			free(lut->rawLut);
 			lut->rawLut = NULL;
 		}
@@ -978,10 +1001,29 @@ void InitializeStuff(ID3D11Device* inputDevice)
 			initData.pSysMem = noise;
 			initData.SysMemPitch = NOISE_SIZE * 4 * sizeof(float);
 
-			ID3D11Texture2D* tex;
+			ID3D11Texture2D* tex = NULL;
 			EXECUTE_WITH_LOG(device->CreateTexture2D(&desc, &initData, &tex))
+			ComReleaseGuard texGuard(tex);
 			EXECUTE_WITH_LOG(device->CreateShaderResourceView((ID3D11Resource*)tex, NULL, &noiseTextureView))
-			tex->Release();
+		}
+		// Explicit default opaque/unscissored/no-depth states so leftover DWM pipeline state never affects our draw.
+		{
+			D3D11_BLEND_DESC bd = {};
+			bd.RenderTarget[0].BlendEnable = FALSE;
+			bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+			EXECUTE_WITH_LOG(device->CreateBlendState(&bd, &defaultBlendState))
+
+			D3D11_RASTERIZER_DESC rd = {};
+			rd.FillMode = D3D11_FILL_SOLID;
+			rd.CullMode = D3D11_CULL_NONE;
+			rd.DepthClipEnable = TRUE;
+			rd.ScissorEnable = FALSE;
+			EXECUTE_WITH_LOG(device->CreateRasterizerState(&rd, &defaultRasterizerState))
+
+			D3D11_DEPTH_STENCIL_DESC dsd = {};
+			dsd.DepthEnable = FALSE;
+			dsd.StencilEnable = FALSE;
+			EXECUTE_WITH_LOG(device->CreateDepthStencilState(&dsd, &defaultDepthStencilState))
 		}
 		{
 			D3D11_BUFFER_DESC constantBufferDesc = {};
@@ -1118,7 +1160,11 @@ void UninitializeStuff()
 	{
 		RELEASE_IF_NOT_NULL(texture[i])
 		RELEASE_IF_NOT_NULL(textureView[i])
+		textureDesc[i] = {};
 	}
+	RELEASE_IF_NOT_NULL(defaultBlendState)
+	RELEASE_IF_NOT_NULL(defaultRasterizerState)
+	RELEASE_IF_NOT_NULL(defaultDepthStencilState)
 	RELEASE_IF_NOT_NULL(noiseSamplerState)
 	RELEASE_IF_NOT_NULL(noiseTextureView)
 	RELEASE_IF_NOT_NULL(constantBuffer)
@@ -1139,13 +1185,13 @@ void UninitializeStuff()
 	FaldReleaseShaders();
 	s_faldInitTried = false;
 	ReleaseBeaconProbes();
+	s_numCachedContexts = 0;
 	// Snapshot + clear first so a concurrent reader sees an empty list before we free.
 	int oldNumLuts = numLuts;
 	lutData* oldLuts = luts;
 	numLuts = 0;
 	luts = NULL;
-	numLutTargets = 0;
-	for (int i = 0; i < MAX_LUT_TARGETS; i++) lutTargets[i] = NULL;
+	ClearLUTTargets();
 
 	for (int i = 0; i < oldNumLuts; i++)
 	{
@@ -1196,6 +1242,7 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 		// Only fall back to LUT-presence evidence when the position is absent (e.g. a
 		// bogus/uncached context position) — there monitor state is genuinely unknown.
 		bool monKnown = false, monIsHdr = false;
+		AcquireSRWLockShared(&g_hookStateLock);
 		for (int m = 0; m < g_numMonitorHdrStates; m++) {
 			if (g_monitorHdrStates[m].left == monLeft && g_monitorHdrStates[m].top == monTop) {
 				monKnown = true;
@@ -1203,6 +1250,7 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 				break;
 			}
 		}
+		ReleaseSRWLockShared(&g_hookStateLock);
 		if (monKnown) {
 			colorMode = monIsHdr ? 1 : 2;  // 1=HDR, 2=ACM SDR
 		} else {
@@ -1258,7 +1306,28 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 		monLeft = lut->left;
 		monTop = lut->top;
 	}
-	LocalTonemapParams* tp = FindTonemapForMonitor(monLeft, monTop);
+	// Snapshot tonemap, FALD, and monitor desktop size under g_hookStateLock (shared) so a concurrent
+	// UpdateLocalTonemapFromShared() cannot mutate or shrink the tables mid-present.
+	LocalTonemapParams tpCopy = {};
+	bool hasTp = false;
+	LocalFaldParams fpCopy = {};
+	bool hasFp = false;
+	unsigned int monW = 0, monH = 0;
+	{
+		AcquireSRWLockShared(&g_hookStateLock);
+		if (const LocalTonemapParams* p = FindTonemapForMonitor(monLeft, monTop)) { tpCopy = *p; hasTp = true; }
+		if (const LocalFaldParams* p = FindFaldForMonitor(monLeft, monTop)) { fpCopy = *p; hasFp = true; }
+		for (int s = 0; s < g_numMonitorHdrStates; s++) {
+			if (g_monitorHdrStates[s].left == monLeft && g_monitorHdrStates[s].top == monTop) {
+				monW = g_monitorHdrStates[s].width;
+				monH = g_monitorHdrStates[s].height;
+				break;
+			}
+		}
+		ReleaseSRWLockShared(&g_hookStateLock);
+	}
+	const LocalTonemapParams* tp = hasTp ? &tpCopy : NULL;
+	const LocalFaldParams* fpSnap = hasFp ? &fpCopy : NULL;
 	bool tmEnabled = (colorMode == 1 && tp && tp->enabled);
 	// Live edit preview: this monitor, in the mode the preview is for (FP16 HDR = colorMode 1; legacy / ACM SDR).
 	if (index != -1) MhcPreviewSync();
@@ -1287,8 +1356,7 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 	// (FaldShadersFailed, logged by the layer; s_faldInitTried then only keeps the warning to one line).
 	if (index != -1 && !FaldShadersReady() && !FaldShadersFailed())
 	{
-		const LocalFaldParams* ip = FindFaldForMonitor(monLeft, monTop);
-		if (ip && (DwmHookFaldEnabled(ip->flags) || (ip->hasTuning && (ip->tuning.panelGen[0] || ip->tuning.panelGen[1]))))
+		if (fpSnap && (DwmHookFaldEnabled(fpSnap->flags) || (fpSnap->hasTuning && (fpSnap->tuning.panelGen[0] || fpSnap->tuning.panelGen[1]))))
 		{
 			if (!FaldInitShadersStep(device, deviceContext) && FaldShadersFailed() && !s_faldInitTried)
 			{
@@ -1301,31 +1369,20 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 	// panel table now, so FaldAcquire below swaps it in before any pass of this present (hook_fald.h).
 	if (index != -1 && FaldShadersReady())
 	{
-		const LocalFaldParams* dp = FindFaldForMonitor(monLeft, monTop);
-		if (dp && dp->hasTuning) FaldSyncPanelDeliveries(monLeft, monTop, dp->hostPid, dp->tuning.panelGen);
+		if (fpSnap && fpSnap->hasTuning) FaldSyncPanelDeliveries(monLeft, monTop, fpSnap->hostPid, fpSnap->tuning.panelGen);
 	}
 	if (index == 1 && FaldShadersReady())
 	{
-		LocalFaldParams* fp = FindFaldForMonitor(monLeft, monTop);
-		if (fp && DwmHookFaldEnabled(fp->flags) && FaldRoutingTrusted(cOverlayContext))
+		if (fpSnap && DwmHookFaldEnabled(fpSnap->flags) && FaldRoutingTrusted(cOverlayContext))
 		{
 			faldMon = FaldAcquire(monLeft, monTop, colorMode == 1,
 				newBackBufferDesc.Width, newBackBufferDesc.Height, newBackBufferDesc.Format);
 			faldBorrow.m = faldMon;   // kept even if faldMon is cleared below (the entry was used: FaldUpdateClean)
 			if (faldMon) {
-				// The monitor's desktop size (the debounced state list): a debug view's exempt rects (DesktopLUT's own
-				// windows, monitor pixels) are mapped onto this back buffer with it. Unknown = 0 = the buffer's size.
-				unsigned int monW = 0, monH = 0;
-				for (int s = 0; s < g_numMonitorHdrStates; s++)
-					if (g_monitorHdrStates[s].left == monLeft && g_monitorHdrStates[s].top == monTop) {
-						monW = g_monitorHdrStates[s].width;
-						monH = g_monitorHdrStates[s].height;
-						break;
-					}
-				FaldSetLiveSettings(faldMon, DwmHookFaldDebugMode(fp->flags), DwmHookFaldPedMode(fp->flags),
-					DwmHookFaldStar(fp->flags) != 0,
-					fp->hasTuning ? &fp->tuning : NULL, monW, monH,
-					DwmHookFaldCoreForce(fp->flags) != 0, DwmHookFaldCoreMode(fp->flags));
+				FaldSetLiveSettings(faldMon, DwmHookFaldDebugMode(fpSnap->flags), DwmHookFaldPedMode(fpSnap->flags),
+					DwmHookFaldStar(fpSnap->flags) != 0,
+					fpSnap->hasTuning ? &fpSnap->tuning : NULL, monW, monH,
+					DwmHookFaldCoreForce(fpSnap->flags) != 0, DwmHookFaldCoreMode(fpSnap->flags));
 			}
 			// Feed this present's dirty rects into the layer's clean source. Until a full-frame
 			// composition has primed it, the layer stays off and this present takes the ordinary
@@ -1364,7 +1421,8 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 	}
 
 	D3D11_TEXTURE2D_DESC oldTextureDesc = textureDesc[index];
-	if (newBackBufferDesc.Width > oldTextureDesc.Width || newBackBufferDesc.Height > oldTextureDesc.Height)
+	if (!texture[index] || !textureView[index] ||
+	    newBackBufferDesc.Width > oldTextureDesc.Width || newBackBufferDesc.Height > oldTextureDesc.Height)
 	{
 		// Release old and null the slots before recreating, so a throw from
 		// CreateTexture2D/CreateShaderResourceView leaves slots cleanly empty
@@ -1379,13 +1437,12 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 			textureView[index]->Release();
 			textureView[index] = NULL;
 		}
+		textureDesc[index] = {};
 
 		UINT newWidth = max(newBackBufferDesc.Width, oldTextureDesc.Width);
 		UINT newHeight = max(newBackBufferDesc.Height, oldTextureDesc.Height);
 
-		D3D11_TEXTURE2D_DESC newTextureDesc;
-
-		newTextureDesc = newBackBufferDesc;
+		D3D11_TEXTURE2D_DESC newTextureDesc = newBackBufferDesc;
 		newTextureDesc.Width = newWidth;
 		newTextureDesc.Height = newHeight;
 		newTextureDesc.Usage = D3D11_USAGE_DEFAULT;
@@ -1393,14 +1450,19 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 		newTextureDesc.CPUAccessFlags = 0;
 		newTextureDesc.MiscFlags = 0;
 
+		ID3D11Texture2D* newTex = NULL;
+		ID3D11ShaderResourceView* newView = NULL;
+		EXECUTE_WITH_LOG(device->CreateTexture2D(&newTextureDesc, NULL, &newTex))
+		ComReleaseGuard newTexGuard(newTex);
+		EXECUTE_WITH_LOG(device->CreateShaderResourceView((ID3D11Resource*)newTex, NULL, &newView))
+		texture[index] = newTex;
+		newTexGuard.p = NULL;
+		textureView[index] = newView;
 		textureDesc[index] = newTextureDesc;
-
-		EXECUTE_WITH_LOG(device->CreateTexture2D(&textureDesc[index], NULL, &texture[index]))
-		EXECUTE_WITH_LOG(
-			device->CreateShaderResourceView((ID3D11Resource*)texture[index], NULL, &textureView[index]))
 	}
 
-	backBufferDesc = newBackBufferDesc;
+	const float bbW = (float)newBackBufferDesc.Width;
+	const float bbH = (float)newBackBufferDesc.Height;
 
 	// The pass runs for a LUT, tonemap or the live edit preview; FALD (which follows the pass) never meets the preview:
 	// the host holds FALD (and tone mapping) off on the previewed display (src/mhc_preview.h MhcPreviewHolds).
@@ -1409,7 +1471,60 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 	if (hasLutOrTonemap || faldOn) {
 	  renderTargetView = NULL;
 	  ID3D11RenderTargetView* faldRTV = faldOn ? FaldIntermediateRTV(faldMon) : NULL;
-	  try {
+
+	  // RAII guard: saves DWM's Blend/RS/DS states, binds our explicit opaque/unscissored/no-depth defaults,
+	  // and unconditionally restores DWM's states and clears every binding we touched (including FALD t0..t52,
+	  // u0..u7, b0..b3, IA InputLayout & VB) on both normal return and exception unwind.
+	  struct RenderStateGuard {
+		ID3D11DeviceContext* ctx;
+		ID3D11RenderTargetView*& rtv;
+		ID3D11BlendState* prevBlend = NULL;
+		FLOAT prevBlendFactor[4] = {};
+		UINT prevSampleMask = 0xFFFFFFFFu;
+		ID3D11RasterizerState* prevRS = NULL;
+		ID3D11DepthStencilState* prevDS = NULL;
+		UINT prevStencilRef = 0;
+		RenderStateGuard(ID3D11DeviceContext* c, ID3D11RenderTargetView*& r) : ctx(c), rtv(r) {
+			ctx->OMGetBlendState(&prevBlend, prevBlendFactor, &prevSampleMask);
+			ctx->RSGetState(&prevRS);
+			ctx->OMGetDepthStencilState(&prevDS, &prevStencilRef);
+			const FLOAT zeroBlend[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+			if (defaultBlendState) ctx->OMSetBlendState(defaultBlendState, zeroBlend, 0xFFFFFFFFu);
+			if (defaultRasterizerState) ctx->RSSetState(defaultRasterizerState);
+			if (defaultDepthStencilState) ctx->OMSetDepthStencilState(defaultDepthStencilState, 0);
+		}
+		~RenderStateGuard() {
+			ID3D11ShaderResourceView* nullSRVs[HOOK_FALD_SRV_SLOTS] = {};
+			ctx->PSSetShaderResources(0, HOOK_FALD_SRV_SLOTS, nullSRVs);
+			ctx->PSSetShaderResources(40, 13, nullSRVs);
+			ctx->CSSetShaderResources(0, HOOK_FALD_SRV_SLOTS, nullSRVs);
+			ctx->CSSetShaderResources(40, 13, nullSRVs);
+			ID3D11UnorderedAccessView* nullUAVs[HOOK_FALD_UAV_SLOTS] = {};
+			ctx->CSSetUnorderedAccessViews(0, HOOK_FALD_UAV_SLOTS, nullUAVs, NULL);
+			ID3D11SamplerState* nullSamplers[3] = {};
+			ctx->PSSetSamplers(0, 3, nullSamplers);
+			ctx->CSSetSamplers(0, 1, nullSamplers);
+			ID3D11Buffer* nullCBs[4] = {};
+			ctx->PSSetConstantBuffers(0, 4, nullCBs);
+			ctx->CSSetConstantBuffers(0, 4, nullCBs);
+			ctx->CSSetShader(NULL, NULL, 0);
+			ctx->VSSetShader(NULL, NULL, 0);
+			ctx->PSSetShader(NULL, NULL, 0);
+			ID3D11Buffer* nullVB = NULL;
+			UINT zero = 0;
+			ctx->IASetInputLayout(NULL);
+			ctx->IASetVertexBuffers(0, 1, &nullVB, &zero, &zero);
+			ctx->OMSetRenderTargets(0, NULL, NULL);
+			ctx->OMSetBlendState(prevBlend, prevBlendFactor, prevSampleMask);
+			if (prevBlend) prevBlend->Release();
+			ctx->RSSetState(prevRS);
+			if (prevRS) prevRS->Release();
+			ctx->OMSetDepthStencilState(prevDS, prevStencilRef);
+			if (prevDS) prevDS->Release();
+			if (rtv) { rtv->Release(); rtv = NULL; }
+		}
+	  } stateGuard(deviceContext, renderTargetView);
+
 		// The frame source, fed with ALL of this present's dirty rects before anything reads it: the
 		// peak detector below measures the whole frame, and a rect copied after an earlier rect was
 		// drawn would read back pixels that draw already corrected wherever the two overlap.
@@ -1421,25 +1536,25 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 		if (wantPeak)
 			peakSlot = GetPeakSlot(tp->left, tp->top);
 		ID3D11ShaderResourceView* srcSRV = NULL;
-		float srcW = (float)newBackBufferDesc.Width, srcH = (float)newBackBufferDesc.Height;
+		float srcW = bbW, srcH = bbH;
 		if (faldOn) {
 			srcSRV = FaldCleanSRV(faldMon);
 		} else {
 			if (peakSlot)
 				srcSRV = PeakSourceUpdate(*peakSlot, tp->left, tp->top, backBuffer, newBackBufferDesc, rects, numRects);
 			if (!srcSRV) {
+				const LONG maxW = (LONG)newBackBufferDesc.Width;
+				const LONG maxH = (LONG)newBackBufferDesc.Height;
 				for (int i = 0; i < numRects; i++)
 				{
-					D3D11_BOX sourceRegion;
-					sourceRegion.left = rects[i].left;
-					sourceRegion.right = rects[i].right;
-					sourceRegion.top = rects[i].top;
-					sourceRegion.bottom = rects[i].bottom;
-					sourceRegion.front = 0;
-					sourceRegion.back = 1;
-
-					deviceContext->CopySubresourceRegion((ID3D11Resource*)texture[index], 0, rects[i].left,
-					                                     rects[i].top, 0, (ID3D11Resource*)backBuffer, 0, &sourceRegion);
+					const LONG l = rects[i].left > 0 ? rects[i].left : 0;
+					const LONG t = rects[i].top > 0 ? rects[i].top : 0;
+					const LONG r = rects[i].right < maxW ? rects[i].right : maxW;
+					const LONG b = rects[i].bottom < maxH ? rects[i].bottom : maxH;
+					if (r <= l || b <= t) continue;
+					D3D11_BOX sourceRegion = { (UINT)l, (UINT)t, 0, (UINT)r, (UINT)b, 1 };
+					deviceContext->CopySubresourceRegion((ID3D11Resource*)texture[index], 0, (UINT)l,
+					                                     (UINT)t, 0, (ID3D11Resource*)backBuffer, 0, &sourceRegion);
 				}
 				srcSRV = textureView[index];
 				srcW = (float)textureDesc[index].Width;
@@ -1448,7 +1563,7 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 		}
 
 		EXECUTE_WITH_LOG(device->CreateRenderTargetView((ID3D11Resource*)backBuffer, NULL, &renderTargetView))
-		const D3D11_VIEWPORT d3d11_viewport(0.0f, 0.0f, (float)backBufferDesc.Width, (float)backBufferDesc.Height, 0.0f, 1.0f);
+		const D3D11_VIEWPORT d3d11_viewport(0.0f, 0.0f, bbW, bbH, 0.0f, 1.0f);
 		deviceContext->RSSetViewports(1, &d3d11_viewport);
 
 		// With FALD on, the LUT/tonemap pass renders into the layer's intermediate instead and the
@@ -1628,17 +1743,17 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 					// frame through the same pass)
 					if (peakSlot && peakArgsBuf)
 					{
-						struct tagRECT fullFrame = { 0, 0, (LONG)backBufferDesc.Width, (LONG)backBufferDesc.Height };
-						SetRectangleTex(&fullFrame, (float)backBufferDesc.Width, (float)backBufferDesc.Height);
+						struct tagRECT fullFrame = { 0, 0, (LONG)newBackBufferDesc.Width, (LONG)newBackBufferDesc.Height };
+						SetRectangleTex(&fullFrame, bbW, bbH, bbW, bbH);
 						deviceContext->DrawInstancedIndirect(peakArgsBuf, 0);
 					}
 					for (int i = 0; i < numRects; i++)
-						DrawRectangleTex(&rects[i], (float)backBufferDesc.Width, (float)backBufferDesc.Height);
+						DrawRectangleTex(&rects[i], bbW, bbH, bbW, bbH);
 				}
 				else
 				{
-					struct tagRECT fullFrame = { 0, 0, (LONG)backBufferDesc.Width, (LONG)backBufferDesc.Height };
-					DrawRectangleTex(&fullFrame, (float)backBufferDesc.Width, (float)backBufferDesc.Height);
+					struct tagRECT fullFrame = { 0, 0, (LONG)newBackBufferDesc.Width, (LONG)newBackBufferDesc.Height };
+					DrawRectangleTex(&fullFrame, bbW, bbH, bbW, bbH);
 				}
 			}
 		}
@@ -1654,13 +1769,13 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 			// unprimed copy hold other pixels outside the rects.
 			if (peakSlot && peakArgsBuf && srcSRV == peakSlot->srcSRV && peakSlot->srcCover.Primed())
 			{
-				struct tagRECT fullFrame = { 0, 0, (LONG)backBufferDesc.Width, (LONG)backBufferDesc.Height };
-				SetRectangleTex(&fullFrame, srcW, srcH);
+				struct tagRECT fullFrame = { 0, 0, (LONG)newBackBufferDesc.Width, (LONG)newBackBufferDesc.Height };
+				SetRectangleTex(&fullFrame, bbW, bbH, srcW, srcH);
 				deviceContext->DrawInstancedIndirect(peakArgsBuf, 0);
 			}
 			// The rects were copied into srcSRV's texture above, before the peak pass.
 			for (int i = 0; i < numRects; i++)
-				DrawRectangleTex(&rects[i], srcW, srcH);
+				DrawRectangleTex(&rects[i], bbW, bbH, srcW, srcH);
 		}
 
 		if (faldOn)
@@ -1675,7 +1790,7 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 				// overlay path does not do either when no LUT and no tonemap are configured.)
 				if (faldPartial)
 				{
-					const LONG w = (LONG)backBufferDesc.Width, h = (LONG)backBufferDesc.Height;
+					const LONG w = (LONG)newBackBufferDesc.Width, h = (LONG)newBackBufferDesc.Height;
 					for (int i = 0; i < numRects; i++)
 					{
 						const LONG l = rects[i].left > 0 ? rects[i].left : 0, t = rects[i].top > 0 ? rects[i].top : 0;
@@ -1698,7 +1813,7 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 			// it exists to finish. Every corner, because a rotated display's back buffer may not start at that pixel.
 			// No rects = nothing changed = no new content.
 			const LONG kz = DWM_HOOK_FALD_KICK_ZONE_PX;
-			const LONG bw = (LONG)backBufferDesc.Width, bh = (LONG)backBufferDesc.Height;
+			const LONG bw = (LONG)newBackBufferDesc.Width, bh = (LONG)newBackBufferDesc.Height;
 			bool newContent = false;
 			for (int i = 0; i < numRects && !newContent; i++) {
 				const RECT& rc = rects[i];
@@ -1715,55 +1830,6 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 			renderTargetView->Release();
 			renderTargetView = NULL;
 		}
-	  }
-	  catch (...) {
-		// Cleanup on exception — prevent stale bindings on DWM's device context.
-		// The ranges cover the FALD passes too (t0-t24, u0-u3): a stale shader resource hands DWM's
-		// own shaders a wrong texture, and a stale unordered-access view hands them a GPU fault.
-		ID3D11ShaderResourceView* nullSRVs[HOOK_FALD_SRV_SLOTS] = {};
-		deviceContext->PSSetShaderResources(0, HOOK_FALD_SRV_SLOTS, nullSRVs);
-		deviceContext->CSSetShaderResources(0, HOOK_FALD_SRV_SLOTS, nullSRVs);
-		ID3D11UnorderedAccessView* nullUAVs[HOOK_FALD_UAV_SLOTS] = {};
-		deviceContext->CSSetUnorderedAccessViews(0, HOOK_FALD_UAV_SLOTS, nullUAVs, NULL);
-		ID3D11SamplerState* nullSamplers[3] = {};
-		deviceContext->PSSetSamplers(0, 3, nullSamplers);
-		deviceContext->CSSetSamplers(0, 1, nullSamplers);
-		ID3D11Buffer* nullCBs[2] = { NULL, NULL };
-		deviceContext->PSSetConstantBuffers(0, 2, nullCBs);
-		deviceContext->CSSetConstantBuffers(0, 1, nullCBs);
-		deviceContext->CSSetShader(NULL, NULL, 0);
-		deviceContext->VSSetShader(NULL, NULL, 0);
-		deviceContext->PSSetShader(NULL, NULL, 0);
-		deviceContext->OMSetRenderTargets(0, NULL, NULL);
-		if (renderTargetView) { renderTargetView->Release(); renderTargetView = NULL; }
-		throw;
-	  }
-	}
-
-	// Clean up ALL state we set — DWM reuses this device context for its own rendering.
-	// Any stale bindings can collide with DWM's own shaders and cause GPU faults.
-	// The original hook left t0-t2, s0-s1, b0 (16-byte) bound and DWM tolerated it,
-	// but our expanded 48-byte b0 has non-zero data at offsets 16+ that DWM's shader
-	// may misinterpret if it reads from its own (larger) constant buffer at b0.
-	{
-		// t0-t5 and s0-s2 are the LUT/tonemap pass's own; the wider ranges cover the FALD passes,
-		// which bind t0-t24 and u0-u3. Clearing them unconditionally costs a few calls per present
-		// and removes a whole class of "DWM rendered with our resource still bound" failure.
-		ID3D11ShaderResourceView* nullSRVs[HOOK_FALD_SRV_SLOTS] = {};
-		deviceContext->PSSetShaderResources(0, HOOK_FALD_SRV_SLOTS, nullSRVs);
-		deviceContext->CSSetShaderResources(0, HOOK_FALD_SRV_SLOTS, nullSRVs);
-		ID3D11UnorderedAccessView* nullUAVs[HOOK_FALD_UAV_SLOTS] = {};
-		deviceContext->CSSetUnorderedAccessViews(0, HOOK_FALD_UAV_SLOTS, nullUAVs, NULL);
-		ID3D11SamplerState* nullSamplers[3] = {};
-		deviceContext->PSSetSamplers(0, 3, nullSamplers);      // Clear s0-s2
-		deviceContext->CSSetSamplers(0, 1, nullSamplers);      // Clear CS s0
-		ID3D11Buffer* nullCBs[2] = { NULL, NULL };
-		deviceContext->PSSetConstantBuffers(0, 2, nullCBs);    // Clear b0-b1 (b1: the live edit preview)
-		deviceContext->CSSetConstantBuffers(0, 1, nullCBs);    // Clear CS b0
-		deviceContext->CSSetShader(NULL, NULL, 0);
-		deviceContext->VSSetShader(NULL, NULL, 0);
-		deviceContext->PSSetShader(NULL, NULL, 0);
-		deviceContext->OMSetRenderTargets(0, NULL, NULL);
 	}
 
 	// Live edit preview: acknowledged only once a present of the previewed monitor has drawn it (an upload alone proves
@@ -1779,11 +1845,9 @@ bool ApplyLUT(void* cOverlayContext, IDXGISwapChain* swapChain, struct tagRECT* 
 	{
 		// Cache monitor position for this context via swapchain output (25H2: context has no position data)
 		{
-			static void* cachedContexts[16] = {};
-			static int numCached = 0;
 			bool alreadyCached = false;
-			for (int c = 0; c < numCached; c++) {
-				if (cachedContexts[c] == cOverlayContext) { alreadyCached = true; break; }
+			for (int c = 0; c < s_numCachedContexts; c++) {
+				if (s_cachedContexts[c] == cOverlayContext) { alreadyCached = true; break; }
 			}
 			if (!alreadyCached) {
 				IDXGIOutput* output = NULL;
@@ -1806,7 +1870,11 @@ bool ApplyLUT(void* cOverlayContext, IDXGISwapChain* swapChain, struct tagRECT* 
 					snprintf(msg, sizeof(msg), "GetContainingOutput failed for context %p", cOverlayContext);
 					log_to_file(msg);
 				}
-				if (numCached < 16) cachedContexts[numCached++] = cOverlayContext;
+				if (s_numCachedContexts >= 16) {
+					for (int k = 1; k < 16; k++) s_cachedContexts[k - 1] = s_cachedContexts[k];
+					s_numCachedContexts = 15;
+				}
+				s_cachedContexts[s_numCachedContexts++] = cOverlayContext;
 			}
 		}
 
@@ -1822,12 +1890,11 @@ bool ApplyLUT(void* cOverlayContext, IDXGISwapChain* swapChain, struct tagRECT* 
 		}
 		LOG_ONLY_ONCE("Init done, continuing with LUT application")
 
-		ID3D11Texture2D* backBuffer;
+		ID3D11Texture2D* backBuffer = NULL;
 		EXECUTE_WITH_LOG(swapChain->GetBuffer(0, IID_ID3D11Texture2D, (void**)&backBuffer))
+		ComReleaseGuard bbGuard(backBuffer);
 
-		bool result = RenderLUT(cOverlayContext, backBuffer, rects, numRects);
-		backBuffer->Release();
-		return result;
+		return RenderLUT(cOverlayContext, backBuffer, rects, numRects);
 	}
 	catch (std::exception& ex)
 	{
@@ -2135,7 +2202,16 @@ static void ProbeBeacon(void* ctx, ID3D11Texture2D* backBuffer) {
 	for (int i = 0; i < g_numBeaconProbes; i++)
 		if (g_beaconProbes[i].context == ctx) { pi = i; break; }
 	if (pi < 0) {
-		if (g_numBeaconProbes >= 16) return;
+		if (g_numBeaconProbes >= 16) {
+			// Evict a dead probe (not in g_contextPosCache), or slot 0 if all live.
+			int victim = 0;
+			for (int k = 0; k < g_numBeaconProbes; k++) {
+				if (FindCacheIndex(g_beaconProbes[k].context) < 0) { victim = k; break; }
+			}
+			RELEASE_IF_NOT_NULL(g_beaconProbes[victim].staging)
+			for (int k = victim + 1; k < g_numBeaconProbes; k++) g_beaconProbes[k - 1] = g_beaconProbes[k];
+			g_numBeaconProbes--;
+		}
 		pi = g_numBeaconProbes++;
 		g_beaconProbes[pi] = {};
 		g_beaconProbes[pi].context = ctx;

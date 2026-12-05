@@ -7,6 +7,7 @@
 #include <d3dcompiler.h>       // (not in the hook DLL: nothing is compiled inside dwm.exe, and the DLL keeps no reference to it)
 #endif
 #include <cmath>
+#include <new>
 #include <cstring>
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -293,7 +294,7 @@ static bool MakeTex(ID3D11Device* dev, UINT w, UINT h, DXGI_FORMAT f, Tex& x, un
     return true;
 }
 
-FaldCore2* FaldCore2Create() { return new FaldCore2(); }
+FaldCore2* FaldCore2Create() { return new (std::nothrow) FaldCore2(); }
 
 void FaldCore2Release(FaldCore2* c) {
     if (!c) return;

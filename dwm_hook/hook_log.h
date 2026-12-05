@@ -92,8 +92,8 @@ inline void log_to_file(const char* log_buf)
 	AcquireSRWLockExclusive(&fileLock);
 	const char* path = GetLogFilePath();
 	if (path && path[0] != '\0') {
-		FILE* pFile = fopen(path, "a");
-		if (pFile != NULL) {
+		FILE* pFile = NULL;
+		if (fopen_s(&pFile, path, "a") == 0 && pFile != NULL) {
 			fseek(pFile, 0, SEEK_END);
 			long size = ftell(pFile);
 			if (size > MAX_LOG_FILE_SIZE) {

@@ -926,7 +926,7 @@ TEST_CASE("FALD hook: the layer's shaders are created from shipped bytecode in s
     CHECK_FALSE(FaldShadersFailed());
     // no layer before its shaders: FaldAcquire refuses whatever panel file is held
     CHECK(FaldAcquire(0, 0, true, 3840u, 2160u, DXGI_FORMAT_R16G16B16A16_FLOAT) == nullptr);
-    // a zero budget = exactly one object per call: every shader of the list, the states, the two timing rings
+    // a zero budget = exactly one object per call: every shader of the list, plus the states (timing rings are per monitor)
     unsigned int calls = 0;
     bool ready = false;
     while (!ready && calls < 200u) {
@@ -937,7 +937,7 @@ TEST_CASE("FALD hook: the layer's shaders are created from shipped bytecode in s
     CHECK(ready);
     CHECK(FaldShadersReady());
     CHECK_FALSE(FaldShadersFailed());
-    CHECK(calls == FALD_SH_COUNT + 3u);
+    CHECK(calls == FALD_SH_COUNT + 1u);
     CHECK(FaldCore2ShadersReady());                          // the always-on core's kernels came with them
     CHECK(FaldInitShadersStep(dev, ic, 0.0));                // done: a further call creates nothing and says so
     // a release starts over; everything at once = FaldInitShaders (the tests' way)

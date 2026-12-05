@@ -10,6 +10,7 @@
 #include <windows.h>
 
 #include "fald_panel.h"
+#include "dwm_hook_config.h"
 
 #include <cmath>
 #include <cstring>
@@ -38,9 +39,14 @@ static bool FaldMagicLong(uint32_t magic) { return magic == FALD_MAGIC3 || magic
 
 bool LoadFaldPanelParams(const std::wstring& path, FaldPanelParams& out, std::string& err) {
     out = FaldPanelParams{};   // Build loads into long-lived resources: an earlier FLD3 must not leave transfer=gamma behind
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) { err = "cannot open params file"; return false; }
-    std::vector<char> buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const std::streamoff sz = f.tellg();
+    if (sz < 0) { err = "cannot read params file size"; return false; }
+    if ((unsigned long long)sz > DWM_HOOK_FALD_PANEL_MAX_BYTES) { err = "params file exceeds size limit"; return false; }
+    f.seekg(0, std::ios::beg);
+    std::vector<char> buf((size_t)sz);
+    if (sz > 0 && !f.read(buf.data(), sz)) { err = "cannot read params file"; return false; }
     return ParseFaldPanelParams(buf.data(), buf.size(), out, err);
 }
 
@@ -75,10 +81,13 @@ bool ParseFaldPanelParams(const void* data, size_t bytes, FaldPanelParams& out, 
     out.w[0] = fl[16]; out.w[1] = fl[17]; out.w[2] = fl[18];
     out.gainMin = fl[19]; out.gainMax = fl[20]; out.driveFloor = fl[21];
     out.curveLogMin = fl[22]; out.curveLogMax = fl[23]; out.estPhasePx = fl[24]; out.estPhasePy = fl[25];
-    if (fl[27] > 0.0f && fl[27] > fl[26]) { out.fadeLo = fl[26]; out.fadeHi = fl[27]; }   // reserved words in older files = defaults
-    if (u[28] != 0) out.gainSmoothCells = fl[28];                                          // word 28: gain low-pass sigma (cells); absent = default
+    if (fl[27] > 0.0f && fl[27] > fl[26] && std::isfinite(fl[26]) && std::isfinite(fl[27])) { out.fadeLo = fl[26]; out.fadeHi = fl[27]; }   // reserved words in older files = defaults
+    if (u[28] != 0) {                                                                      // word 28: gain low-pass sigma (cells); absent = default
+        if (!std::isfinite(fl[28]) || fl[28] < 0.0f || fl[28] > 16.0f) { err = "implausible gain_smooth_cells word"; return false; }
+        out.gainSmoothCells = fl[28];
+    }
     if (u[29] != 0 || u[30] != 0) {                                                        // words 29/30: pixel-luminance fade (nits); absent = defaults
-        if (fl[30] > fl[29] && fl[29] >= 0.0f) { out.lumFadeLo = fl[29]; out.lumFadeHi = fl[30]; }
+        if (std::isfinite(fl[29]) && std::isfinite(fl[30]) && fl[30] > fl[29] && fl[29] >= 0.0f) { out.lumFadeLo = fl[29]; out.lumFadeHi = fl[30]; }
         else { err = "implausible lum_fade words"; return false; }
     }
     // words 32-34: pedestal colour, 35: validated mode. Always present in FLD2; in FLD3/FLD4 all-zero words 32-35 mean
@@ -155,10 +164,15 @@ bool ParseFaldPanelParams(const void* data, size_t bytes, FaldPanelParams& out, 
     const uint32_t extentWord = u[31];
     const bool noLattice = (out.cellW == 0 || out.cellH == 0) && extentWord == 0;
     if (out.cols == 0 || out.rows == 0 || out.sub == 0 || out.sub > 16 || noLattice ||
-        out.curveN < 16 || out.curveN > 16384 || out.white <= 0 || out.cols > 512 || out.rows > 512 ||
+        out.curveN < 16 || out.curveN > 16384 || !(out.white > 0.0f && std::isfinite(out.white)) || out.cols > 512 || out.rows > 512 ||
         out.reachTrueC > 64 || out.reachTrueR > 64 || out.reachEstC > 64 || out.reachEstR > 64 ||
-        !(out.curveLogMax > out.curveLogMin) || !(out.gainMin > 0 && out.gainMin <= out.gainMax) ||
-        !(out.tmin >= 0) || !(out.area0 > 0) || !(out.driveFloor >= 0)) {
+        !std::isfinite(out.w[0]) || !std::isfinite(out.w[1]) || !std::isfinite(out.w[2]) ||
+        !std::isfinite(out.curveLogMin) || !std::isfinite(out.curveLogMax) || !(out.curveLogMax > out.curveLogMin) ||
+        !std::isfinite(out.gainMin) || !std::isfinite(out.gainMax) || !(out.gainMin > 0.0f && out.gainMin <= out.gainMax) ||
+        !std::isfinite(out.tmin) || !(out.tmin >= 0.0f) ||
+        !std::isfinite(out.area0) || !(out.area0 > 0.0f) ||
+        !std::isfinite(out.driveFloor) || !(out.driveFloor >= 0.0f) ||
+        !std::isfinite(out.estPhasePx) || !std::isfinite(out.estPhasePy)) {
         err = "implausible header"; return false;
     }
     if (extentWord == 0) {                                                                  // whole-pixel cells
@@ -187,6 +201,9 @@ bool ParseFaldPanelParams(const void* data, size_t bytes, FaldPanelParams& out, 
     out.curve.resize(out.curveN); std::memcpy(out.curve.data(), p, 4 * (size_t)out.curveN); p += 4 * (size_t)out.curveN;
     out.kTrue.resize(nTrue);      std::memcpy(out.kTrue.data(), p, 4 * nTrue);              p += 4 * nTrue;
     out.kEst.resize(nEst);        std::memcpy(out.kEst.data(), p, 4 * nEst);
+    for (float v : out.curve) if (!std::isfinite(v)) { ResetFaldPanelParams(out); err = "non-finite value in curve table"; return false; }
+    for (float v : out.kTrue) if (!std::isfinite(v)) { ResetFaldPanelParams(out); err = "non-finite value in kTrue table"; return false; }
+    for (float v : out.kEst)  if (!std::isfinite(v)) { ResetFaldPanelParams(out); err = "non-finite value in kEst table"; return false; }
     return true;
 }
 
@@ -195,7 +212,7 @@ bool FaldPanelFileHasPedColour(const std::wstring& path) {
     if (!f) return false;
     uint32_t head[36] = {};
     f.read(reinterpret_cast<char*>(head), sizeof(head));
-    if (f.gcount() < 4) return false;
+    if (f.gcount() < 128) return false;
     if (head[0] == FALD_MAGIC2) return true;
     if (FaldMagicLong(head[0]) && f.gcount() == (std::streamsize)sizeof(head))
         return head[32] != 0 || head[33] != 0 || head[34] != 0 || head[35] != 0;
@@ -295,7 +312,7 @@ bool FaldPanelFileTransfer(const std::wstring& path, uint32_t& transfer) {
     if (!f) return false;
     uint32_t head[41] = {};
     f.read(reinterpret_cast<char*>(head), sizeof(head));
-    if (f.gcount() < 4) return false;
+    if (f.gcount() < 128) return false;
     if (head[0] == FALD_MAGIC || head[0] == FALD_MAGIC2) { transfer = FALD_TRANSFER_PQ; return true; }
     if (FaldMagicLong(head[0]) && f.gcount() == (std::streamsize)sizeof(head) &&
         (head[40] == FALD_TRANSFER_PQ || head[40] == FALD_TRANSFER_GAMMA)) { transfer = head[40]; return true; }

@@ -49,6 +49,8 @@ extern ID3D11DeviceContext* deviceContext;
 extern MonitorHdrState g_monitorHdrStates[16];
 extern int g_numMonitorHdrStates;
 extern bool g_hdrStatesDetected;
+// Protects g_monitorHdrStates, g_localTonemap, g_localFald across Present and DirectFlip threads.
+extern SRWLOCK g_hookStateLock;
 
 // How a context's monitor position was resolved (persisted in the routing file for the host)
 enum CtxPosMethod : int {

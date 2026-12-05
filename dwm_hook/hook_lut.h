@@ -35,4 +35,5 @@ bool AddLUTs(char* folder);
 bool IsLUTActive(void* target);
 void SetLUTActive(void* target);
 void UnsetLUTActive(void* target);
+void ClearLUTTargets();
 lutData* GetLUTDataFromCOverlayContext(void* context, bool hdr);

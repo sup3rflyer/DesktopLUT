@@ -10,6 +10,7 @@ int numLuts = 0;
 lutData* luts = NULL;
 int numLutTargets = 0;
 void* lutTargets[MAX_LUT_TARGETS] = {};
+static SRWLOCK g_lutTargetsLock = SRWLOCK_INIT;
 
 unsigned int lut_index(const unsigned int b, const unsigned int g, const unsigned int r, const unsigned int c,
                        const unsigned int lut_size)
@@ -19,8 +20,8 @@ unsigned int lut_index(const unsigned int b, const unsigned int g, const unsigne
 
 bool ParseLUT(lutData* lut, char* filename)
 {
-	FILE* file = fopen(filename, "r");
-	if (file == NULL) return false;
+	FILE* file = NULL;
+	if (fopen_s(&file, filename, "r") != 0 || file == NULL) return false;
 
 	char line[256];
 	unsigned int lutSize;
@@ -32,7 +33,7 @@ bool ParseLUT(lutData* lut, char* filename)
 			fclose(file);
 			return false;
 		}
-		if (sscanf(line, "LUT_3D_SIZE %d", &lutSize) == 1)
+		if (sscanf_s(line, "LUT_3D_SIZE %u", &lutSize) == 1)
 		{
 			if (lutSize < 2 || lutSize > 128)
 			{
@@ -69,7 +70,7 @@ bool ParseLUT(lutData* lut, char* filename)
 					{
 						float red, green, blue;
 
-						if (sscanf(line, "%f%f%f", &red, &green, &blue) != 3)
+						if (sscanf_s(line, "%f%f%f", &red, &green, &blue) != 3)
 						{
 							fclose(file);
 							free(rawLut);
@@ -123,7 +124,7 @@ bool AddLUTs(char* folder)
 			}
 			luts = tmp;
 			lutData* lut = &luts[numLuts];
-			if (sscanf(findData.cFileName, "%d_%d", &lut->left, &lut->top) == 2)
+			if (sscanf_s(findData.cFileName, "%d_%d", &lut->left, &lut->top) == 2)
 			{
 				lut->isHdr = strstr(fileName, "hdr") != NULL;
 				lut->textureView = NULL;
@@ -145,29 +146,40 @@ bool AddLUTs(char* folder)
 
 bool IsLUTActive(void* target)
 {
+	AcquireSRWLockShared(&g_lutTargetsLock);
+	bool found = false;
 	int n = numLutTargets;
 	for (int i = 0; i < n && i < MAX_LUT_TARGETS; i++)
 	{
 		if (lutTargets[i] == target)
 		{
-			return true;
+			found = true;
+			break;
 		}
 	}
-	return false;
+	ReleaseSRWLockShared(&g_lutTargetsLock);
+	return found;
 }
 
 void SetLUTActive(void* target)
 {
-	if (!IsLUTActive(target) && numLutTargets < MAX_LUT_TARGETS)
+	AcquireSRWLockExclusive(&g_lutTargetsLock);
+	bool found = false;
+	for (int i = 0; i < numLutTargets && i < MAX_LUT_TARGETS; i++)
+	{
+		if (lutTargets[i] == target) { found = true; break; }
+	}
+	if (!found && numLutTargets < MAX_LUT_TARGETS)
 	{
 		lutTargets[numLutTargets++] = target;
 	}
+	ReleaseSRWLockExclusive(&g_lutTargetsLock);
 }
 
 void UnsetLUTActive(void* target)
 {
-	int n = numLutTargets;
-	for (int i = 0; i < n && i < MAX_LUT_TARGETS; i++)
+	AcquireSRWLockExclusive(&g_lutTargetsLock);
+	for (int i = 0; i < numLutTargets && i < MAX_LUT_TARGETS; i++)
 	{
 		if (lutTargets[i] == target)
 		{
@@ -178,9 +190,18 @@ void UnsetLUTActive(void* target)
 				lutTargets[last] = NULL;
 			}
 			numLutTargets--;
-			return;
+			break;
 		}
 	}
+	ReleaseSRWLockExclusive(&g_lutTargetsLock);
+}
+
+void ClearLUTTargets()
+{
+	AcquireSRWLockExclusive(&g_lutTargetsLock);
+	numLutTargets = 0;
+	for (int i = 0; i < MAX_LUT_TARGETS; i++) lutTargets[i] = NULL;
+	ReleaseSRWLockExclusive(&g_lutTargetsLock);
 }
 
 lutData* GetLUTDataFromCOverlayContext(void* context, bool hdr)

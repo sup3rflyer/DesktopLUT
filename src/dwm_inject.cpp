@@ -1275,13 +1275,33 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
         GetExitCodeThread(hThread, &exitCode);
         CloseHandle(hThread);
 
+        // Wait for the DLL's attach worker thread (outside LdrpLoaderLock) to finish reading luts\
+        // and installing hooks before lutsGuard deletes the staging folder.
+        if (exitCode != 0) {
+            wchar_t doneName[96];
+            DwmHookAttachDoneEventName(pid, doneName, _countof(doneName));
+            HANDLE doneEvt = OpenEventW(SYNCHRONIZE | READ_CONTROL, FALSE, doneName);
+            if (doneEvt) {
+                if (DwmHookHandleOwnerTrusted(doneEvt)) {
+                    const DWORD wr = WaitForSingleObject(doneEvt, 8000);
+                    if (wr != WAIT_OBJECT_0) {
+                        std::wcerr << L"[DWM Hook] Warning: attach worker wait timed out/failed for PID " << pid
+                                   << L" (result=" << wr << L")" << std::endl;
+                    }
+                }
+                CloseHandle(doneEvt);
+            }
+        }
+
         // Verify DLL loaded: try module enumeration first, fall back to exit code
         // Module enumeration can fail under SYSTEM impersonation (CreateToolhelp32Snapshot
         // may not work with impersonation tokens for cross-process module snapshots)
         {
             bool dllFound = false;
+            bool snapOk = false;
             HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
             if (snap != INVALID_HANDLE_VALUE) {
+                snapOk = true;
                 MODULEENTRY32W me{};
                 me.dwSize = sizeof(me);
                 if (Module32FirstW(snap, &me)) {
@@ -1295,7 +1315,7 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
                 CloseHandle(snap);
             }
 
-            if (!dllFound && exitCode != 0) {
+            if (!dllFound && !snapOk && exitCode != 0) {
                 // Module enumeration failed but LoadLibraryW returned non-NULL (low 32 bits)
                 // Trust the exit code — HMODULE truncation is theoretical, not practical
                 dllFound = true;
@@ -2139,14 +2159,14 @@ void UpdateDwmHookSharedConfig()
 
     // Seqlock write: odd version = write in progress, even = complete.
     // Reader rejects odd versions and mismatched pre/post-copy versions.
-    g_sharedMemPtr->version = ++g_sharedMemVersion;  // odd = write in progress
-    std::atomic_thread_fence(std::memory_order_release);
+    *reinterpret_cast<volatile uint32_t*>(&g_sharedMemPtr->version) = ++g_sharedMemVersion;  // odd = write in progress
+    std::atomic_thread_fence(std::memory_order_acq_rel);
     cfg.version = 0;
     memcpy(reinterpret_cast<char*>(g_sharedMemPtr) + sizeof(uint32_t),
            reinterpret_cast<const char*>(&ex) + sizeof(uint32_t),
            g_sharedMemBytes - sizeof(uint32_t));   // head + tail (when mapped) inside one seqlock write
-    std::atomic_thread_fence(std::memory_order_release);
-    g_sharedMemPtr->version = ++g_sharedMemVersion;  // even = write complete
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    *reinterpret_cast<volatile uint32_t*>(&g_sharedMemPtr->version) = ++g_sharedMemVersion;  // even = write complete
 
     // What the hook renders changed (tonemap on/off, curve, peaks, dither, FALD switches/tuning, an HDR flip):
     // make DWM re-compose the whole screen now. On a static desktop DWM composes nothing, so a change only
@@ -2194,18 +2214,21 @@ void CloseDwmHookSharedMemory()
 static uint32_t WriteWantedMhcPreviewBlock() {
     if (!g_mhcPreviewPtr || !g_mhcPreviewWanted) return 0;
     DwmHookMhcPreview& w = g_mhcPreviewWantedBlock;
-    if (g_mhcPreviewWantedMonitor >= 0 && g_mhcPreviewWantedMonitor < (int)g_gui.monitors.size()) {
-        MONITORINFO info = { sizeof(info) };
-        if (GetMonitorInfo(g_gui.monitors[g_mhcPreviewWantedMonitor], &info)) {
-            w.left = info.rcMonitor.left;
-            w.top = info.rcMonitor.top;
+    {
+        std::lock_guard<std::mutex> settingsLock(g_monitorSettingsMutex);
+        if (g_mhcPreviewWantedMonitor >= 0 && g_mhcPreviewWantedMonitor < (int)g_gui.monitors.size()) {
+            MONITORINFO info = { sizeof(info) };
+            if (GetMonitorInfo(g_gui.monitors[g_mhcPreviewWantedMonitor], &info)) {
+                w.left = info.rcMonitor.left;
+                w.top = info.rcMonitor.top;
+            }
         }
     }
     uint32_t gen = ++g_mhcPreviewGenCounter;
     if (gen == 0) gen = ++g_mhcPreviewGenCounter;   // 0 means "no preview"
     DwmHookMhcPreview* b = g_mhcPreviewPtr;
-    b->version = ++g_mhcPreviewVersion;   // odd = write in progress
-    std::atomic_thread_fence(std::memory_order_release);
+    *reinterpret_cast<volatile uint32_t*>(&b->version) = ++g_mhcPreviewVersion;   // odd = write in progress
+    std::atomic_thread_fence(std::memory_order_acq_rel);
     b->magic = DWM_HOOK_MHC_PREVIEW_MAGIC;
     b->gen = gen;
     b->left = w.left;
@@ -2214,8 +2237,8 @@ static uint32_t WriteWantedMhcPreviewBlock() {
     b->lutSize = w.lutSize;
     memcpy(b->matrix, w.matrix, sizeof(b->matrix));
     for (int ch = 0; ch < 3; ch++) memcpy(b->lut[ch], w.lut[ch], (size_t)w.lutSize * sizeof(float));
-    std::atomic_thread_fence(std::memory_order_release);
-    b->version = ++g_mhcPreviewVersion;   // even = complete
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    *reinterpret_cast<volatile uint32_t*>(&b->version) = ++g_mhcPreviewVersion;   // even = complete
     g_mhcPreviewPublished = gen;
     return gen;
 }
@@ -2228,7 +2251,10 @@ uint32_t PublishDwmHookMhcPreview(int monitorIndex, bool isHdr, const float appl
         if (lutSize < 2 || lutSize > DWM_HOOK_MHC_PREVIEW_LUT_MAX) return 0;
         for (int ch = 0; ch < 3; ch++)
             if ((int)lut[ch].size() < lutSize) return 0;
-        if (monitorIndex < 0 || monitorIndex >= (int)g_gui.monitors.size()) return 0;
+        {
+            std::lock_guard<std::mutex> settingsLock(g_monitorSettingsMutex);
+            if (monitorIndex < 0 || monitorIndex >= (int)g_gui.monitors.size()) return 0;
+        }
         // The wanted block is kept current even while the mapping is down (the hook stopped): a re-created mapping
         // re-publishes the latest curve, never an older one.
         DwmHookMhcPreview& w = g_mhcPreviewWantedBlock;
@@ -2451,7 +2477,16 @@ void CheckDwmHookFaldPanelVerdicts(bool watchdogTick, std::vector<DwmHookFaldPan
     for (HookFaldPanel& e : g_hookFaldPanels) {
         if (e.track.final || e.track.gen == 0) continue;
         uint32_t ackGen = 0, ackStatus = DWM_HOOK_FALD_PANEL_ACK_NONE;
-        if (e.view) { ackGen = e.view->ackGen; ackStatus = e.view->ackStatus; }
+        if (e.view) {
+            // DLL writes ackStatus then release-fences before writing ackGen (SehWriteAck).
+            // Read ackGen first with acquire fence, then ackStatus, then re-verify ackGen.
+            const uint32_t g1 = *reinterpret_cast<const volatile uint32_t*>(&e.view->ackGen);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint32_t st = *reinterpret_cast<const volatile uint32_t*>(&e.view->ackStatus);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint32_t g2 = *reinterpret_cast<const volatile uint32_t*>(&e.view->ackGen);
+            if (g1 == g2) { ackGen = g1; ackStatus = st; }
+        }
         int w = 0, h = 0;
         const bool attached = DisplaySizeAt(e.left, e.top, w, h);
         const FaldPanelStep step = FaldPanelTrackStep(e.track, ackGen, ackStatus, presentsDue && attached, kFaldPanelAckTicks);
