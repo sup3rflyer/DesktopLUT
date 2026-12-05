@@ -71,7 +71,9 @@ from __future__ import annotations
 
 import json
 import math
+import queue
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
@@ -224,15 +226,57 @@ class NativeVrrPresenter:
     def __init__(self, exe: Path, hardware_id: str, *, bits: int = 10, hdr: bool = True, timeout: float = 10.0) -> None:
         self.exe, self.hardware_id, self.bits, self.hdr, self.timeout = Path(exe), hardware_id, bits, hdr, timeout
         self.proc: Optional[subprocess.Popen] = None
+        self._reader_q: Optional[queue.Queue[Optional[str]]] = None
+        self._reader_thread: Optional[threading.Thread] = None
 
-    def _call(self, line: str) -> dict[str, Any]:
+    def _start_reader(self, stream: Any) -> None:
+        q: queue.Queue[Optional[str]] = queue.Queue()
+        self._reader_q = q
+
+        def _pump() -> None:
+            try:
+                for ln in iter(stream.readline, ""):
+                    q.put(ln)
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                q.put(None)
+
+        t = threading.Thread(target=_pump, name="vrr-tpg-stdout", daemon=True)
+        self._reader_thread = t
+        t.start()
+
+    def _kill_proc(self) -> None:
+        if self.proc is None:
+            return
+        try:
+            self.proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.proc.wait(timeout=2.0)
+        except Exception:  # noqa: BLE001
+            pass
+        self.proc = None
+
+    def _call(self, line: str, *, timeout: Optional[float] = None) -> dict[str, Any]:
         if self.proc is None or self.proc.poll() is not None:
             return {"ok": False, "error": "the VRR presenter is not running"}
+        eff_timeout = max(0.05, float(self.timeout if timeout is None else timeout))
         try:
+            assert self.proc.stdin is not None
             self.proc.stdin.write(line + "\n")
             self.proc.stdin.flush()
-            reply = self.proc.stdout.readline()
-            return json.loads(reply) if reply.strip() else {"ok": False, "error": "no reply"}
+            if self._reader_q is None:
+                return {"ok": False, "error": "the VRR presenter stdout reader is not running"}
+            try:
+                reply = self._reader_q.get(timeout=eff_timeout)
+            except queue.Empty:
+                self._kill_proc()
+                return {"ok": False, "error": f"VRR presenter timed out after {eff_timeout:g}s"}
+            if reply is None or not reply.strip():
+                return {"ok": False, "error": "no reply"}
+            return json.loads(reply)
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -241,6 +285,8 @@ class NativeVrrPresenter:
         args = [str(self.exe), "--hardware-id", self.hardware_id, "--bits", str(self.bits)] + (["--hdr"] if self.hdr else [])
         self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                      text=True, creationflags=flags)
+        assert self.proc.stdout is not None
+        self._start_reader(self.proc.stdout)
         return self._call("hello")
 
     def patch(self, rgb: Sequence[int], area: float) -> dict[str, Any]:
@@ -255,12 +301,14 @@ class NativeVrrPresenter:
     def stop(self) -> None:
         if self.proc is None:
             return
-        self._call("quit")
+        self._call("quit", timeout=min(self.timeout, 2.0))
+        if self.proc is None:
+            return
         try:
             self.proc.wait(timeout=self.timeout)
+            self.proc = None
         except Exception:  # noqa: BLE001 - only our own child, by handle
-            self.proc.kill()
-        self.proc = None
+            self._kill_proc()
 
 
 def native_presenter_factory() -> Optional[Callable[[str, int], Any]]:

@@ -1364,9 +1364,11 @@ class Calibration:
         return record
 
     def _entered_calibration(self) -> bool:
-        """True once ``enter-neutral`` ran (persisted in the run-record, so it holds
-        across the pause/resume invocations even though the stage is memoised)."""
-        return "enter-neutral" in (self.calib.get("stages") or {})
+        """True once an entering stage began or completed (persisted in the run-record, so it
+        holds across pause/resume invocations and mid-enter failures)."""
+        stages = self.calib.get("stages") or {}
+        return ("enter-neutral" in stages or "clear-native" in stages
+                or bool(self.calib.get("calibration_entered")))
 
     def _restore_user_setup(self, *, why: str) -> bool:
         """Roll DesktopLUT back to the user's pre-run setup: restore the snapshot taken
@@ -1455,6 +1457,8 @@ class Calibration:
                 else:
                     self.controller.clear_3dlut(self.monitor, self.mode)
                     self.ctx.log("reverted: cleared the 3D LUT (none was installed before this run)")
+                baseline["reverted"] = True
+                self._save()
                 return "reverted"
             except Exception as exc:  # noqa: BLE001 - fall through to the manual-backup guidance
                 self.ctx.log(f"3D-LUT revert failed ({type(exc).__name__}: {exc}); see settings backup")
@@ -4000,6 +4004,8 @@ class Calibration:
         already be native / unmanaged), not fatal, so the build can still proceed."""
         def run() -> StageOutcome:
             try:
+                self.calib["calibration_entered"] = True
+                self._save()
                 res = self.controller.enter_neutral(self.monitor, self.mode, self.dummy_icc,
                                                     reason="DLC build-correction: native panel for CCMX")
                 return StageOutcome("clear-native", "done",
@@ -4011,7 +4017,10 @@ class Calibration:
                                             "note": "calibration pipe unreachable — verify the panel is at "
                                                     "native (OSD standard/native mode, no external LUT) before measuring."},
                                     data={})
-        return self._stage("clear-native", run)
+        outcome = self._stage("clear-native", run)
+        if self.calib.pop("calibration_entered", None) is not None:
+            self._save()
+        return outcome
 
     def stage_enter_neutral(self) -> StageOutcome:
         """Put the calibrated monitor/mode into a TRUE neutral before the first raw read:
@@ -4049,6 +4058,8 @@ class Calibration:
                         "captured": False, "error": f"{type(exc).__name__}: {exc}"}
                 self._save()
             try:
+                self.calib["calibration_entered"] = True
+                self._save()
                 res = self.controller.enter_neutral(self.monitor, self.mode, self.dummy_icc,
                                                     reason="DLC v2 calibration")
             except Exception:
@@ -4080,6 +4091,8 @@ class Calibration:
             return StageOutcome("enter-neutral", "done",
                                 digest=digest, data={"raw": _jsonable(res)})
         outcome = self._stage("enter-neutral", run)
+        if self.calib.pop("calibration_entered", None) is not None:
+            self._save()
         # Did THIS process associate the identity profile (vs a resume replaying the record)?
         # The readiness refusal on "no profile associated" is mechanical only right after a
         # live association; on a resume the pipe's state is re-read and surfaced as evidence.
@@ -8154,6 +8167,10 @@ class Calibration:
                     digest={"message": f"3D-LUT correction could not be built: {exc.detail}",
                             "degenerate": True, "measurement_count": int(len(signals))}))
             result.write(cube_path, title=f"DLC {self.mode} 3D LUT")
+            if (self.calib.get("flow") == "3dlut-only"
+                    and isinstance(self.calib.get("inplace_baseline"), dict)):
+                self.calib["inplace_baseline"]["cube_installed"] = True
+                self._save()
             self.controller.set_3dlut(self.monitor, self.mode, cube_path)
             self._hook_routing_evidence_after_install("build-install-3dlut")
             digest = {**result.digest, "cube_path": cube_path, "probe_path": probe_path,
@@ -9737,6 +9754,10 @@ class Calibration:
                     (self.calib.get("grayscale_wb_baked") or {}).get("baked"):
                 # The touch-up is KEPT: --abort must never take an applied result back off the display.
                 self.calib["grayscale_wb_baked"]["applied"] = True
+                self._save()
+            elif self.calib.get("flow") == "3dlut-only" and isinstance(self.calib.get("inplace_baseline"), dict):
+                # The 3D LUT is KEPT: --abort must never undo a kept calibration.
+                self.calib["inplace_baseline"]["kept"] = True
                 self._save()
             # else: the in-place refinement is already applied; nothing to commit. The
             # grayscale-wb touch-up was baked in its stage (Design B, fable Phase 7a) so
@@ -12680,13 +12701,73 @@ def _run_entered_calibration(calib_state: Optional[dict[str, Any]], *,
     before its enter stage completed)."""
     rec = calib_state if isinstance(calib_state, dict) else {}
     stages = rec.get("stages") or {}
-    if "enter-neutral" in stages or "clear-native" in stages:
+    if "enter-neutral" in stages or "clear-native" in stages or bool(rec.get("calibration_entered")):
         return True
     if (rec.get("flow") or flow) in _NON_ENTERING_FLOWS:
         return False
     if rec.get("inplace_baseline") is not None:
         return False
     return None
+
+
+def _needs_rollback(calib: Any) -> bool:
+    """True when a run may have mutated the display and needs teardown rollback on abnormal exit."""
+    if calib is None:
+        return False
+    rec = getattr(calib, "calib", None)
+    if not isinstance(rec, dict):
+        return False
+    return bool(
+        calib._entered_calibration()
+        or rec.get("inplace_baseline") is not None
+        or rec.get("repair_base_installed") is not None
+        or rec.get("grayscale_wb_prior_source") is not None
+        or rec.get("verify_candidate") is not None
+        or rec.get("flow") in PROBE_FLOWS
+    )
+
+
+def restore_inplace_cube(controller: Any, calib_state: Optional[dict[str, Any]], *,
+                         monitor: Optional[int], mode: Optional[str], why: str,
+                         log: Optional[Callable[[str], None]] = None) -> Optional[dict[str, Any]]:
+    """Restore a ``3dlut-only`` run's prior 3D LUT when the run already installed its new cube
+    and has neither kept nor reverted it yet. Returns ``None`` when no 3D LUT mutation needs
+    undoing (including before ``stage_build_install_3dlut`` ran, or after apply/revert)."""
+    if not isinstance(calib_state, dict) or calib_state.get("flow") != "3dlut-only":
+        return None
+    baseline = calib_state.get("inplace_baseline")
+    if not isinstance(baseline, dict) or not baseline.get("captured"):
+        return None
+    if not baseline.get("cube_installed") or baseline.get("kept") or baseline.get("reverted"):
+        return None
+    mon = _run_monitor(calib_state, monitor)
+    md = mode or (calib_state.get("spec") or {}).get("mode") or "SDR"
+    if mon is None:
+        res = {"outcome": "failed", "why": why, "summary": "cannot restore 3D LUT: monitor unknown"}
+        calib_state["inplace_restore"] = res
+        return res
+    prev = baseline.get("cube_path")
+    try:
+        if prev:
+            controller.set_3dlut(mon, md, prev)
+            summary = f"restored previous 3D LUT ({prev})"
+        else:
+            controller.clear_3dlut(mon, md)
+            summary = "cleared 3D LUT (none was installed before this run)"
+        baseline["reverted"] = True
+        res = {"outcome": "restored", "cube_path": prev, "why": why, "summary": summary}
+        calib_state["inplace_restore"] = res
+        if log is not None:
+            log(f"3D-LUT restore ({why}): {summary}")
+        return res
+    except Exception as exc:  # noqa: BLE001
+        res = {"outcome": "failed", "cube_path": prev, "why": why,
+               "error": f"{type(exc).__name__}: {exc}",
+               "summary": f"failed to restore previous 3D LUT ({type(exc).__name__}: {exc})"}
+        calib_state["inplace_restore"] = res
+        if log is not None:
+            log(f"3D-LUT restore failed ({why}): {exc}")
+        return res
 
 
 def _enter_stale_tell(calib_state: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -12764,9 +12845,15 @@ def _abort_restore(controller: Any, calib_state: Optional[dict[str, Any]], *, mo
     if run_flow == "repair-base" and isinstance(calib_state, dict):
         repair = restore_base_repair_prior(controller, calib_state, monitor=monitor, mode=mode,
                                            why="--abort", log=log)
+    inplace: Optional[dict[str, Any]] = None
+    if run_flow == "3dlut-only" and isinstance(calib_state, dict):
+        inplace = restore_inplace_cube(controller, calib_state, monitor=monitor, mode=mode,
+                                       why="--abort", log=log)
     if repair is not None and repair["outcome"] != "not_needed":
         status = {"restored": "reverted", "unconfirmed": "restore_unknown"}.get(repair["outcome"],
                                                                                  "nothing_restored")
+    elif inplace is not None:
+        status = "reverted" if inplace["outcome"] == "restored" else "nothing_restored"
     elif gswb is not None and gswb["outcome"] != "not_needed":
         status = {"restored": "reverted", "unconfirmed": "restore_unknown"}.get(gswb["outcome"],
                                                                                 "nothing_restored")
@@ -12788,6 +12875,8 @@ def _abort_restore(controller: Any, calib_state: Optional[dict[str, Any]], *, mo
     payload: dict[str, Any] = {"status": status, "restored_snapshot": report.get("restored"),
                                "snapshot_restore": report, "viewing_layers": layers,
                                "verify_candidate": candidate, "backup": bak, "run": str(run_root)}
+    if inplace is not None:
+        payload["inplace_restore"] = inplace
     if gswb is not None and gswb["outcome"] != "not_needed":
         payload["grayscale_wb_restore"] = gswb
         payload["display_may_carry_touchup"] = bool(gswb.get("display_may_carry_touchup"))
@@ -12836,6 +12925,10 @@ def _rollback_restore(controller: Any, calib_state: Optional[dict[str, Any]], *,
     if (calib_state or {}).get("flow") == "repair-base":
         repair = restore_base_repair_prior(controller, calib_state, monitor=monitor, mode=mode,
                                            why="rollback guard (run did not complete)")
+    inplace: Optional[dict[str, Any]] = None
+    if (calib_state or {}).get("flow") == "3dlut-only":
+        inplace = restore_inplace_cube(controller, calib_state, monitor=monitor, mode=mode,
+                                       why="rollback guard (run did not complete)")
     report = _common.request_snapshot_restore(controller, entered=entered_calibration,
                                               monitor=_run_monitor(calib_state, monitor),
                                               stale_tell=_enter_stale_tell(calib_state))
@@ -12855,6 +12948,9 @@ def _rollback_restore(controller: Any, calib_state: Optional[dict[str, Any]], *,
         status = {"restored": "rolled_back", "unconfirmed": "rollback_unconfirmed",
                   "refused": "rollback_restored_nothing"}.get(repair["outcome"], "rollback_failed")
         reason = "run did not complete; " + repair["summary"]
+    elif inplace is not None:
+        status = "rolled_back" if inplace["outcome"] == "restored" else "rollback_failed"
+        reason = "run did not complete; " + inplace["summary"]
     elif gswb is not None and gswb["outcome"] != "not_needed":
         # the touch-up curve is this flow's display change; the snapshot was (rightly) never asked for
         status = {"restored": "rolled_back", "unconfirmed": "rollback_unconfirmed"}.get(
@@ -12870,6 +12966,8 @@ def _rollback_restore(controller: Any, calib_state: Optional[dict[str, Any]], *,
         status, reason = "rollback_unconfirmed", "run did not complete; " + report["summary"]
     payload: dict[str, Any] = {"status": status, "reason": reason, "snapshot_restore": report,
                                "viewing_layers": layers, "run": str(run_root)}
+    if inplace is not None:
+        payload["inplace_restore"] = inplace
     if gswb is not None and gswb["outcome"] != "not_needed":
         payload["grayscale_wb_restore"] = gswb
         payload["display_may_carry_touchup"] = bool(gswb.get("display_may_carry_touchup"))
@@ -14323,9 +14421,10 @@ def main(argv: Optional[list[str]] = None) -> int:  # pragma: no cover - live wi
         abort_monitor = state.get("monitor") if state.get("monitor") is not None else args.monitor
         code, payload = _abort_restore(controller, state.get("calib"), monitor=abort_monitor,
                                        mode=eff_mode, run_root=ctx.root, flow=eff_flow, log=ctx.log)
-        if payload.get("verify_candidate") is not None or payload.get("grayscale_wb_restore") is not None:
-            # restore_candidate updated calib['verify_candidate']; restore_gswb_prior wrote
-            # calib['grayscale_wb_restore'] + marked the bake record rolled back
+        if any(payload.get(k) is not None for k in (
+                "verify_candidate", "grayscale_wb_restore", "repair_base_restore",
+                "probe_restore", "inplace_restore")):
+            # Persist updated restore / rollback bookkeeping to dlc_state.json
             _common.save_dlc_state(ctx, state)
         try:   # advisory: the run is over (only if active.json still names it)
             update_active_pointer(ctx.root, state="cancelled", aborted_by="--abort", abort_exit_code=code,
@@ -14357,195 +14456,196 @@ def main(argv: Optional[list[str]] = None) -> int:  # pragma: no cover - live wi
     presenter = None
     persistent_meter = None
     measure: Optional[MeasureFn] = None
-    if eff_flow != "build-correction":
-        argyll_dir = profile.paths.get("argyll")
-        argyll = Argyll(Path(argyll_dir) / "spotread.exe") if argyll_dir else None
-        # resolve_spotread_instrument_port returns (port, info) — MUST unpack; passing the
-        # whole tuple as the port makes spotread's "-c" a stringified tuple → "out of range"
-        # → no reading → 0.0 nits on every read.
-        if argyll:
-            port, port_evidence = resolve_spotread_instrument_port(argyll, profile.meter.argyll_port)
-            # A failed/empty enumeration silently falls back to the planned port; record it, so
-            # a spotread that later cannot open the instrument has its first clue in the run dir.
-            if not port_evidence.get("ok", True) or port_evidence.get("changed"):
-                ctx.log("meter port resolution: " + json.dumps(port_evidence, default=str))
-        else:
-            port = profile.meter.argyll_port
-        # Per-patch presenter dwell: prefer the panel's MEASURED step-response settle (from the
-        # DIP) over the guessed 0.5 s — a fast panel runs leaner, a slow mini-LED waits long
-        # enough. EXCEPT during `characterize` itself, which must observe the raw step response
-        # (waiting out a prior settle estimate would hide it), so it keeps the paint-safe default.
-        dip_rec = dip_record_for(DipStore.load(dip_store_path(profile, ctx.root)),
-                                 profile.display_for(args.monitor).name, eff_mode)
-        # Floor the dwell so a fast panel (measured settle ≈ 0) still gets a paint-safe wait, while a
-        # slow-ABL panel's larger measured settle is honoured. characterize keeps the default (it must
-        # observe the raw step response, and its settle measurement is dwell-independent anyway).
-        if eff_flow != "characterize" and dip_rec is not None and dip_rec.settle_seconds is not None:
-            presenter_settle = max(0.2, dip_rec.settle_seconds)
-        else:
-            presenter_settle = 0.5
-        if patch_server["address"]:
-            # Reuse a persistent, operator-fullscreened dogegen window across invocations
-            # (no respawn/flash) — the daemon owns the dogegen process + its bit-depth mode. A run started
-            # against a patch server REMEMBERS it: a resumed step without --dogegen-server reuses it, and when
-            # the remembered server does not answer the run stops (never a second, windowed patch generator
-            # measuring another picture — 2026-11-14, run 143042).
-            presenter, daemon_mode, refusal = open_patch_server(patch_server["address"], presenter_settle,
-                                                                remembered=patch_server["remembered"],
-                                                                log=ctx.log)
-            if refusal:
-                print(json.dumps({"error": refusal, "patch_server": patch_server}))
-                return 2
-            if daemon_mode is None:
-                ctx.log("dogegen daemon did not report its mode (an older daemon?) — make sure it runs "
-                        f"--mode {eff_content} --bit-depth {bit_depth}")
-            elif (daemon_mode["mode"], daemon_mode["bit_depth"]) != (eff_content, int(bit_depth)):
-                presenter.close()
-                print(json.dumps({"error": (
-                    f"the dogegen daemon runs {daemon_mode['mode']} {daemon_mode['bit_depth']}-bit but this run "
-                    f"presents {eff_content} {bit_depth}-bit codes — restart it: python -m dlc.dogegen_server "
-                    f"--mode {eff_content} --bit-depth {bit_depth} --monitor {args.monitor}")}))
-                return 2
-        else:
-            dogegen_path = profile.paths.get("dogegen")
-            if not dogegen_path:
-                raise SystemExit("profile paths.dogegen is required for measuring flows "
-                                 "(the patch generator executable, e.g. third_party/dogegen/dogegen.exe)")
-            # Place the spawned window on the calibration target monitor (dogegen opens on the
-            # Windows primary and has no monitor-select CLI). Composited move-only by default so
-            # the 3D LUT still applies; best-effort — a pipe hiccup just leaves it on the primary.
-            from .dogegen_window import resolve_monitor_rect
-            try:
-                place_rect = resolve_monitor_rect(
-                    (controller.query_monitors() or {}).get("monitors"), args.monitor)
-            except Exception:  # noqa: BLE001 - advisory placement; never block the run
-                place_rect = None
-            presenter = DogegenPresenter(DogegenPatchDisplay(Path(dogegen_path), eff_content,
-                                                             bit_depth=bit_depth),
-                                         settle_seconds=presenter_settle, place_rect=place_rect)
-        # The active correction comes from the store first (a freshly probe-matched .ccmx)
-        # then the profile — so a build-correction run is picked up without editing the YAML.
-        store = CorrectionStore.load(correction_store_path(profile, ctx.root))
-        correction = active_correction(profile, store, profile.display_for(args.monitor).name, eff_mode)
-        ccmx = Path(correction) if correction else None
-        # DEFAULT (persistent_meter=True): hold ONE interactive spotread open across the whole
-        # pass — calibrate once, one reading per trigger. A/B-validated as a true drop-in for the
-        # per-spawn path (2026-06-23, PA32UCXR + i1Display3: dE2000 mean 0.030, max 0.087; no bias
-        # from holding spotread open) and ~4x faster on bright patches, so it is the measuring
-        # default. `--legacy-meter` opts back to the per-spawn path below.
-        #
-        # CAVEAT — one USB i1D3 cannot back two live spotread instances: anything that needs a
-        # FRESH spotread mid-run (e.g. a ccmx build via ccxxmake) must close this persistent meter
-        # first. That is structurally enforced here: the only ccmx-mint path is the
-        # `build-correction` flow, which never reaches this branch (it is gated out at
-        # `args.flow != "build-correction"` above and measures nothing through spotread) and runs
-        # ccxxmake from a PAUSED orchestrator — i.e. a separate invocation where this meter is
-        # already closed in the finally. So the persistent meter and ccxxmake never coexist.
-        if args.persistent_meter:
-            # Identical instrument config to the one-shot (same port + correction) so it is a true
-            # drop-in. The caller owns its lifecycle: closed in finally + _stall_kill.
-            if argyll is None:
-                raise SystemExit("measuring flows require profile paths.argyll (the spotread executable)")
-            persistent_meter = argyll.open_persistent(SpotreadRequest(port=port, ccmx_or_ccss=ccmx))
-            measure = make_persistent_spotread_meter(presenter=presenter, persistent=persistent_meter)
-        else:
-            # --legacy-meter: re-spawn + re-calibrate spotread per read (the old per-spawn path).
-            measure = make_spotread_meter(presenter=presenter, spotread=argyll, port=port,
-                                          output_dir=ctx.root / "measurements" / "probe",
-                                          ccmx_or_ccss=ccmx)
-    # The presenter's patch window (OLED/ABL safety): a mechanical fact the preflight records and
-    # guards (preflight:patch-window). An older daemon / unparsable reply → unknown, never a failure.
-    patch_window_report: Optional[dict[str, Any]] = None
-    if presenter is not None:
-        source = "daemon" if isinstance(presenter, SocketPresenter) else "spawned"
-        try:
-            win = presenter.query_window()
-        except Exception as exc:  # noqa: BLE001 - unknown window, judged at preflight
-            win = None
-            ctx.log(f"patch window query failed ({type(exc).__name__}: {exc})")
-        if win is not None:
-            patch_window_report = {**win, "source": source}
-        else:
-            patch_window_report = {"source": source,
-                                   "reason": "the dogegen daemon did not report its window (an older "
-                                             "daemon without the `window` command?)"}
-        ctx.log("patch window: " + json.dumps(patch_window_report))
-    # Idle park (OLED burn-in safety): what the presenter shows while the run idles — a seam pause,
-    # a control.json pause, a kept daemon at exit. Black on an emissive panel, the historical
-    # mid-grey neutral otherwise (DisplayConfig.idle_park; quirks.idle_park overrides).
-    park_level = profile.display_for(args.monitor).idle_park
-
-    def _park(why: str) -> Optional[dict[str, Any]]:
-        if presenter is None:
-            return None
-        from .measure_loop import park_presenter
-        rec = {**park_presenter(presenter, park_level, bit_depth), "why": why}
-        try:
-            ctx.log("idle park: " + json.dumps(rec))
-        except Exception:  # noqa: BLE001 - logging must never mask the real exit
-            pass
-        return rec
-
-    # Characterize tuning: start from the defaults, override only the --char-* flags that were set.
-    char_overrides = {
-        "noise_levels": (tuple(args.char_noise_levels) if args.char_noise_levels else None),
-        "noise_reads": args.char_noise_reads,
-        "black_reads": args.char_black_reads,
-        "primary_reads": args.char_primary_reads,
-        "creep_reads": args.char_creep_reads,
-        "settle_observe_reads": args.char_settle_reads,
-        "warmup_max_minutes": args.char_warmup_max_minutes,
-        "warmup_stable_de_per_min": args.char_warmup_stable,
-        "thermal_max_blocks": args.char_thermal_max_blocks,
-        "thermal_load_reads_per_block": args.char_thermal_load_reads,
-        "thermal_ref_reads": args.char_thermal_ref_reads,
-        "thermal_window_blocks": args.char_thermal_window,
-        "thermal_k_start": args.char_thermal_k_start,
-        "eotf_reads": args.char_eotf_reads,
-        "eotf_levels": (tuple(args.char_eotf_levels) if args.char_eotf_levels else None),
-    }
-    char_overrides = {k: v for k, v in char_overrides.items() if v is not None}
-    characterize_config = replace(CharacterizeConfig(), **char_overrides) if char_overrides else None
-
-    def _stall_kill() -> None:
-        # The watchdog tripped on a wedge (a read/present blocked in a syscall the checkpoint
-        # can't reach). Force the blocking resources down so the main thread returns and aborts
-        # at its checkpoint. Best-effort + idempotent (the finally below closes them again).
-        if persistent_meter is not None:
-            try:
-                persistent_meter.close()   # escalates terminate→kill on the spotread child
-            except Exception:  # noqa: BLE001
-                pass
-        if presenter is not None:
-            try:
-                # A SocketPresenter.close() only drops OUR socket and leaves the persistent daemon +
-                # its fullscreen window running on purpose — so for a WEDGED present (main thread
-                # blocked in recv) that is a no-op against the actual blocker. The watchdog only fires
-                # on a terminal abort, so tell the daemon to quit: dogegen closes, the daemon drops the
-                # connection, and the main thread's recv returns → it unblocks and aborts at its
-                # checkpoint. A spawned (non-socket) DogegenPresenter has no daemon, so just close it.
-                shutdown_daemon = getattr(presenter, "shutdown_daemon", None)
-                if callable(shutdown_daemon):
-                    shutdown_daemon()
-                else:
-                    presenter.close()      # kills a spawned window
-            except Exception:  # noqa: BLE001
-                pass
-
-    def _pause_park(_ctrl: Mapping[str, Any]) -> None:
-        # The display's idle-park policy: an LCD parks the same 50 % mid-grey neutral as always,
-        # an emissive panel parks black, quirks.idle_park=hold leaves the last patch up. A failed park
-        # raises so the liveness supervisor puts a WARN note on the spine (the LLM's check-ins see it).
-        rec = _park("pause")
-        if rec and rec.get("error"):
-            raise RuntimeError(f"idle park ({rec.get('level')}) failed: {rec['error']}")
-
     result = None
     paused = False
-    calib = None   # bound inside the try; the finally checks `is not None` (ctor may raise)
+    calib = None   # bound inside the try; the finally checks `is not None` (setup/ctor may raise)
     try:
+        if eff_flow != "build-correction":
+            argyll_dir = profile.paths.get("argyll")
+            argyll = Argyll(Path(argyll_dir) / "spotread.exe") if argyll_dir else None
+            # resolve_spotread_instrument_port returns (port, info) — MUST unpack; passing the
+            # whole tuple as the port makes spotread's "-c" a stringified tuple → "out of range"
+            # → no reading → 0.0 nits on every read.
+            if argyll:
+                port, port_evidence = resolve_spotread_instrument_port(argyll, profile.meter.argyll_port)
+                # A failed/empty enumeration silently falls back to the planned port; record it, so
+                # a spotread that later cannot open the instrument has its first clue in the run dir.
+                if not port_evidence.get("ok", True) or port_evidence.get("changed"):
+                    ctx.log("meter port resolution: " + json.dumps(port_evidence, default=str))
+            else:
+                port = profile.meter.argyll_port
+            # Per-patch presenter dwell: prefer the panel's MEASURED step-response settle (from the
+            # DIP) over the guessed 0.5 s — a fast panel runs leaner, a slow mini-LED waits long
+            # enough. EXCEPT during `characterize` itself, which must observe the raw step response
+            # (waiting out a prior settle estimate would hide it), so it keeps the paint-safe default.
+            dip_rec = dip_record_for(DipStore.load(dip_store_path(profile, ctx.root)),
+                                     profile.display_for(args.monitor).name, eff_mode)
+            # Floor the dwell so a fast panel (measured settle ≈ 0) still gets a paint-safe wait, while a
+            # slow-ABL panel's larger measured settle is honoured. characterize keeps the default (it must
+            # observe the raw step response, and its settle measurement is dwell-independent anyway).
+            if eff_flow != "characterize" and dip_rec is not None and dip_rec.settle_seconds is not None:
+                presenter_settle = max(0.2, dip_rec.settle_seconds)
+            else:
+                presenter_settle = 0.5
+            if patch_server["address"]:
+                # Reuse a persistent, operator-fullscreened dogegen window across invocations
+                # (no respawn/flash) — the daemon owns the dogegen process + its bit-depth mode. A run started
+                # against a patch server REMEMBERS it: a resumed step without --dogegen-server reuses it, and when
+                # the remembered server does not answer the run stops (never a second, windowed patch generator
+                # measuring another picture — 2026-11-14, run 143042).
+                presenter, daemon_mode, refusal = open_patch_server(patch_server["address"], presenter_settle,
+                                                                    remembered=patch_server["remembered"],
+                                                                    log=ctx.log)
+                if refusal:
+                    print(json.dumps({"error": refusal, "patch_server": patch_server}))
+                    return 2
+                if daemon_mode is None:
+                    ctx.log("dogegen daemon did not report its mode (an older daemon?) — make sure it runs "
+                            f"--mode {eff_content} --bit-depth {bit_depth}")
+                elif (daemon_mode["mode"], daemon_mode["bit_depth"]) != (eff_content, int(bit_depth)):
+                    presenter.close()
+                    presenter = None
+                    print(json.dumps({"error": (
+                        f"the dogegen daemon runs {daemon_mode['mode']} {daemon_mode['bit_depth']}-bit but this run "
+                        f"presents {eff_content} {bit_depth}-bit codes — restart it: python -m dlc.dogegen_server "
+                        f"--mode {eff_content} --bit-depth {bit_depth} --monitor {args.monitor}")}))
+                    return 2
+            else:
+                dogegen_path = profile.paths.get("dogegen")
+                if not dogegen_path:
+                    raise SystemExit("profile paths.dogegen is required for measuring flows "
+                                     "(the patch generator executable, e.g. third_party/dogegen/dogegen.exe)")
+                # Place the spawned window on the calibration target monitor (dogegen opens on the
+                # Windows primary and has no monitor-select CLI). Composited move-only by default so
+                # the 3D LUT still applies; best-effort — a pipe hiccup just leaves it on the primary.
+                from .dogegen_window import resolve_monitor_rect
+                try:
+                    place_rect = resolve_monitor_rect(
+                        (controller.query_monitors() or {}).get("monitors"), args.monitor)
+                except Exception:  # noqa: BLE001 - advisory placement; never block the run
+                    place_rect = None
+                presenter = DogegenPresenter(DogegenPatchDisplay(Path(dogegen_path), eff_content,
+                                                                 bit_depth=bit_depth),
+                                             settle_seconds=presenter_settle, place_rect=place_rect)
+            # The active correction comes from the store first (a freshly probe-matched .ccmx)
+            # then the profile — so a build-correction run is picked up without editing the YAML.
+            store = CorrectionStore.load(correction_store_path(profile, ctx.root))
+            correction = active_correction(profile, store, profile.display_for(args.monitor).name, eff_mode)
+            ccmx = Path(correction) if correction else None
+            # DEFAULT (persistent_meter=True): hold ONE interactive spotread open across the whole
+            # pass — calibrate once, one reading per trigger. A/B-validated as a true drop-in for the
+            # per-spawn path (2026-06-23, PA32UCXR + i1Display3: dE2000 mean 0.030, max 0.087; no bias
+            # from holding spotread open) and ~4x faster on bright patches, so it is the measuring
+            # default. `--legacy-meter` opts back to the per-spawn path below.
+            #
+            # CAVEAT — one USB i1D3 cannot back two live spotread instances: anything that needs a
+            # FRESH spotread mid-run (e.g. a ccmx build via ccxxmake) must close this persistent meter
+            # first. That is structurally enforced here: the only ccmx-mint path is the
+            # `build-correction` flow, which never reaches this branch (it is gated out at
+            # `args.flow != "build-correction"` above and measures nothing through spotread) and runs
+            # ccxxmake from a PAUSED orchestrator — i.e. a separate invocation where this meter is
+            # already closed in the finally. So the persistent meter and ccxxmake never coexist.
+            if args.persistent_meter:
+                # Identical instrument config to the one-shot (same port + correction) so it is a true
+                # drop-in. The caller owns its lifecycle: closed in finally + _stall_kill.
+                if argyll is None:
+                    raise SystemExit("measuring flows require profile paths.argyll (the spotread executable)")
+                persistent_meter = argyll.open_persistent(SpotreadRequest(port=port, ccmx_or_ccss=ccmx))
+                measure = make_persistent_spotread_meter(presenter=presenter, persistent=persistent_meter)
+            else:
+                # --legacy-meter: re-spawn + re-calibrate spotread per read (the old per-spawn path).
+                measure = make_spotread_meter(presenter=presenter, spotread=argyll, port=port,
+                                              output_dir=ctx.root / "measurements" / "probe",
+                                              ccmx_or_ccss=ccmx)
+        # The presenter's patch window (OLED/ABL safety): a mechanical fact the preflight records and
+        # guards (preflight:patch-window). An older daemon / unparsable reply → unknown, never a failure.
+        patch_window_report: Optional[dict[str, Any]] = None
+        if presenter is not None:
+            source = "daemon" if isinstance(presenter, SocketPresenter) else "spawned"
+            try:
+                win = presenter.query_window()
+            except Exception as exc:  # noqa: BLE001 - unknown window, judged at preflight
+                win = None
+                ctx.log(f"patch window query failed ({type(exc).__name__}: {exc})")
+            if win is not None:
+                patch_window_report = {**win, "source": source}
+            else:
+                patch_window_report = {"source": source,
+                                       "reason": "the dogegen daemon did not report its window (an older "
+                                                 "daemon without the `window` command?)"}
+            ctx.log("patch window: " + json.dumps(patch_window_report))
+        # Idle park (OLED burn-in safety): what the presenter shows while the run idles — a seam pause,
+        # a control.json pause, a kept daemon at exit. Black on an emissive panel, the historical
+        # mid-grey neutral otherwise (DisplayConfig.idle_park; quirks.idle_park overrides).
+        park_level = profile.display_for(args.monitor).idle_park
+
+        def _park(why: str) -> Optional[dict[str, Any]]:
+            if presenter is None:
+                return None
+            from .measure_loop import park_presenter
+            rec = {**park_presenter(presenter, park_level, bit_depth), "why": why}
+            try:
+                ctx.log("idle park: " + json.dumps(rec))
+            except Exception:  # noqa: BLE001 - logging must never mask the real exit
+                pass
+            return rec
+
+        # Characterize tuning: start from the defaults, override only the --char-* flags that were set.
+        char_overrides = {
+            "noise_levels": (tuple(args.char_noise_levels) if args.char_noise_levels else None),
+            "noise_reads": args.char_noise_reads,
+            "black_reads": args.char_black_reads,
+            "primary_reads": args.char_primary_reads,
+            "creep_reads": args.char_creep_reads,
+            "settle_observe_reads": args.char_settle_reads,
+            "warmup_max_minutes": args.char_warmup_max_minutes,
+            "warmup_stable_de_per_min": args.char_warmup_stable,
+            "thermal_max_blocks": args.char_thermal_max_blocks,
+            "thermal_load_reads_per_block": args.char_thermal_load_reads,
+            "thermal_ref_reads": args.char_thermal_ref_reads,
+            "thermal_window_blocks": args.char_thermal_window,
+            "thermal_k_start": args.char_thermal_k_start,
+            "eotf_reads": args.char_eotf_reads,
+            "eotf_levels": (tuple(args.char_eotf_levels) if args.char_eotf_levels else None),
+        }
+        char_overrides = {k: v for k, v in char_overrides.items() if v is not None}
+        characterize_config = replace(CharacterizeConfig(), **char_overrides) if char_overrides else None
+
+        def _stall_kill() -> None:
+            # The watchdog tripped on a wedge (a read/present blocked in a syscall the checkpoint
+            # can't reach). Force the blocking resources down so the main thread returns and aborts
+            # at its checkpoint. Best-effort + idempotent (the finally below closes them again).
+            if persistent_meter is not None:
+                try:
+                    persistent_meter.close()   # escalates terminate→kill on the spotread child
+                except Exception:  # noqa: BLE001
+                    pass
+            if presenter is not None:
+                try:
+                    # A SocketPresenter.close() only drops OUR socket and leaves the persistent daemon +
+                    # its fullscreen window running on purpose — so for a WEDGED present (main thread
+                    # blocked in recv) that is a no-op against the actual blocker. The watchdog only fires
+                    # on a terminal abort, so tell the daemon to quit: dogegen closes, the daemon drops the
+                    # connection, and the main thread's recv returns → it unblocks and aborts at its
+                    # checkpoint. A spawned (non-socket) DogegenPresenter has no daemon, so just close it.
+                    shutdown_daemon = getattr(presenter, "shutdown_daemon", None)
+                    if callable(shutdown_daemon):
+                        shutdown_daemon()
+                    else:
+                        presenter.close()      # kills a spawned window
+                except Exception:  # noqa: BLE001
+                    pass
+
+        def _pause_park(_ctrl: Mapping[str, Any]) -> None:
+            # The display's idle-park policy: an LCD parks the same 50 % mid-grey neutral as always,
+            # an emissive panel parks black, quirks.idle_park=hold leaves the last patch up. A failed park
+            # raises so the liveness supervisor puts a WARN note on the spine (the LLM's check-ins see it).
+            rec = _park("pause")
+            if rec and rec.get("error"):
+                raise RuntimeError(f"idle park ({rec.get('level')}) failed: {rec['error']}")
+
         # Constructed INSIDE the teardown guard (fable Phase 7a): the persistent spotread child
-        # + presenter were opened above, and the ctor can raise (a corrupt dlc_state.json fails
+        # + presenter were opened above, and setup/ctor can raise (a corrupt dlc_state.json fails
         # its bare json.loads on resume) — outside this try that orphaned the spotread process
         # and the dogegen window with no rollback.
         #
@@ -14687,10 +14787,7 @@ def main(argv: Optional[list[str]] = None) -> int:  # pragma: no cover - live wi
             # that was down) on a run the seam itself advertised as "nothing measured or mutated".
             entered = False
             try:
-                entered = calib is not None and (
-                    calib._entered_calibration()
-                    or calib.calib.get("inplace_baseline") is not None
-                    or calib.calib.get("flow") in PROBE_FLOWS)
+                entered = _needs_rollback(calib)
             except Exception:  # noqa: BLE001 - defensive; fall back to attempting rollback
                 entered = True
             if not handled and entered:

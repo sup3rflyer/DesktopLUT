@@ -212,6 +212,7 @@ def _fald_state_keys(entry: dict[str, Any] | None) -> dict[str, Any]:
     # runtime.fald_core_mode and the flank fade's state fields went 2026-11-12)
     out["fald_core_mode"] = 4
     out["fald_core_mode_name"] = "KC5"
+    out["fald_core_governor"] = {"active": False, "state": "idle"}
     transfer = _fald_file_transfer(Path(path)) if path else None
     if transfer is not None:
         out["fald_file_transfer"] = transfer
@@ -314,10 +315,23 @@ class MockDesktopLutState:
             "runtime": deepcopy(self.runtime),
             "hdr": deepcopy(self.hdr),
             # C++ reports every monitor:mode pair (absent = a fresh install, all OFF), fald settings included
-            "layers": {k: {"tonemap": False, "fald": False, "desktop_gamma": False, "white_balance": False,
-                           "grayscale": False, "bypass_3dlut": False, "bypass_primaries": False,
-                           "bypass_grayscale": False, **(self.layers.get(k) or {}), **_fald_state_keys(self.fald.get(k))}
-                       for k in sorted(set(self.layers) | {f"{m}:{md}" for m in (0, 1) for md in ("SDR", "HDR")})},
+            "layers": {
+                k: {
+                    "tonemap": False, "fald": False, "desktop_gamma": False, "white_balance": False,
+                    "grayscale": False, "bypass_3dlut": False, "bypass_primaries": False,
+                    "bypass_grayscale": False,
+                    **({"tonemap_dynamic": False, "tonemap_target_peak": 0.0,
+                        "desktop_gamma_sdr_white_nits": 80.0,
+                        "desktop_gamma_baked_sdr_white_nits": (
+                            80.0 if (self.layers.get(k) or {}).get("desktop_gamma")
+                            and (self.mhc.get(k) or {}).get("applied") else None),
+                        "refresh_trim": False}
+                       if k.endswith(":HDR") else {}),
+                    **(self.layers.get(k) or {}),
+                    **_fald_state_keys(self.fald.get(k)),
+                }
+                for k in sorted(set(self.layers) | {f"{m}:{md}" for m in (0, 1) for md in ("SDR", "HDR")})
+            },
             "fald": deepcopy(self.fald),
             # C++ state.get "refresh_trim" (2026-10-23): the simulator has no DIP and no refresh rate.
             "refresh_trim": {},
@@ -399,16 +413,37 @@ class MockDesktopLutServer:
                               "shared_with": []},
                 })
             if method == "windows.query_profiles":
-                # C++ HandleQueryProfiles is deliberately thin (v1): DLC does the
-                # authoritative ICC audit via Argyll. Mirror its shape, note included.
+                mon = params.get("monitor")
+                mon_idx = 0 if mon is None else int(mon)
+                if mon_idx not in self.HDR_CAPABLE:
+                    return self.ok(
+                        {
+                            "available": False,
+                            "simulated": True,
+                            "monitor": mon,
+                            "profiles": [],
+                            "active_profile": None,
+                            "sdr_profile": None,
+                            "hdr_profile": None,
+                            "hdr_active": False,
+                            "note": "could not resolve display for monitor",
+                        }
+                    )
+                sdr_prof = (self.state.mhc.get(f"{mon_idx}:SDR") or {}).get("profile_name")
+                hdr_prof = (self.state.mhc.get(f"{mon_idx}:HDR") or {}).get("profile_name")
+                hdr_active = bool(self.state.hdr.get(mon_idx, False))
+                active = hdr_prof if hdr_active else sdr_prof
+                profs = [p for p in (sdr_prof, hdr_prof) if p]
                 return self.ok(
                     {
-                        "available": False,
+                        "available": True,
                         "simulated": True,
-                        "monitor": params.get("monitor"),
-                        "profiles": [],
-                        "active_profile": None,
-                        "note": "use Argyll dispwin for authoritative VCGT/profile state",
+                        "monitor": mon,
+                        "profiles": profs,
+                        "active_profile": active,
+                        "sdr_profile": sdr_prof,
+                        "hdr_profile": hdr_prof,
+                        "hdr_active": hdr_active,
                     }
                 )
             if method == "windows.query_gamma_ramp":
@@ -561,7 +596,8 @@ class MockDesktopLutServer:
                 if val is None:
                     store.pop(k, None)
                 elif name == "layers":
-                    store[k] = {n: bool(v) for n, v in val.items() if n in self.LAYER_NAMES}
+                    store[k] = {n: bool(v) for n, v in val.items()
+                                if n in self.LAYER_NAMES or (n == "refresh_trim" and k.endswith(":HDR"))}
                 else:
                     store[k] = val
 
@@ -671,6 +707,7 @@ class MockDesktopLutServer:
         report is identical either way — exactly the 2026-09-03 failure mode."""
         st = self.state
         view: dict[str, Any] = {"active": True, "needs_check": False,
+                                "fald_panels": [],
                                 # C++ BuildHookStateJson: the simulated Windows runs the verified dwmcore
                                 "dwmcore": {"version": "10.0.26100.9168", "verified_up_to": "10.0.26100.9168",
                                             "tested": True, "verdict": "verified",
@@ -735,7 +772,11 @@ class MockDesktopLutServer:
             st.hook_pinned = True
             st.hook_confirmed = False
             return self.ok({"hook": self.hook_view(), "reinjected": True})
-        return DesktopLutResponse(ok=False, error="action must be swap, confirm, clear or assign")
+        if action == "identify":
+            st.hook_routing_present = True
+            st.hook_confirmed = True
+            return self.ok({"hook": self.hook_view(), "reinjected": False})
+        return DesktopLutResponse(ok=False, error="action must be swap, confirm, clear, assign or identify")
 
     def handle_calibration(self, method: str, params: dict[str, Any]) -> DesktopLutResponse:
         if method == "calibration.status":
@@ -747,7 +788,8 @@ class MockDesktopLutServer:
                 captures.append(view)
             return self.ok({"active": self.state.calibration_mode is not None,
                             "state": deepcopy(self.state.calibration_mode),
-                            "captures": captures})
+                            "captures": captures,
+                            "desktop_gamma_sdr_white_pending": []})
         if method == "calibration.enter":
             key = self.key(params)  # C++ ParseMonitorMode: validate monitor index + mode vocabulary
             mon = int(params["monitor"])
@@ -846,14 +888,16 @@ class MockDesktopLutServer:
         elif method == "mhc.set_base_grayscale":
             # C++ validates the payload exactly like the correction slot (ipc_grayscale.h).
             try:
-                _apply_grayscale_payload(state.get("base_grayscale"), params, is_hdr=key.endswith(":HDR"))
+                stored_gs = _apply_grayscale_payload(state.get("base_grayscale"), params, is_hdr=key.endswith(":HDR"))
             except GrayscalePayloadError as e:
                 return DesktopLutResponse(ok=False, error=str(e))
             state["base_grayscale"] = {
-                "point_count": params.get("point_count"),
+                "point_count": stored_gs["point_count"],
                 "points": deepcopy(params.get("points", [])),
                 "deviations": deepcopy(params.get("deviations", {})),
             }
+            return self.ok({"monitor_mode": key, "point_count": stored_gs["point_count"],
+                            "mhc": deepcopy(self.state.mhc.get(key, {}))})
         elif method == "mhc.set_base_lut":
             # Full-resolution 1D .cube import (HDR base EOTF). Takes precedence over the 32-point
             # base_grayscale at bake time, mirroring DesktopLUT's BuildMHC2Params. The C++
@@ -866,11 +910,34 @@ class MockDesktopLutServer:
             cube_file = Path(cube)
             if not cube_file.exists():
                 return DesktopLutResponse(ok=False, error="cube_path does not exist")
+            if not cube_file.is_file():
+                return DesktopLutResponse(ok=False, error="cube_path is not a file")
             try:
                 head = cube_file.read_text(encoding="utf-8", errors="replace")[:4096]
             except OSError:
                 head = ""
-            if "LUT_1D_SIZE" not in head:
+            is_1d = "LUT_1D_SIZE" in head and "LUT_3D_SIZE" not in head
+            if not is_1d and "LUT_3D_SIZE" not in head:
+                # C++ Load1DCubeLUT also accepts headerless 1D cubes containing >= 2 RGB float triplets.
+                triplets = 0
+                for ln in head.splitlines():
+                    s = ln.strip()
+                    if not s or s.startswith("#") or s.upper().startswith(("TITLE", "DOMAIN_")):
+                        continue
+                    parts = s.split()
+                    if len(parts) == 3:
+                        try:
+                            vals = [float(x) for x in parts]
+                        except ValueError:
+                            triplets = 0
+                            break
+                        if all(math.isfinite(x) for x in vals):
+                            triplets += 1
+                            continue
+                    triplets = 0
+                    break
+                is_1d = triplets >= 2
+            if not is_1d:
                 return DesktopLutResponse(ok=False, error="cube_path is not a valid 1D .cube LUT")
             state["base_lut"] = {
                 "cube_path": params.get("cube_path"),
@@ -879,10 +946,13 @@ class MockDesktopLutServer:
         elif method == "mhc.set_correction_grayscale":
             # C++ DoMhcSetGrayscale -> ApplyGrayscalePayload (enabled forced true)
             try:
-                state["correction_grayscale"] = _apply_grayscale_payload(
+                stored_gs = _apply_grayscale_payload(
                     state.get("correction_grayscale"), params, is_hdr=key.endswith(":HDR"))
             except GrayscalePayloadError as e:
                 return DesktopLutResponse(ok=False, error=str(e))
+            state["correction_grayscale"] = stored_gs
+            return self.ok({"monitor_mode": key, "point_count": stored_gs["point_count"],
+                            "mhc": deepcopy(self.state.mhc.get(key, {}))})
         elif method == "mhc.grayscale_live_begin":
             # Engage the live-edit preview (the editor's "Edit Points"): the correction GS now
             # stacks on top of MHC+3D-LUT and is measurable. No bake yet. Mirrors the C++
@@ -988,7 +1058,8 @@ class MockDesktopLutServer:
                 return DesktopLutResponse(ok=False, error=f"panel file transfer {label} does not match mode "
                                                           f"{'HDR' if is_hdr else 'SDR'}")
             fs["params_path"] = path
-            return self.ok({"monitor_mode": key, "params_path": path, "transfer": transfer or "unknown"})
+            return self.ok({"monitor_mode": key, "params_path": path, "transfer": transfer or "unknown",
+                            "hook_delivery": "none", "hook_gen": 0})
         if method == "runtime.fald_debug":
             mode = params.get("debug_mode"); ped = params.get("ped_mode")
             if not isinstance(mode, (int, float)) and not isinstance(ped, (int, float)):
@@ -1081,6 +1152,8 @@ class MockDesktopLutServer:
                 return DesktopLutResponse(ok=False, error="missing parameter: cube_path")
             if not Path(cube).exists():
                 return DesktopLutResponse(ok=False, error="cube_path does not exist")
+            if not Path(cube).is_file():
+                return DesktopLutResponse(ok=False, error="cube_path is not a file")
             state["cube_path"] = params["cube_path"]
             # A pipe apply makes its cube live: the pair's 3D LUT bypass goes.
             self.state.layers.setdefault(key, {n: False for n in self.LAYER_NAMES})["bypass_3dlut"] = False

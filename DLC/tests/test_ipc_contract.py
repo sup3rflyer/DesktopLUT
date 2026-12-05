@@ -1097,3 +1097,64 @@ def test_grayscale_live_begin_needs_an_installed_profile():
     ctrl.apply_mhc(0, "SDR")
     ctrl.grayscale_live_begin(0, "SDR")
     ctrl.grayscale_cancel(0, "SDR")
+
+
+def test_phase3b3b_contract_extensions_and_guards(tmp_path):
+    """Contract extensions & Phase 3b-3b guards: identify, query_profiles, extended layers,
+    directory rejection, headerless 1D cube, soft_clamp overflow, and 3dlut-only rollback."""
+    import math
+    import numpy as np
+    from dlc.calibrate import _abort_restore, _rollback_restore, restore_inplace_cube
+    from dlc.engine.lut_rbf import soft_clamp
+
+    ctrl = CalibrationController.mock()
+    # hook.set_routing identify
+    id_res = ctrl.call("hook.set_routing", {"action": "identify"})
+    assert id_res["reinjected"] is False and id_res["hook"]["routing"]["confirmed"] is True
+    # windows.query_profiles returns simulated associations
+    ctrl.apply_mhc(0, "SDR")
+    qp = ctrl.query_profiles(0)
+    assert qp["available"] is True and qp["hdr_active"] is False
+    assert qp["sdr_profile"] and qp["active_profile"] == qp["sdr_profile"]
+    # controller.set_layers accepts bypass_* and refresh_trim
+    ctrl.set_layers(0, "HDR", bypass_3dlut=True, refresh_trim=True)
+    assert ctrl.state()["layers"]["0:HDR"]["bypass_3dlut"] is True
+    assert ctrl.state()["layers"]["0:HDR"]["refresh_trim"] is True
+    # runtime.set_3dlut rejects a directory; mhc.set_base_lut accepts a headerless 1D cube
+    with pytest.raises(DesktopLutApiError, match="not a file"):
+        ctrl.set_3dlut(0, "SDR", str(tmp_path))
+    headerless = tmp_path / "hdrless.cube"
+    headerless.write_text("0.0 0.0 0.0\n0.5 0.5 0.5\n1.0 1.0 1.0\n", encoding="utf-8")
+    assert ctrl.set_base_lut(0, "SDR", str(headerless))["mhc"]["base_lut"]["cube_path"] == str(headerless)
+    # soft_clamp does not overflow on huge or infinite values
+    vals = np.array([-1e300, -1e50, -0.01, 0.0, 0.01, 1e50, 1e300, np.inf, -np.inf, np.nan])
+    clamped = soft_clamp(vals, 0.05)
+    assert np.all(np.isfinite(clamped[:-1]))
+    assert clamped[0] == pytest.approx(-0.05, rel=1e-9)
+    assert clamped[6] == pytest.approx(0.05, rel=1e-9)
+    assert clamped[7] == pytest.approx(0.05, rel=1e-9)
+    assert clamped[8] == pytest.approx(-0.05, rel=1e-9)
+    assert math.isnan(clamped[9])
+    # 3dlut-only rollback restores the prior cube when cube_installed=True
+    prior_cube = _write_3d_cube(tmp_path / "prior.cube")
+    new_cube = _write_3d_cube(tmp_path / "new.cube")
+    ctrl.set_3dlut(0, "SDR", str(new_cube))
+    calib_state = {
+        "flow": "3dlut-only",
+        "inplace_baseline": {"captured": True, "cube_path": str(prior_cube), "cube_installed": True},
+    }
+    code, payload = _abort_restore(ctrl, calib_state, monitor=0, mode="SDR", run_root=tmp_path)
+    assert code == 0 and payload["status"] == "reverted"
+    assert payload["inplace_restore"]["outcome"] == "restored"
+    assert ctrl.state()["runtime"]["0:SDR"]["cube_path"] == str(prior_cube)
+    # Already reverted -> second call is a no-op
+    assert restore_inplace_cube(ctrl, calib_state, monitor=0, mode="SDR", why="again") is None
+    # Same path via _rollback_restore when no prior cube existed -> clears 3D LUT
+    ctrl.set_3dlut(0, "SDR", str(new_cube))
+    calib_state2 = {
+        "flow": "3dlut-only",
+        "inplace_baseline": {"captured": True, "cube_path": None, "cube_installed": True},
+    }
+    rb = _rollback_restore(ctrl, calib_state2, monitor=0, mode="SDR", run_root=tmp_path, entered_calibration=False)
+    assert rb["status"] == "rolled_back" and rb["inplace_restore"]["outcome"] == "restored"
+    assert (ctrl.state()["runtime"].get("0:SDR") or {}).get("cube_path") is None

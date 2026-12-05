@@ -183,86 +183,100 @@ def serve(*, dogegen_path: str, mode: str, bit_depth: int, host: str, port: int,
     an OLED). The ``window`` command reports ``patch_size`` + its screen-area % to the run."""
     idle_level = "black" if str(idle_level).lower() == "black" else "mid"
     window_info = window_reply(patch_size, monitor_rect)
-    if resolve:
-        # patch_size is a LINEAR percent of the monitor's short side (matches
-        # patch_presenter's convention): the patch is a centered square of
-        # min(w,h)*size/100 pixels. 100 (or more) = full-field, the mini-LED
-        # default. A windowed patch (e.g. 42 ≈ 10% of a 16:9 screen's AREA — the
-        # TV-cal "10% window") is what OLED/ABL panels need.
-        geometry = None
-        if patch_size < 100:
-            if monitor_rect is not None:
-                w, h = float(monitor_rect[2]), float(monitor_rect[3])   # Rect = (x, y, w, h)
-            else:
-                w, h = 3840.0, 2160.0     # aspect fallback; geometry is normalized anyway
-            side = min(w, h) * patch_size / 100.0
-            cx, cy = side / w, side / h
-            geometry = ((1.0 - cx) / 2.0, (1.0 - cy) / 2.0, cx, cy)
-            print(f"[dogegen-server] windowed patch: {patch_size}% of short side "
-                  f"(geometry x={geometry[0]:.4f} y={geometry[1]:.4f} cx={cx:.4f} cy={cy:.4f})",
-                  flush=True)
-        rdg = ResolveDogegen(Path(dogegen_path), is_hdr=(mode.upper() == "HDR"),
-                             bits=bit_depth, port=resolve_port, geometry=geometry)
-        proc = rdg.start()                 # we listen, launch dogegen, accept its connection
-        print(f"[dogegen-server] dogegen up via Resolve ({rdg.startup_command}) pid {proc.pid}",
-              flush=True)
-        boot = 0 if idle_level == "black" else ((1 << bit_depth) - 1) // 2
-        rdg.show(boot, boot, boot)         # first pattern switches dogegen into the target depth/HDR
-        time.sleep(1.0)                    # let the mode switch + swapchain settle before fullscreen
 
-        def show(r: int, g: int, b: int) -> None:
-            rdg.show(r, g, b)
-
-        show_shapes = rdg.show_shapes
-
-        def teardown() -> None:
-            rdg.close()
-    else:
-        disp = DogegenPatchDisplay(Path(dogegen_path), mode, bit_depth=bit_depth)
-        proc = disp.start()  # the D3D11 patch window appears on the primary display
-        print(f"[dogegen-server] dogegen up ({disp.startup_mode}) pid {proc.pid}", flush=True)
-
-        def show(r: int, g: int, b: int) -> None:
-            disp.send(proc, f"window {patch_size} {r} {g} {b}", settle_seconds=0.0)
-
-        def show_shapes(shapes) -> None:
-            # The stdin path is the ONLY transport that draws an arbitrary rectangle list: the
-            # Resolve XML parser takes just the first <rectangle> after the background (HW-seen
-            # 2026-09-10: a 3-shape frame rendered like its first two).
-            disp.send(proc, shapes_to_stdin_pattern(shapes), settle_seconds=0.0)
-
-        if idle_level == "black":
-            show(0, 0, 0)                  # burn-in-safe boot patch (mid keeps dogegen's own start)
-
-        def teardown() -> None:
-            try:
-                disp.send(proc, "quit", settle_seconds=0.1)
-                proc.wait(timeout=2)
-            except Exception:  # noqa: BLE001
-                try:
-                    proc.terminate()
-                except Exception:  # noqa: BLE001
-                    pass
-
-    placed = place_dogegen(proc.pid, rect=monitor_rect, fullscreen=True) if auto_fullscreen \
-        else {"ok": False, "reason": "auto-fullscreen disabled"}
-    if placed.get("ok"):
-        print(f"[dogegen-server] auto-fullscreened the patch window at {placed['rect']} "
-              f"(hwnd {placed['hwnd']})", flush=True)
-    else:
-        print(f"[dogegen-server] auto-fullscreen unavailable ({placed.get('reason')})", flush=True)
-        print("[dogegen-server] >>> click the patch window and press Alt+Enter to FULLSCREEN it "
-              "on monitor 0, then leave it <<<", flush=True)
-
+    # Bind and listen BEFORE spawning dogegen so a port collision fails cleanly without orphaning a window.
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind((host, port))
-    srv.listen(1)
-    print(f"[dogegen-server] listening on {host}:{port}", flush=True)
-    running = True
     try:
+        srv.bind((host, port))
+        srv.listen(1)
+        srv.settimeout(1.0)
+    except Exception:
+        srv.close()
+        raise
+
+    def teardown() -> None:
+        pass
+
+    try:
+        if resolve:
+            # patch_size is a LINEAR percent of the monitor's short side (matches
+            # patch_presenter's convention): the patch is a centered square of
+            # min(w,h)*size/100 pixels. 100 (or more) = full-field, the mini-LED
+            # default. A windowed patch (e.g. 42 ≈ 10% of a 16:9 screen's AREA — the
+            # TV-cal "10% window") is what OLED/ABL panels need.
+            geometry = None
+            if patch_size < 100:
+                if monitor_rect is not None:
+                    w, h = float(monitor_rect[2]), float(monitor_rect[3])   # Rect = (x, y, w, h)
+                else:
+                    w, h = 3840.0, 2160.0     # aspect fallback; geometry is normalized anyway
+                side = min(w, h) * patch_size / 100.0
+                cx, cy = side / w, side / h
+                geometry = ((1.0 - cx) / 2.0, (1.0 - cy) / 2.0, cx, cy)
+                print(f"[dogegen-server] windowed patch: {patch_size}% of short side "
+                      f"(geometry x={geometry[0]:.4f} y={geometry[1]:.4f} cx={cx:.4f} cy={cy:.4f})",
+                      flush=True)
+            rdg = ResolveDogegen(Path(dogegen_path), is_hdr=(mode.upper() == "HDR"),
+                                 bits=bit_depth, port=resolve_port, geometry=geometry)
+            teardown = rdg.close
+            proc = rdg.start()                 # we listen, launch dogegen, accept its connection
+            print(f"[dogegen-server] dogegen up via Resolve ({rdg.startup_command}) pid {proc.pid}",
+                  flush=True)
+            boot = 0 if idle_level == "black" else ((1 << bit_depth) - 1) // 2
+            rdg.show(boot, boot, boot)         # first pattern switches dogegen into the target depth/HDR
+            time.sleep(1.0)                    # let the mode switch + swapchain settle before fullscreen
+
+            def show(r: int, g: int, b: int) -> None:
+                rdg.show(r, g, b)
+
+            show_shapes = rdg.show_shapes
+        else:
+            disp = DogegenPatchDisplay(Path(dogegen_path), mode, bit_depth=bit_depth)
+            proc = disp.start()  # the D3D11 patch window appears on the primary display
+
+            def _stdin_teardown() -> None:
+                try:
+                    disp.send(proc, "quit", settle_seconds=0.1)
+                    proc.wait(timeout=2)
+                except Exception:  # noqa: BLE001
+                    try:
+                        proc.terminate()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            teardown = _stdin_teardown
+            print(f"[dogegen-server] dogegen up ({disp.startup_mode}) pid {proc.pid}", flush=True)
+
+            def show(r: int, g: int, b: int) -> None:
+                disp.send(proc, f"window {patch_size} {r} {g} {b}", settle_seconds=0.0)
+
+            def show_shapes(shapes) -> None:
+                # The stdin path is the ONLY transport that draws an arbitrary rectangle list: the
+                # Resolve XML parser takes just the first <rectangle> after the background (HW-seen
+                # 2026-09-10: a 3-shape frame rendered like its first two).
+                disp.send(proc, shapes_to_stdin_pattern(shapes), settle_seconds=0.0)
+
+            if idle_level == "black":
+                show(0, 0, 0)                  # burn-in-safe boot patch (mid keeps dogegen's own start)
+
+        placed = place_dogegen(proc.pid, rect=monitor_rect, fullscreen=True) if auto_fullscreen \
+            else {"ok": False, "reason": "auto-fullscreen disabled"}
+        if placed.get("ok"):
+            print(f"[dogegen-server] auto-fullscreened the patch window at {placed['rect']} "
+                  f"(hwnd {placed['hwnd']})", flush=True)
+        else:
+            print(f"[dogegen-server] auto-fullscreen unavailable ({placed.get('reason')})", flush=True)
+            print("[dogegen-server] >>> click the patch window and press Alt+Enter to FULLSCREEN it "
+                  "on monitor 0, then leave it <<<", flush=True)
+
+        print(f"[dogegen-server] listening on {host}:{port}", flush=True)
+        running = True
         while running:
-            conn, _ = srv.accept()             # one orchestrator invocation per connection
+            try:
+                conn, _ = srv.accept()             # one orchestrator invocation per connection
+            except socket.timeout:
+                continue
             with conn:
                 buf = b""
                 done = False
@@ -275,6 +289,12 @@ def serve(*, dogegen_path: str, mode: str, bit_depth: int, host: str, port: int,
                     if not data:
                         break                  # client gone (graceful); KEEP dogegen, accept the next run
                     buf += data
+                    if len(buf) > 65536:
+                        try:
+                            conn.sendall(b"err line too long\n")
+                        except OSError:
+                            pass
+                        break
                     while b"\n" in buf:
                         line, buf = buf.split(b"\n", 1)
                         try:

@@ -57,10 +57,10 @@ def probe(path: str | Path) -> ClipInfo:
     meta = json.loads(subprocess.run(
         [ff, "-v", "error", "-select_streams", "v:0", "-show_entries",
          "stream=codec_name,profile,pix_fmt,width,height,avg_frame_rate,color_transfer:format=duration:format_tags",
-         "-of", "json", path], capture_output=True, text=True, check=True).stdout)
+         "-of", "json", path], capture_output=True, text=True, timeout=30, check=True).stdout)
     st = (meta.get("streams") or [{}])[0]
     pk = subprocess.run([ff, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time",
-                         "-of", "csv=p=0", path], capture_output=True, text=True, check=True).stdout.split()
+                         "-of", "csv=p=0", path], capture_output=True, text=True, timeout=30, check=True).stdout.split()
     pts = sorted(float(x.split(",")[0]) for x in pk if x.strip())
     info = ClipInfo(path=path, codec=st.get("codec_name", ""), profile=st.get("profile", ""),
                     pix_fmt=st.get("pix_fmt", ""), width=int(st.get("width", 0)), height=int(st.get("height", 0)),

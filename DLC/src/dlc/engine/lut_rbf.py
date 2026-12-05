@@ -48,10 +48,23 @@ def soft_clamp(x: np.ndarray, limit: float, n: int = 10) -> np.ndarray:
 
     Algebraic sigmoid ``x / (1 + |x/limit|^n)^(1/n)``; ``n=10`` keeps >99.9%
     accuracy for ``|x| < 0.8*limit`` while bounding gamut-edge corrections.
+    Split at ``|x/limit| == 1`` so large inputs never overflow ``u**n``.
     """
+    arr = np.asarray(x, dtype=float)
     if limit <= 0:
-        return np.zeros_like(x)
-    return x / (1.0 + np.abs(x / limit) ** n) ** (1.0 / n)
+        return np.zeros_like(arr)
+    u = np.abs(arr / limit)
+    inv_n = 1.0 / n
+    small = u <= 1.0
+    u_small = np.where(small, u, 0.0)
+    u_large = np.where(small, 1.0, u)
+    # For u > 1, 1/u in [0, 1) (0 for +-inf): sign(x) * limit / (1 + (1/u)^n)^(1/n).
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        res_small = arr / (1.0 + u_small ** n) ** inv_n
+        inv_u = np.where(np.isfinite(u_large), 1.0 / u_large, 0.0)
+        res_large = np.sign(arr) * limit / (1.0 + inv_u ** n) ** inv_n
+    out = np.where(small, res_small, res_large)
+    return np.where(np.isnan(arr), np.nan, out)
 
 
 def compute_hull_distance(points: np.ndarray, hull_points: np.ndarray) -> np.ndarray:
@@ -194,12 +207,16 @@ def _solve_at(model: DisplayErrorModel, solve: np.ndarray, signal_points: np.nda
     where the step is well conditioned)."""
     space = model.space
     hull_dist = compute_hull_distance(solve, signal_points)
-    fade = np.where(hull_dist > 0, smoothstep(hull_dist / (2 * fade_width)), 0.0)[:, np.newaxis]
+    if fade_width > 0:
+        fade = np.where(hull_dist > 0, smoothstep(hull_dist / (2 * fade_width)), 0.0)[:, np.newaxis]
+    else:
+        fade = np.where(hull_dist > 0, 1.0, 0.0)[:, np.newaxis]
     target = model._raw_space.ideal_ictcp(solve)
     current = solve.copy()
     delta = model.predict(current)
     for _ in range(n_iterations):
-        new = np.nan_to_num(space.xyz_to_signal(space.ictcp_to_xyz(target - delta)), nan=0.0)
+        new = np.nan_to_num(space.xyz_to_signal(space.ictcp_to_xyz(target - delta)),
+                            nan=0.0, posinf=1.0, neginf=0.0)
         new = np.clip(solve + soft_clamp(new - solve, max_correction), 0.0, 1.0)
         current = (1 - fade) * new + fade * solve
         delta = model.predict(current)
@@ -362,7 +379,7 @@ def build_cube(model: DisplayErrorModel, grid_size: int, signal_points: np.ndarr
         # equal ideal(input) → ideal(corrected) should be target - delta.
         desired_ictcp = target_ictcp - delta
         corrected_new = space.xyz_to_signal(space.ictcp_to_xyz(desired_ictcp))
-        corrected_new = np.nan_to_num(corrected_new, nan=0.0)
+        corrected_new = np.nan_to_num(corrected_new, nan=0.0, posinf=1.0, neginf=0.0)
 
         correction = soft_clamp(corrected_new - points, max_correction)
         corrected_new = np.clip(points + correction, 0.0, 1.0)

@@ -51,6 +51,7 @@ class Argyll:
             [str(self.spotread), "-?"],
             text=True,
             capture_output=True,
+            timeout=15,
             check=False,
         )
         text = (result.stdout or "") + "\n" + (result.stderr or "")

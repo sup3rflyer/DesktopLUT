@@ -126,17 +126,20 @@ class ResolveDogegen:
         self._srv.listen(1)
         self._srv.settimeout(self.connect_timeout)
         # dogegen connects once with no retry, so we are already listening above.
-        self.proc = subprocess.Popen(
-            [str(self.executable), self.startup_command],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            text=True, bufsize=1,
-        )
         try:
+            self.proc = subprocess.Popen(
+                [str(self.executable), self.startup_command],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                text=True, bufsize=1,
+            )
             self._conn, _ = self._srv.accept()
         except socket.timeout as exc:  # dogegen never connected (bad launch / port taken)
             self.close()
             raise RuntimeError(f"dogegen did not connect on {self.host}:{self.port} "
                                f"within {self.connect_timeout:g}s") from exc
+        except Exception:
+            self.close()
+            raise
         self._conn.settimeout(self.io_timeout)
         return self.proc
 

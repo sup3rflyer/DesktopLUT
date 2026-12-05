@@ -295,6 +295,8 @@ class _VertexGeometry:
         """:meth:`hue_offset` with PER-ROW native anchors — the level gamut's six anchors at each row's luminance,
         unwrapped against the target's exactly as the full-drive anchors are (the level edge's gate guarantees the
         target's R-Y-G-C-B-M order at every level, and interpolation between levels preserves it)."""
+        if not self.anchored:
+            return np.zeros_like(theta)
         at6 = self.anchor_target[:6]
         raw = np.asarray(self.level.anchor_angles(lum), dtype=float)
         an = at6[None, :] + (np.mod(raw - self.base - at6[None, :] + np.pi, 2.0 * np.pi) - np.pi)
@@ -304,7 +306,9 @@ class _VertexGeometry:
         rows = np.arange(len(th))
         t0, t1 = self.anchor_target[idx], self.anchor_target[idx + 1]
         n0, n1 = an[rows, idx], an[rows, idx + 1]
-        return n0 + (th - t0) / (t1 - t0) * (n1 - n0) - th
+        span = t1 - t0
+        frac = np.where(np.abs(span) > 1e-12, (th - t0) / np.where(np.abs(span) > 1e-12, span, 1.0), 0.0)
+        return n0 + frac * (n1 - n0) - th
 
 
 def _vertex_map_to_gamut(xyz_abs: np.ndarray, native: "colour.RGB_Colourspace", scale: float,

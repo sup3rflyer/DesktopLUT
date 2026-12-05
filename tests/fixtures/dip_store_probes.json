@@ -804,6 +804,11 @@
        "bypass_3dlut": false,
        "bypass_primaries": false,
        "bypass_grayscale": false,
+       "tonemap_dynamic": false,
+       "tonemap_target_peak": 0.0,
+       "desktop_gamma_sdr_white_nits": 80.0,
+       "desktop_gamma_baked_sdr_white_nits": null,
+       "refresh_trim": false,
        "fald_params_path": "",
        "fald_debug_mode": 0,
        "fald_ped_mode": 0,
@@ -827,7 +832,11 @@
        "fald_star_nb_lo": 0.15,
        "fald_star_nb_hi": 0.3,
        "fald_core_mode": 4,
-       "fald_core_mode_name": "KC5"
+       "fald_core_mode_name": "KC5",
+       "fald_core_governor": {
+        "active": false,
+        "state": "idle"
+       }
       },
       "hook": {
        "active": true
@@ -1718,6 +1727,11 @@
        "bypass_3dlut": false,
        "bypass_primaries": false,
        "bypass_grayscale": false,
+       "tonemap_dynamic": false,
+       "tonemap_target_peak": 0.0,
+       "desktop_gamma_sdr_white_nits": 80.0,
+       "desktop_gamma_baked_sdr_white_nits": null,
+       "refresh_trim": false,
        "fald_params_path": "",
        "fald_debug_mode": 0,
        "fald_ped_mode": 0,
@@ -1741,7 +1755,11 @@
        "fald_star_nb_lo": 0.15,
        "fald_star_nb_hi": 0.3,
        "fald_core_mode": 4,
-       "fald_core_mode_name": "KC5"
+       "fald_core_mode_name": "KC5",
+       "fald_core_governor": {
+        "active": false,
+        "state": "idle"
+       }
       },
       "hook": {
        "active": true
@@ -2630,6 +2648,11 @@
        "bypass_3dlut": false,
        "bypass_primaries": false,
        "bypass_grayscale": false,
+       "tonemap_dynamic": false,
+       "tonemap_target_peak": 0.0,
+       "desktop_gamma_sdr_white_nits": 80.0,
+       "desktop_gamma_baked_sdr_white_nits": null,
+       "refresh_trim": false,
        "fald_params_path": "",
        "fald_debug_mode": 0,
        "fald_ped_mode": 0,
@@ -2653,7 +2676,11 @@
        "fald_star_nb_lo": 0.15,
        "fald_star_nb_hi": 0.3,
        "fald_core_mode": 4,
-       "fald_core_mode_name": "KC5"
+       "fald_core_mode_name": "KC5",
+       "fald_core_governor": {
+        "active": false,
+        "state": "idle"
+       }
       },
       "hook": {
        "active": true
@@ -2968,6 +2995,11 @@
       "bypass_3dlut": true,
       "bypass_primaries": false,
       "bypass_grayscale": false,
+      "tonemap_dynamic": false,
+      "tonemap_target_peak": 0.0,
+      "desktop_gamma_sdr_white_nits": 80.0,
+      "desktop_gamma_baked_sdr_white_nits": null,
+      "refresh_trim": false,
       "fald_params_path": "",
       "fald_debug_mode": 0,
       "fald_ped_mode": 0,
@@ -2991,7 +3023,11 @@
       "fald_star_nb_lo": 0.15,
       "fald_star_nb_hi": 0.3,
       "fald_core_mode": 4,
-      "fald_core_mode_name": "KC5"
+      "fald_core_mode_name": "KC5",
+      "fald_core_governor": {
+       "active": false,
+       "state": "idle"
+      }
      },
      "cube": "bypassed",
      "patch": "100 % window on black, time-bracketed against 60 Hz",

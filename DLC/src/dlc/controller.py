@@ -125,17 +125,18 @@ class CalibrationController:
 
     # -- viewing layers (GUI toggles a run must measure WITHOUT) ----------------
     LAYER_NAMES = ("tonemap", "desktop_gamma", "white_balance", "grayscale", "fald")
+    ALL_LAYER_NAMES = LAYER_NAMES + ("bypass_3dlut", "bypass_primaries", "bypass_grayscale", "refresh_trim")
 
     def set_layers(self, monitor: int, mode: str, **layers: bool) -> dict[str, Any]:
         """Toggle the viewing layers of ``monitor:mode`` exactly as the GUI checkboxes do
         (``layers.set``): the MHC's white balance / correction grayscale / Desktop Gamma
-        permutation bits and the HDR tonemap shader flag. Omitted layers are kept. Returns
-        ``{monitor_mode, before, after, regenerated, profile_name}`` — the MHC profile is
-        re-baked (new name) when an MHC-layer bit changed."""
+        permutation bits, HDR tonemap / FALD / bypass / refresh_trim flags. Omitted layers are
+        kept. Returns ``{monitor_mode, before, after, regenerated, profile_name}`` — the MHC
+        profile is re-baked (new name) when an MHC-layer bit changed."""
         params: dict[str, Any] = {"monitor": int(monitor), "mode": normalize_mode(mode)}
         for name, value in layers.items():
-            if name not in self.LAYER_NAMES:
-                raise ValueError(f"unknown viewing layer {name!r} (have {self.LAYER_NAMES})")
+            if name not in self.ALL_LAYER_NAMES:
+                raise ValueError(f"unknown viewing layer {name!r} (have {self.ALL_LAYER_NAMES})")
             params[name] = bool(value)
         return self.call("layers.set", params)
 

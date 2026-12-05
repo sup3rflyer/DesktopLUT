@@ -144,7 +144,7 @@ def clip_rotation(clip: "str | Path | ClipInfo") -> int:
 def _rotation_cached(path: str, size: int, mtime_ns: int) -> int:
     out = subprocess.run([_ffprobe(), "-v", "error", "-select_streams", "v:0", "-show_entries",
                           "stream_side_data:stream_tags=rotate", "-of", "json", path],
-                         capture_output=True, text=True, check=True).stdout
+                         capture_output=True, text=True, timeout=30, check=True).stdout
     st = (json.loads(out or "{}").get("streams") or [{}])[0]
     for sd in st.get("side_data_list") or []:
         if "rotation" in sd:

@@ -99,7 +99,8 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
                           "fald_star_nb_hi (runtime.fald_starfield; absent on builds before 2026-09-19), "
                           "fald_core_mode (4 = KC5, the always-on core's rule — the 2026-10-23 fill re-run + live blind test; the "
                           "A/B test modes and runtime.fald_core_mode were removed 2026-11-12) + "
-                          "fald_core_mode_name ('KC5'; both absent on builds before 2026-10-23; the flank fade's fald_flank_fade, "
+                          "fald_core_mode_name ('KC5') + fald_core_governor (object {active, state, ...}; "
+                          "absent on builds before 2026-10-23; the flank fade's fald_flank_fade, "
                           "fald_low_ext and fald_flank_fade_governor are absent from 2026-11-12), and "
                           "fald_file_transfer 'pq'|'gamma' when the "
                           "panel file is readable; bypass_3dlut, bypass_primaries, bypass_grayscale (bool, every "
@@ -228,7 +229,7 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
                 "bypass_grayscale": ApiParamSpec("boolean", required=False, description="MHC grayscale + gamma stage bypass: the profile is re-baked with an identity 1D LUT (optional; builds after 2026-10-13)"),
                 "refresh_trim": ApiParamSpec("boolean", required=False, description="The per-refresh-rate grey trim's switch, HDR only (persisted; either value re-reads the DIP; the variant swap waits out a calibration session). A refresh-response measurement sets it false (optional; builds after 2026-10-23)"),
             },
-            {"monitor_mode": "string", "before": "object {white_balance,grayscale,desktop_gamma,tonemap,fald,bypass_3dlut,bypass_primaries,bypass_grayscale}",
+            {"monitor_mode": "string", "before": "object {white_balance,grayscale,desktop_gamma,tonemap,fald,fald_params_path,bypass_3dlut,bypass_primaries,bypass_grayscale,refresh_trim?}",
              "after": "object (same shape)", "regenerated": "boolean (MHC profile re-baked)",
              "profile_name": "string (the profile now associated)"},
             mutates_state=True,
@@ -265,6 +266,7 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
                 "mode": "string",
                 "dummy_icc_path": "string",
                 "corrections_reset": "boolean true",
+                "identity_profile": "string (associated identity MHC2 profile name, or empty if none needed)",
                 "snapshot_retained": (
                     "boolean: true when this call KEPT the session's earlier capture of this display "
                     "(a re-enter after a crashed run or a thrown enter) instead of snapshotting the "
@@ -286,7 +288,10 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
                  "be resolved (disconnected / ambiguous EDID twins), resolved_by: the matching rule "
                  "or the reason it is unresolved, display: friendly name, edid_id, captured_monitor: "
                  "its index at capture, modes: ['SDR'|'HDR'] entered, age_s: seconds since capture}. "
-                 "Can be non-empty while active=false (an enter that threw keeps its capture).")},
+                 "Can be non-empty while active=false (an enter that threw keeps its capture)."),
+             "desktop_gamma_sdr_white_pending": (
+                 "array of monitors whose HDR Desktop Gamma re-bake for a new SDR white level is "
+                 "deferred until calibration exits.")},
             mutates_state=False,
             gui_thread_required=False,
         ),
@@ -345,14 +350,15 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
             {
                 "monitor": _monitor_param(),
                 "mode": _mode_param(),
-                "point_count": ApiParamSpec("integer", description="Number of grayscale control points."),
-                "points": ApiParamSpec("array", description="Ascending input levels in [0,1]. Server "
-                                       "clamps to 32 points (index-resampled above that); DLC always sends <=32."),
+                "point_count": ApiParamSpec("integer", description="Number of grayscale control points (10, 20, or 32)."),
+                "points": ApiParamSpec("array", description="Control point levels in [0, 2] (length == point_count)."),
+                "luminance": ApiParamSpec("array", required=False, description="Optional common/main slider multipliers in [0, 8]."),
+                "rgb": ApiParamSpec("object", required=False, description="Optional per-channel balance {r:[],g:[],b:[]} in [0, 8]."),
                 "deviations": ApiParamSpec(
                     "object", description="Per-channel multiplicative deviations centered at 1.0: {r:[],g:[],b:[]}."
                 ),
             },
-            {"monitor_mode": "string", "mhc": "object"},
+            {"monitor_mode": "string", "point_count": "integer", "mhc": "object"},
             mutates_state=True,
             gui_thread_required=True,
         ),
@@ -381,14 +387,15 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
             {
                 "monitor": _monitor_param(),
                 "mode": _mode_param(),
-                "point_count": ApiParamSpec("integer", description="Number of grayscale control points."),
-                "points": ApiParamSpec("array", description="Ascending input levels in [0,1]. Server "
-                                       "clamps to 32 points (index-resampled above that); DLC always sends <=32."),
+                "point_count": ApiParamSpec("integer", description="Number of grayscale control points (10, 20, or 32)."),
+                "points": ApiParamSpec("array", description="Control point levels in [0, 2] (length == point_count)."),
+                "luminance": ApiParamSpec("array", required=False, description="Optional common/main slider multipliers in [0, 8]."),
+                "rgb": ApiParamSpec("object", required=False, description="Optional per-channel balance {r:[],g:[],b:[]} in [0, 8]."),
                 "deviations": ApiParamSpec(
                     "object", description="Per-channel multiplicative deviations centered at 1.0: {r:[],g:[],b:[]}."
                 ),
             },
-            {"monitor_mode": "string", "mhc": "object"},
+            {"monitor_mode": "string", "point_count": "integer", "mhc": "object"},
             mutates_state=True,
             gui_thread_required=True,
         ),
@@ -467,7 +474,10 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
                 "mode": _mode_param(),
                 "params_path": ApiParamSpec("string", description="Absolute path to the panel parameter file (*.bin)."),
             },
-            {"monitor_mode": "string", "params_path": "string", "transfer": "'pq' | 'gamma' | 'unknown' (absent on pre-2026-09-14 builds)"},
+            {"monitor_mode": "string", "params_path": "string",
+             "transfer": "'pq' | 'gamma' | 'unknown' (absent on pre-2026-09-14 builds)",
+             "hook_delivery": "'live' | 'reinject' | 'none'",
+             "hook_gen": "integer (live delivery generation, 0 when not delivered live)"},
             mutates_state=True,
             gui_thread_required=True,
         ),
@@ -638,15 +648,14 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
                 "mode": _mode_param(),
                 "grayscale": ApiParamSpec(
                     "object",
-                    description="Grayscale payload {point_count:int, points:[ascending [0,1]], "
+                    description="Grayscale payload {point_count:int (10|20|32), points:[levels in [0,2]], "
                                 "luminance:[] optional common/main-slider values, rgb:{r:[],g:[],b:[]} "
                                 "optional per-channel balance values, deviations:{r:[],g:[],b:[]} "
                                 "composed multiplicative centered at 1.0 (back-compat; == "
                                 "luminance*rgb when the decomposition is sent)}. When luminance/rgb "
                                 "are present they are authoritative: luminance scales the points "
                                 "curve (the editor's main slider) and rgb lands on the RGB balance "
-                                "values, so the editor shows the solver's split. Server clamps to "
-                                "32 points (index-resampled above that).",
+                                "values, so the editor shows the solver's split.",
                 ),
             },
             {"monitor_mode": "string"},
@@ -699,7 +708,8 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
             "windows.query_profiles",
             "Return active Windows ICC/profile association data for the target monitor.",
             {"monitor": ApiParamSpec("integer", required=False, description="Zero-based DesktopLUT monitor index.")},
-            {"available": "boolean", "profiles": "array", "active_profile": "string or null"},
+            {"available": "boolean", "profiles": "array", "active_profile": "string or null",
+             "sdr_profile": "string or null", "hdr_profile": "string or null", "hdr_active": "boolean"},
             mutates_state=False,
             gui_thread_required=False,
         ),

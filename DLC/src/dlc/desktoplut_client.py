@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
+import os
 import queue
 import threading
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
 
 DEFAULT_PIPE_NAME = r"\\.\pipe\DesktopLUT.Calibration"
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 # The wire-contract version DLC speaks (the API spec's `version`). Servers advertise
 # theirs in the `state.get` result; a server that omits it predates the field
@@ -113,10 +117,59 @@ class NamedPipeTransport:
             label=f"DesktopLUT API command {command.method!r}",
         )
 
+    def _open_pipe(self) -> Any:
+        busy_deadline = time.monotonic() + min(max(0.5, self.timeout_s), 15.0)
+        not_found_retries = 0
+        while True:
+            try:
+                return open(self.pipe_name, "r+b", buffering=0)
+            except OSError as exc:
+                winerr = getattr(exc, "winerror", None)
+                if winerr == 231:  # ERROR_PIPE_BUSY
+                    rem_ms = int((busy_deadline - time.monotonic()) * 1000)
+                    if rem_ms <= 0:
+                        raise
+                    wait_ms = min(rem_ms, 2000)
+                    if os.name == "nt":
+                        try:
+                            ctypes.windll.kernel32.WaitNamedPipeW(self.pipe_name, wait_ms)
+                        except Exception:  # noqa: BLE001
+                            time.sleep(min(0.05, wait_ms / 1000.0))
+                    else:
+                        time.sleep(min(0.05, wait_ms / 1000.0))
+                    continue
+                if winerr == 2 and not_found_retries < 3:  # ERROR_FILE_NOT_FOUND (brief reconnect window)
+                    not_found_retries += 1
+                    time.sleep(0.05 * not_found_retries)
+                    continue
+                raise
+
     def _request_blocking(self, command: DesktopLutCommand) -> DesktopLutResponse:
-        with open(self.pipe_name, "r+b", buffering=0) as pipe:
+        with self._open_pipe() as pipe:
             pipe.write(command.encode())
-            raw = pipe.readline()
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = pipe.read(4096)
+                if not chunk:
+                    break
+                nl = chunk.find(b"\n")
+                if nl != -1:
+                    chunk = chunk[: nl + 1]
+                    total += len(chunk)
+                    if total > MAX_RESPONSE_BYTES:
+                        raise DesktopLutApiError(
+                            f"DesktopLUT API response exceeded {MAX_RESPONSE_BYTES} byte cap"
+                        )
+                    chunks.append(chunk)
+                    break
+                total += len(chunk)
+                if total > MAX_RESPONSE_BYTES:
+                    raise DesktopLutApiError(
+                        f"DesktopLUT API response exceeded {MAX_RESPONSE_BYTES} byte cap"
+                    )
+                chunks.append(chunk)
+        raw = b"".join(chunks)
         if not raw:
             raise DesktopLutApiError("DesktopLUT API returned an empty response")
         return DesktopLutResponse.from_dict(decode_message(raw))
