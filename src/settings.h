@@ -21,26 +21,43 @@ void WritePrivateProfileFloat(const wchar_t* section, const wchar_t* key, float 
 // 9 significant digits that always do. Locale-independent.
 std::wstring FormatIniFloat(float value);
 
-// While one is alive on this thread, this file's INI writes (the settings writers above and SaveSettings) skip a
-// value the file already stores: each section is read once, through the profile API, and only changed keys are
-// written. Per thread; SaveSettings holds one for its whole save.
-namespace settings_detail { struct IniWriteCache; }
+// While one is alive on this thread, this file's INI writes (the settings writers above and SaveSettings) are
+// buffered in memory and flushed ONCE atomically (temp file + FlushFileBuffers + MoveFileExW) when Flush() or
+// ~IniWriteBatch() runs, and skipped entirely if nothing changed.
+namespace settings_detail { struct IniWriteCache; struct IniReadCache; }
 class IniWriteBatch {
 public:
     explicit IniWriteBatch(const std::wstring& file);
     ~IniWriteBatch();
     IniWriteBatch(const IniWriteBatch&) = delete;
     IniWriteBatch& operator=(const IniWriteBatch&) = delete;
-    // A write made inside this batch (or the outer one it joined) did not land.
+    // Flush dirty buffered writes to disk atomically right now. Returns true if clean or flushed cleanly.
+    bool Flush();
+    // A write or flush made inside this batch (or the outer one it joined) did not land.
     bool AnyWriteFailed() const;
 
 private:
     settings_detail::IniWriteCache* m_cache = nullptr;
     settings_detail::IniWriteCache* m_prev = nullptr;
 };
-// How many writes this file's INI writers have handed to the profile API so far (each one rewrites the file).
-// For tests: a batched save of unchanged settings must add none.
+// While alive on this thread, reads of `file` reuse a single parsed IniDocument in memory (1 file read for LoadSettings).
+class IniReadBatch {
+public:
+    explicit IniReadBatch(const std::wstring& file);
+    ~IniReadBatch();
+    IniReadBatch(const IniReadBatch&) = delete;
+    IniReadBatch& operator=(const IniReadBatch&) = delete;
+
+private:
+    settings_detail::IniReadCache* m_cache = nullptr;
+    settings_detail::IniReadCache* m_prev = nullptr;
+};
+// How many atomic disk writes this file's INI writers have issued so far.
+// For tests: a batched save of unchanged settings must add none, and any changed save issues at most 1.
 uint64_t IniWritesIssued();
+
+// Delete an entire INI section (e.g. when forgetting a parked display).
+bool DeleteIniSection(const wchar_t* section, const wchar_t* iniPath);
 
 // Helper to read float from INI
 float GetPrivateProfileFloat(const wchar_t* section, const wchar_t* key, float def, const wchar_t* file);

@@ -140,6 +140,10 @@ TEST_CASE("INI roundtrip: a real INI loads and saves back with every key and val
             } else if (s->second.at(k) != v && _wcsicmp(sec.c_str(), L"General") == 0 && _wcsicmp(k.c_str(), L"IniVersion") == 0 &&
                        s->second.at(k) == std::to_wstring(kIniVersion)) {
                 MESSAGE("UPGRADE [General] IniVersion " << Narrow(v) << " -> " << kIniVersion);
+            } else if (s->second.at(k) != v && _wcsicmp(sec.c_str(), L"General") == 0 && _wcsicmp(k.c_str(), L"CalibrationControl") == 0 &&
+                       _wcsicmp(v.c_str(), L"true") == 0 && _wcsicmp(s->second.at(k).c_str(), L"false") == 0) {
+                // 3.2: CalibrationControl is per-session only and never persisted armed across restarts.
+                MESSAGE("UPGRADE [General] CalibrationControl true -> false (per-session arming)");
             } else if (s->second.at(k) != v && k.size() > 12 && _wcsicmp(k.c_str() + k.size() - 12, L"MHCMatrixRev") == 0 &&
                        s->second.at(k) == std::to_wstring(kMhcMatrixRev)) {
                 // The build's own stamp on a profile that needs no re-bake (one that does keeps its old stamp).

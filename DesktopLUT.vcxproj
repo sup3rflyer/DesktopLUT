@@ -214,6 +214,7 @@
     <ClInclude Include="src\lut.h" />
     <ClInclude Include="src\color.h" />
     <ClInclude Include="src\settings.h" />
+    <ClInclude Include="src\ini_file.h" />
     <ClInclude Include="src\gpu.h" />
     <ClInclude Include="src\capture.h" />
     <ClInclude Include="src\render.h" />

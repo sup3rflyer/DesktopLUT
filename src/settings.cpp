@@ -2,6 +2,7 @@
 // INI settings persistence
 
 #include "settings.h"
+#include "ini_file.h"
 #include "globals.h"
 #include "monitor_identity.h"
 #include "fald.h"    // FaldStarfieldClamp, the LED-lag helpers (shared/fald_temporal.h)
@@ -39,134 +40,125 @@ std::wstring GetIniPath() {
 }
 
 // ============================================================================
-// SECTION: Batched INI writes
+// SECTION: Atomic UTF-8 INI engine & batched reads/writes
 // ============================================================================
-// WritePrivateProfileString rewrites the whole file on every call (and the virus scanner reads it again), and a
-// save writes every key — ~430 of them — so each setting change froze the GUI thread for 3–5 s (2026-10-14).
-// Inside an IniWriteBatch the file is read once per section through the profile API itself (the same parsing as
-// the writes: case-insensitive names, the first of a duplicated key wins), and a write whose text is already
-// stored is skipped: only what changed reaches the file. Outside a batch every write goes straight through.
-
-namespace {
-
-std::wstring LowerName(const wchar_t* s) {
-    std::wstring out = s ? s : L"";
-    // Trimmed like the profile API trims names around the '='.
-    const size_t a = out.find_first_not_of(L" \t");
-    const size_t b = out.find_last_not_of(L" \t");
-    out = a == std::wstring::npos ? std::wstring() : out.substr(a, b - a + 1);
-    for (wchar_t& c : out) c = towlower(c);
-    return out;
-}
-
-}  // namespace
+// All settings reads and writes use ini_file::IniDocument (UTF-8, no 32 KB section
+// limit, preserving comments and unknown keys). Writes go through SaveAtomic
+// (temp file + FlushFileBuffers + MoveFileExW), so a crash or power loss never
+// truncates DesktopLUT.ini. Inside an IniWriteBatch, all changes accumulate in
+// memory and flush ONCE atomically if dirty (0 disk writes when unchanged).
 
 namespace settings_detail {
 
-struct IniSectionCache {
-    std::unordered_map<std::wstring, std::wstring> keys;   // lower-case key -> stored text (first occurrence)
-    // The read is known to hold every key of the section. When it may not (the read failed — the file held without
-    // read sharing by another process for a moment — or the section outgrew what the API returns), a key missing
-    // from `keys` may still be in the file: its removal is checked against the file instead of skipped.
-    bool complete = true;
-};
-
 struct IniWriteCache {
     std::wstring file;
-    std::unordered_map<std::wstring, IniSectionCache> sections;   // lower-case section -> its keys, once read
-    bool failed = false;                                           // a write of this batch did not land
+    ini_file::IniDocument doc;
+    bool loaded = false;
+    bool dirty = false;
+    bool failed = false;
 
-    IniSectionCache& Section(const wchar_t* section) {
-        const std::wstring name = LowerName(section);
-        auto it = sections.find(name);
-        if (it != sections.end()) return it->second;
-        IniSectionCache& cache = sections[name];
-        std::vector<wchar_t> buf(8192);
-        DWORD n = 0, err = ERROR_SUCCESS;
-        for (;;) {
-            SetLastError(ERROR_SUCCESS);
-            n = GetPrivateProfileSectionW(section, buf.data(), (DWORD)buf.size(), file.c_str());
-            err = GetLastError();
-            if (n < buf.size() - 2) break;
-            if (buf.size() >= (1u << 22)) {   // unreadable as a whole: cache nothing, so every write goes through
-                cache.keys.clear();
-                cache.complete = false;
-                return cache;
-            }
-            buf.resize(buf.size() * 2);
+    bool EnsureLoaded() {
+        if (loaded) return doc.loadedOk;
+        loaded = true;
+        if (!doc.LoadFromFile(file)) {
+            failed = true;
+            return false;
         }
-        // Empty is "no such section" only when nothing went wrong; near the API's 32,767-character section limit
-        // the read may be cut short.
-        cache.complete = n < 32000 && (n > 0 || err == ERROR_SUCCESS || err == ERROR_FILE_NOT_FOUND ||
-                                       err == ERROR_PATH_NOT_FOUND);
-        for (const wchar_t* line = buf.data(); *line; line += wcslen(line) + 1) {
-            const wchar_t* eq = wcschr(line, L'=');
-            if (!eq) continue;
-            const std::wstring key = LowerName(std::wstring(line, eq).c_str());
-            if (!key.empty()) cache.keys.emplace(key, std::wstring(eq + 1));   // emplace: the first one wins
-        }
-        return cache;
+        return true;
     }
+};
+
+struct IniReadCache {
+    std::wstring file;
+    ini_file::IniDocument doc;
 };
 
 }  // namespace settings_detail
 
 namespace {
 
-using settings_detail::IniSectionCache;
 using settings_detail::IniWriteCache;
+using settings_detail::IniReadCache;
 
 thread_local IniWriteCache* t_iniCache = nullptr;
+thread_local IniReadCache* t_iniReadCache = nullptr;
 std::atomic<uint64_t> g_iniWritesIssued{ 0 };
 
-BOOL WriteThrough(const wchar_t* section, const wchar_t* key, const wchar_t* value, const wchar_t* file) {
+bool FlushWriteCache(IniWriteCache* cache) {
+    if (!cache) return true;
+    if (!cache->dirty) return !cache->failed;
+    if (!cache->doc.loadedOk) {
+        cache->failed = true;
+        return false;
+    }
     g_iniWritesIssued.fetch_add(1, std::memory_order_relaxed);
-    return WritePrivateProfileStringW(section, key, value, file);
+    if (cache->doc.SaveAtomic(cache->file)) {
+        cache->dirty = false;
+        return true;
+    }
+    cache->failed = true;
+    return false;
 }
 
-// Every INI write of this file goes through here (a raw WritePrivateProfileStringW inside a batch would leave the
-// cache behind the file, and a later identical write would then be skipped).
+std::wstring IniReadValue(const wchar_t* section, const wchar_t* key, const wchar_t* def, const wchar_t* file) {
+    if (!section || !key || !file) return def ? def : L"";
+    IniReadCache* rc = t_iniReadCache;
+    if (rc && _wcsicmp(rc->file.c_str(), file) == 0) {
+        return rc->doc.GetString(section, key, def);
+    }
+    ini_file::IniDocument doc;
+    if (!doc.LoadFromFile(file)) return def ? def : L"";
+    return doc.GetString(section, key, def);
+}
+
+DWORD IniGetStringW(const wchar_t* section, const wchar_t* key, const wchar_t* def,
+                    wchar_t* outBuf, DWORD outCount, const wchar_t* file) {
+    if (!outBuf || outCount == 0) return 0;
+    const std::wstring val = IniReadValue(section, key, def, file);
+    const size_t copyLen = (val.size() < static_cast<size_t>(outCount - 1)) ? val.size() : static_cast<size_t>(outCount - 1);
+    if (copyLen > 0) wmemcpy(outBuf, val.data(), copyLen);
+    outBuf[copyLen] = L'\0';
+    return static_cast<DWORD>(copyLen);
+}
+
+UINT IniGetIntW(const wchar_t* section, const wchar_t* key, INT def, const wchar_t* file) {
+    if (!section || !key || !file) return static_cast<UINT>(def);
+    IniReadCache* rc = t_iniReadCache;
+    if (rc && _wcsicmp(rc->file.c_str(), file) == 0) {
+        return static_cast<UINT>(rc->doc.GetInt(section, key, def));
+    }
+    ini_file::IniDocument doc;
+    if (!doc.LoadFromFile(file)) return static_cast<UINT>(def);
+    return static_cast<UINT>(doc.GetInt(section, key, def));
+}
+
+// Every INI write of this file goes through here.
 BOOL IniWriteString(const wchar_t* section, const wchar_t* key, const wchar_t* value, const wchar_t* file) {
+    if (!section || !file) return FALSE;
     IniWriteCache* cache = t_iniCache;
-    if (!cache || !section || !file || _wcsicmp(cache->file.c_str(), file) != 0)
-        return WriteThrough(section, key, value, file);
-    if (!key) {   // the whole section goes
-        const BOOL ok = WriteThrough(section, nullptr, nullptr, file);
-        cache->sections.erase(LowerName(section));   // read again if written to later
-        if (!ok) cache->failed = true;
-        return ok;
+    if (cache && _wcsicmp(cache->file.c_str(), file) == 0) {
+        if (!cache->EnsureLoaded()) return FALSE;
+        bool changed = false;
+        if (!key) changed = cache->doc.DeleteSection(section);
+        else if (!value) changed = cache->doc.DeleteKey(section, key);
+        else changed = cache->doc.SetValue(section, key, value);
+        if (changed) cache->dirty = true;
+        return TRUE;
     }
-    IniSectionCache& sec = cache->Section(section);
-    const std::wstring name = LowerName(key);
-    auto it = sec.keys.find(name);
-    if (!value) {   // the key goes
-        if (it == sec.keys.end()) {
-            if (sec.complete) return TRUE;   // not there: nothing to remove
-            // The read may have missed it: ask the file for this key (a missing key returns the default).
-            wchar_t probe[2] = {};
-            GetPrivateProfileStringW(section, key, L"\x01", probe, 2, file);
-            if (probe[0] == L'\x01') return TRUE;
-        }
-        const BOOL ok = WriteThrough(section, key, nullptr, file);
-        if (ok) sec.keys.erase(name);   // a failed removal leaves it known to be there
-        else cache->failed = true;
-        return ok;
-    }
-    if (it != sec.keys.end() && it->second == value) return TRUE;   // already stored, byte for byte
-    const BOOL ok = WriteThrough(section, key, value, file);
-    if (ok) sec.keys[name] = value;
-    else {
-        cache->failed = true;
-        if (it != sec.keys.end()) sec.keys.erase(it);   // unknown now: a later write of it goes through
-    }
-    return ok;
+    ini_file::IniDocument doc;
+    if (!doc.LoadFromFile(file)) return FALSE;
+    bool changed = false;
+    if (!key) changed = doc.DeleteSection(section);
+    else if (!value) changed = doc.DeleteKey(section, key);
+    else changed = doc.SetValue(section, key, value);
+    if (!changed) return TRUE;
+    g_iniWritesIssued.fetch_add(1, std::memory_order_relaxed);
+    return doc.SaveAtomic(file) ? TRUE : FALSE;
 }
 
 }  // namespace
 
 IniWriteBatch::IniWriteBatch(const std::wstring& file) : m_prev(t_iniCache) {
-    // Inside a batch for the same file this one is that batch: a second cache would fall behind the writes of the
-    // other, and the outer one would then skip a write as "already stored" that the inner one had just changed.
     if (m_prev && _wcsicmp(m_prev->file.c_str(), file.c_str()) == 0) {
         m_prev = nullptr;
         return;
@@ -176,18 +168,45 @@ IniWriteBatch::IniWriteBatch(const std::wstring& file) : m_prev(t_iniCache) {
     t_iniCache = m_cache;
 }
 
+bool IniWriteBatch::Flush() {
+    if (!m_cache) return true;   // joined an outer batch; outer owns flush
+    return FlushWriteCache(m_cache);
+}
+
 IniWriteBatch::~IniWriteBatch() {
     if (!m_cache) return;   // joined an outer batch
+    FlushWriteCache(m_cache);
     t_iniCache = m_prev;
     delete m_cache;
 }
 
 bool IniWriteBatch::AnyWriteFailed() const {
-    const settings_detail::IniWriteCache* cache = m_cache ? m_cache : t_iniCache;   // joined: the outer batch's
+    const settings_detail::IniWriteCache* cache = m_cache ? m_cache : t_iniCache;
     return cache && cache->failed;
 }
 
+IniReadBatch::IniReadBatch(const std::wstring& file) : m_prev(t_iniReadCache) {
+    if (m_prev && _wcsicmp(m_prev->file.c_str(), file.c_str()) == 0) {
+        m_prev = nullptr;
+        return;
+    }
+    m_cache = new settings_detail::IniReadCache();
+    m_cache->file = file;
+    m_cache->doc.LoadFromFile(file);
+    t_iniReadCache = m_cache;
+}
+
+IniReadBatch::~IniReadBatch() {
+    if (!m_cache) return;
+    t_iniReadCache = m_prev;
+    delete m_cache;
+}
+
 uint64_t IniWritesIssued() { return g_iniWritesIssued.load(std::memory_order_relaxed); }
+
+bool DeleteIniSection(const wchar_t* section, const wchar_t* iniPath) {
+    return IniWriteString(section, nullptr, nullptr, iniPath) != FALSE;
+}
 
 std::wstring FormatIniFloat(float value) {
     wchar_t buf[48];
@@ -206,7 +225,7 @@ void WritePrivateProfileFloat(const wchar_t* section, const wchar_t* key, float 
 
 float GetPrivateProfileFloat(const wchar_t* section, const wchar_t* key, float def, const wchar_t* file) {
     wchar_t buf[32] = {};
-    GetPrivateProfileStringW(section, key, L"", buf, 32, file);
+    IniGetStringW(section, key, L"", buf, 32, file);
     if (buf[0] == L'\0') return def;
     // The whole value must be a finite number: a hand-edited "abc" used to parse as 0 (then
     // clamped to a nonsense-but-in-range value and applied, e.g. a 10-nit display peak).
@@ -224,7 +243,7 @@ void WritePrivateProfileBool(const wchar_t* section, const wchar_t* key, bool va
 
 bool GetPrivateProfileBool(const wchar_t* section, const wchar_t* key, bool def, const wchar_t* file) {
     wchar_t buf[16] = {};
-    GetPrivateProfileStringW(section, key, L"", buf, 16, file);
+    IniGetStringW(section, key, L"", buf, 16, file);
     if (buf[0] == L'\0') return def;
     // Accept "true", "1", "yes" as true; "false", "0", "no" as false (case-insensitive)
     if (_wcsicmp(buf, L"true") == 0 || wcscmp(buf, L"1") == 0 || _wcsicmp(buf, L"yes") == 0)
@@ -250,7 +269,7 @@ static std::wstring JoinIniFloats(const std::vector<float>& values) {
 
 bool GetPrivateProfileXY(const wchar_t* section, const wchar_t* key, float& x, float& y, const wchar_t* file) {
     wchar_t buf[64] = {};
-    GetPrivateProfileStringW(section, key, L"", buf, 64, file);
+    IniGetStringW(section, key, L"", buf, 64, file);
     if (buf[0] == L'\0') return false;
     // Parse "x, y" format
     wchar_t* comma = wcschr(buf, L',');
@@ -354,7 +373,7 @@ void LoadColorCorrectionSettings(const wchar_t* section, const wchar_t* prefix,
     if (isHDR) {
         cc.tonemap.enabled = GetPrivateProfileBool(section, (p + L"TonemapEnabled").c_str(), false, iniPath);
         wchar_t curveBuf[32] = {};
-        GetPrivateProfileStringW(section, (p + L"TonemapCurve").c_str(), L"BT2390", curveBuf, 32, iniPath);
+        IniGetStringW(section, (p + L"TonemapCurve").c_str(), L"BT2390", curveBuf, 32, iniPath);
         cc.tonemap.curve = StringToTonemapCurve(curveBuf);
         float srcPeak = GetPrivateProfileFloat(section, (p + L"TonemapSourcePeak").c_str(), 1000.0f, iniPath);
         float tgtPeak = GetPrivateProfileFloat(section, (p + L"TonemapTargetPeak").c_str(), 1000.0f, iniPath);
@@ -365,21 +384,21 @@ void LoadColorCorrectionSettings(const wchar_t* section, const wchar_t* prefix,
     // FALD compensation layer: per mode (HDR_ and SDR_).
     cc.fald.enabled = GetPrivateProfileBool(section, (p + L"FaldEnabled").c_str(), false, iniPath);
     wchar_t faldBuf[1024] = {};
-    GetPrivateProfileStringW(section, (p + L"FaldParamsPath").c_str(), L"", faldBuf, 1024, iniPath);
+    IniGetStringW(section, (p + L"FaldParamsPath").c_str(), L"", faldBuf, 1024, iniPath);
     cc.fald.paramsPath = faldBuf;
     cc.fald.pedMode = GetPrivateProfileBool(section, (p + L"FaldPerChannelPedestal").c_str(), false, iniPath) ? 1u : 0u;
     {
         // LED lag: 3 = the panel clock; anything else is OFF — 1 / 2 (the first-order filter, removed 2026-11-12) included:
         // that filter was rejected as the panel's law, and the panel clock is a different, panel-specific law the user
         // did not choose. FaldTauRiseMs / FaldTauFallMs / FaldDelayFrames (its parameters) are no longer read.
-        const int tmode = (int)GetPrivateProfileIntW(section, (p + L"FaldTemporalMode").c_str(), 0, iniPath);
+        const int tmode = (int)IniGetIntW(section, (p + L"FaldTemporalMode").c_str(), 0, iniPath);
         cc.fald.temporalMode = FaldTemporalModeOf(tmode < 0 ? 0u : (unsigned int)tmode);
         // panel clock (mode 3): closure clamped to 0.05..1 (NaN -> 0.72), parity -1 / 0 / 1 (anything else -> -1 = unknown).
         // Read as text: GetPrivateProfileInt does not promise negative numbers, and an empty / garbage value must not
         // parse to 0 (a KNOWN parity).
         cc.fald.clockClosure = FaldPanelClockClosure(GetPrivateProfileFloat(section, (p + L"FaldTemporalClosure").c_str(), FALD_CLOCK_CLOSURE_DEFAULT, iniPath));
         wchar_t parityBuf[16] = {};
-        GetPrivateProfileStringW(section, (p + L"FaldTemporalParity").c_str(), L"-1", parityBuf, 16, iniPath);
+        IniGetStringW(section, (p + L"FaldTemporalParity").c_str(), L"-1", parityBuf, 16, iniPath);
         cc.fald.clockParity = FaldPanelClockParityFromText(parityBuf);
     }
     {
@@ -390,14 +409,14 @@ void LoadColorCorrectionSettings(const wchar_t* section, const wchar_t* prefix,
         st.targetGain = GetPrivateProfileFloat(section, (p + L"FaldStarTargetGain").c_str(), st.targetGain, iniPath);
         st.targetSigma = GetPrivateProfileFloat(section, (p + L"FaldStarTargetSigma").c_str(), st.targetSigma, iniPath);
         st.keepNits = GetPrivateProfileFloat(section, (p + L"FaldStarKeepNits").c_str(), st.keepNits, iniPath);
-        int er = (int)GetPrivateProfileIntW(section, (p + L"FaldStarEvenReach").c_str(), (int)st.evenReach, iniPath);
+        int er = (int)IniGetIntW(section, (p + L"FaldStarEvenReach").c_str(), (int)st.evenReach, iniPath);
         st.evenReach = er < 0 ? 0u : (unsigned int)er;
         st.capNits = GetPrivateProfileFloat(section, (p + L"FaldStarCapNits").c_str(), st.capNits, iniPath);
         st.strength = GetPrivateProfileFloat(section, (p + L"FaldStarStrength").c_str(), st.strength, iniPath);
         st.areaLo = GetPrivateProfileFloat(section, (p + L"FaldStarAreaLo").c_str(), st.areaLo, iniPath);
         st.areaHi = GetPrivateProfileFloat(section, (p + L"FaldStarAreaHi").c_str(), st.areaHi, iniPath);
         st.peakHi = GetPrivateProfileFloat(section, (p + L"FaldStarPeakHi").c_str(), st.peakHi, iniPath);
-        int rc = (int)GetPrivateProfileIntW(section, (p + L"FaldStarReach").c_str(), (int)st.reach, iniPath);
+        int rc = (int)IniGetIntW(section, (p + L"FaldStarReach").c_str(), (int)st.reach, iniPath);
         st.reach = rc < 0 ? 0u : (unsigned int)rc;
         st.nbLo = GetPrivateProfileFloat(section, (p + L"FaldStarNbLo").c_str(), st.nbLo, iniPath);
         st.nbHi = GetPrivateProfileFloat(section, (p + L"FaldStarNbHi").c_str(), st.nbHi, iniPath);
@@ -547,7 +566,7 @@ void SaveMHCSettings(const wchar_t* section, const wchar_t* prefix,
 static std::vector<float> ReadFloatListKey(const wchar_t* section, const std::wstring& key, const wchar_t* iniPath) {
     std::vector<float> out;
     wchar_t buf[1024] = {};
-    GetPrivateProfileStringW(section, key.c_str(), L"", buf, 1024, iniPath);
+    IniGetStringW(section, key.c_str(), L"", buf, 1024, iniPath);
     if (buf[0] == L'\0') return out;
     wchar_t* ctx = nullptr;
     for (wchar_t* token = wcstok_s(buf, L";", &ctx); token; token = wcstok_s(nullptr, L";", &ctx)) {
@@ -590,7 +609,7 @@ int RestoreLegacyIdentityPoints(GrayscaleSettings& gs, bool isHDR) {
 static bool WrittenWithExactFloats(const wchar_t* section, const wchar_t* iniPath) {
     const size_t n = wcslen(kLegacySectionPrefix);
     if (_wcsnicmp(section, kLegacySectionPrefix, n) == 0 && iswdigit(section[n])) return false;
-    return GetPrivateProfileIntW(L"General", L"IniVersion", 0, iniPath) >= kIniVersionExactFloats;
+    return IniGetIntW(L"General", L"IniVersion", 0, iniPath) >= kIniVersionExactFloats;
 }
 
 // One grayscale slot: count (10/20/32, else 20), points, three per-channel gain lists. Whatever
@@ -599,7 +618,7 @@ static bool WrittenWithExactFloats(const wchar_t* section, const wchar_t* iniPat
 static void LoadGrayscaleBlock(const wchar_t* section, const std::wstring& countKey, const std::wstring& dataKey,
                                const std::wstring (&devKeys)[3], GrayscaleSettings& gs, bool isHDR,
                                const wchar_t* iniPath) {
-    const int n = GetPrivateProfileIntW(section, countKey.c_str(), 20, iniPath);
+    const int n = IniGetIntW(section, countKey.c_str(), 20, iniPath);
     gs.pointCount = IsValidGrayscalePointCount(n) ? n : 20;
     gs.points = ReadFloatListKey(section, dataKey, iniPath);
     if (!GrayscalePointsValid(gs.points, gs.pointCount)) {
@@ -632,7 +651,7 @@ void LoadMHCSettings(const wchar_t* section, const wchar_t* prefix,
     mhc.enabled = GetPrivateProfileBool(section, (p + L"MHCEnabled").c_str(), false, iniPath);
 
     wchar_t mhcPath[MAX_PATH] = {};
-    GetPrivateProfileStringW(section, (p + L"MHCProfilePath").c_str(), L"", mhcPath, MAX_PATH, iniPath);
+    IniGetStringW(section, (p + L"MHCProfilePath").c_str(), L"", mhcPath, MAX_PATH, iniPath);
     mhc.profilePath = mhcPath;
     // Extract filename
     std::wstring name = mhc.profilePath;
@@ -641,14 +660,14 @@ void LoadMHCSettings(const wchar_t* section, const wchar_t* prefix,
     mhc.profileName = name;
 
     wchar_t srcFile[MAX_PATH] = {};
-    GetPrivateProfileStringW(section, (p + L"MHCSourceFile").c_str(), L"", srcFile, MAX_PATH, iniPath);
+    IniGetStringW(section, (p + L"MHCSourceFile").c_str(), L"", srcFile, MAX_PATH, iniPath);
     mhc.sourceFilePath = srcFile;
     mhc.sourceIs1DCube = GetPrivateProfileBool(section, (p + L"MHCSourceIs1DCube").c_str(), false, iniPath);
     mhc.hasPerChannelTRC = GetPrivateProfileBool(section, (p + L"MHCPerChannelTRC").c_str(), false, iniPath);
 
     // MHC's own primaries
     mhc.primariesEnabled = GetPrivateProfileBool(section, (p + L"MHCPrimariesEnabled").c_str(), false, iniPath);
-    int preset = GetPrivateProfileIntW(section, (p + L"MHCPrimariesPreset").c_str(), 0, iniPath);
+    int preset = IniGetIntW(section, (p + L"MHCPrimariesPreset").c_str(), 0, iniPath);
     mhc.primariesPreset = (preset >= 0 && preset < g_numPresetPrimaries) ? preset : 0;
 
     if (!GetPrivateProfileXY(section, (p + L"MHCPrimariesRed").c_str(),
@@ -708,12 +727,12 @@ void LoadMHCSettings(const wchar_t* section, const wchar_t* prefix,
     }
 
     // Permutation profile cache
-    int rawPerm = GetPrivateProfileIntW(section, (p + L"MHCActivePerm").c_str(), 0, iniPath);
+    int rawPerm = IniGetIntW(section, (p + L"MHCActivePerm").c_str(), 0, iniPath);
     mhc.activePerm = (rawPerm >= 0 && rawPerm < MHCSettings::PERM_COUNT) ? (uint8_t)rawPerm : 0;
     for (int k = 0; k < MHCSettings::PERM_COUNT; k++) {
         std::wstring key = p + L"MHCPermPath" + std::to_wstring(k);
         wchar_t permPath[MAX_PATH] = {};
-        GetPrivateProfileStringW(section, key.c_str(), L"", permPath, MAX_PATH, iniPath);
+        IniGetStringW(section, key.c_str(), L"", permPath, MAX_PATH, iniPath);
         mhc.permPaths[k] = permPath;
         // Extract filename from path
         std::wstring permName = mhc.permPaths[k];
@@ -725,7 +744,7 @@ void LoadMHCSettings(const wchar_t* section, const wchar_t* prefix,
         mhc.permDgWhiteNits[k] = mhc.dgSdrWhiteNits;
         if (isHDR) {
             wchar_t stampBuf[32] = {};
-            GetPrivateProfileStringW(section, (p + L"MHCPermDgWhite" + std::to_wstring(k)).c_str(), L"",
+            IniGetStringW(section, (p + L"MHCPermDgWhite" + std::to_wstring(k)).c_str(), L"",
                                      stampBuf, 32, iniPath);
             if (stampBuf[0] != L'\0') {
                 wchar_t* end = nullptr;
@@ -736,7 +755,7 @@ void LoadMHCSettings(const wchar_t* section, const wchar_t* prefix,
             // The refresh trim it was baked with. Absent = none (every cache before the trim existed). Anything but
             // a stamp's 16 hex digits marks the entry stale for every trim, "none" included (regenerated).
             wchar_t trimBuf[40] = {};
-            GetPrivateProfileStringW(section, (p + L"MHCPermTrim" + std::to_wstring(k)).c_str(), L"", trimBuf, 40,
+            IniGetStringW(section, (p + L"MHCPermTrim" + std::to_wstring(k)).c_str(), L"", trimBuf, 40,
                                      iniPath);
             mhc.permTrimStamp[k].clear();
             if (trimBuf[0] != L'\0') {
@@ -756,7 +775,7 @@ void LoadMHCSettings(const wchar_t* section, const wchar_t* prefix,
         const float panel = GetPrivateProfileFloat(section, (p + L"MHCPanelPeak").c_str(), 0.0f, iniPath);
         mhc.panelPeakNits = (std::isfinite(panel) && panel > 0.0f && panel < kWindowsToneMapBypassNits) ? panel : 0.0f;
         wchar_t prior[MAX_PATH] = {};
-        GetPrivateProfileStringW(section, (p + L"MHCPriorDefault").c_str(), L"", prior, MAX_PATH, iniPath);
+        IniGetStringW(section, (p + L"MHCPriorDefault").c_str(), L"", prior, MAX_PATH, iniPath);
         mhc.priorDefaultProfile = prior;
     }
     // Backward compatibility: if no permutation data but old DG path exists, migrate
@@ -775,7 +794,7 @@ void LoadMHCSettings(const wchar_t* section, const wchar_t* prefix,
         mhc.permPaths[perm] = mhc.profilePath;
         // Migrate old DG variant if present
         wchar_t dgPath[MAX_PATH] = {};
-        GetPrivateProfileStringW(section, (p + L"MHCProfilePathDG").c_str(), L"", dgPath, MAX_PATH, iniPath);
+        IniGetStringW(section, (p + L"MHCProfilePathDG").c_str(), L"", dgPath, MAX_PATH, iniPath);
         if (dgPath[0] != L'\0') {
             uint8_t dgPerm = perm ^ MHCSettings::PERM_DG;  // opposite DG state
             std::wstring dgPathStr = dgPath;
@@ -803,7 +822,7 @@ void LoadMHCSettings(const wchar_t* section, const wchar_t* prefix,
     // (ReplaceInstalledMhcProfile), and while it cannot run (the imported source file is missing) no new
     // variant can be baked either, so the old set stays whole and its swaps keep working.
     {
-        const int rev = GetPrivateProfileIntW(section, (p + L"MHCMatrixRev").c_str(), 1, iniPath);
+        const int rev = IniGetIntW(section, (p + L"MHCMatrixRev").c_str(), 1, iniPath);
         const bool wbMovesWhite = mhc.whiteBalanceEnabled &&
             !(fabsf(mhc.whiteBalanceWx - 0.3127f) < 0.001f && fabsf(mhc.whiteBalanceWy - 0.3290f) < 0.001f);
         if (rev < 2 && wbMovesWhite) {
@@ -838,11 +857,11 @@ void LoadMHCSettings(const wchar_t* section, const wchar_t* prefix,
 
     // Metadata for display labels
     wchar_t metaBuf[256] = {};
-    GetPrivateProfileStringW(section, (p + L"MHCMetaPrimaries").c_str(), L"", metaBuf, 256, iniPath);
+    IniGetStringW(section, (p + L"MHCMetaPrimaries").c_str(), L"", metaBuf, 256, iniPath);
     mhc.metaPrimaries = metaBuf;
-    GetPrivateProfileStringW(section, (p + L"MHCMetaGamma").c_str(), L"", metaBuf, 256, iniPath);
+    IniGetStringW(section, (p + L"MHCMetaGamma").c_str(), L"", metaBuf, 256, iniPath);
     mhc.metaGamma = metaBuf;
-    GetPrivateProfileStringW(section, (p + L"MHCMetaWhiteBalance").c_str(), L"", metaBuf, 256, iniPath);
+    IniGetStringW(section, (p + L"MHCMetaWhiteBalance").c_str(), L"", metaBuf, 256, iniPath);
     mhc.metaWhiteBalance = metaBuf;
     if (isHDR) {
         mhc.metaPeakNits = GetPrivateProfileFloat(section, (p + L"MHCMetaPeakNits").c_str(), 0.0f, iniPath);
@@ -934,15 +953,7 @@ void ParseVrrWhitelist() {
 std::wstring g_uiDlcCharts;
 
 static std::wstring ReadLongINIString(const wchar_t* section, const wchar_t* key, const wchar_t* path) {
-    DWORD size = 1024;
-    std::wstring buf(size, L'\0');
-    for (;;) {
-        DWORD ret = GetPrivateProfileStringW(section, key, L"", buf.data(), size, path);
-        if (ret < size - 2) { buf.resize(ret); return buf; }
-        if (size >= (1u << 20)) { buf.resize(0); return buf; }  // 1MB safety cap
-        size *= 2;
-        buf.resize(size);
-    }
+    return IniReadValue(section, key, L"", path);
 }
 
 std::wstring EncodeIniText(const std::wstring& text) {
@@ -1004,22 +1015,14 @@ std::wstring DecodeIniText(const std::wstring& stored) {
 // ============================================================================
 
 static std::vector<std::wstring> ListIniSections(const wchar_t* iniPath) {
-    // GetPrivateProfileSectionNamesW returns a double-NUL-terminated list; a
-    // return of size-2 means truncation, so grow until it fits.
-    std::vector<std::wstring> names;
-    std::vector<wchar_t> buf(4096);
-    for (;;) {
-        DWORD ret = GetPrivateProfileSectionNamesW(buf.data(), (DWORD)buf.size(), iniPath);
-        if (ret < buf.size() - 2) break;
-        if (buf.size() >= (1u << 20)) return names;  // 1MB safety cap — treat as unreadable
-        buf.resize(buf.size() * 2);
+    if (!iniPath) return {};
+    IniReadCache* rc = t_iniReadCache;
+    if (rc && _wcsicmp(rc->file.c_str(), iniPath) == 0) {
+        return rc->doc.SectionNames();
     }
-    const wchar_t* p = buf.data();
-    while (*p) {
-        names.emplace_back(p);
-        p += names.back().size() + 1;
-    }
-    return names;
+    ini_file::IniDocument doc;
+    if (!doc.LoadFromFile(iniPath)) return {};
+    return doc.SectionNames();
 }
 
 std::wstring TodayIsoDate() {
@@ -1068,8 +1071,8 @@ void LoadMonitorSettings(const wchar_t* section, MonitorSettings& ms, const wcha
     wchar_t sdrPath[MAX_PATH] = {};
     wchar_t hdrPath[MAX_PATH] = {};
 
-    GetPrivateProfileStringW(section, L"LUT_SDR", L"", sdrPath, MAX_PATH, iniPath);
-    GetPrivateProfileStringW(section, L"LUT_HDR", L"", hdrPath, MAX_PATH, iniPath);
+    IniGetStringW(section, L"LUT_SDR", L"", sdrPath, MAX_PATH, iniPath);
+    IniGetStringW(section, L"LUT_HDR", L"", hdrPath, MAX_PATH, iniPath);
 
     ms.sdrPath = sdrPath;
     ms.hdrPath = hdrPath;
@@ -1085,7 +1088,7 @@ void LoadMonitorSettings(const wchar_t* section, MonitorSettings& ms, const wcha
     // what the override was for — except where it said 10000 with DesktopLUT's tone map off (the user tone maps
     // elsewhere and wanted Windows to stay out regardless): Bypass keeps that. A custom peak has no successor.
     wchar_t toneMapKey[16] = {};
-    GetPrivateProfileStringW(section, L"WindowsToneMap", L"", toneMapKey, 16, iniPath);
+    IniGetStringW(section, L"WindowsToneMap", L"", toneMapKey, 16, iniPath);
     if (toneMapKey[0]) {
         ms.windowsToneMap = ParseWindowsToneMap(toneMapKey);
     } else {
@@ -1303,11 +1306,11 @@ void SaveSettings() {
             }
         }
     }
-    // The version last, and only when every write above landed: it tells the next load how the values were written
-    // (kIniVersionExactFloats), so a save cut short or refused part-way must not claim the new format for sections
-    // still holding the old one. The next complete save writes it.
+    // The version is written into the same atomic batch: either the whole updated file lands in one atomic
+    // MoveFileExW, or the previous DesktopLUT.ini stays intact on disk.
     if (!batch.AnyWriteFailed())
         IniWriteString(L"General", L"IniVersion", std::to_wstring(kIniVersion).c_str(), iniPath.c_str());
+    batch.Flush();
     ui::Invalidate();   // every settings change ends in a save: let the interface redraw (any thread)
 }
 
@@ -1323,6 +1326,7 @@ bool DefaultDwmHookMode() {
 
 bool LoadSettings() {
     std::wstring iniPath = GetIniPath();
+    IniReadBatch readBatch(iniPath);
 
     // Load general settings
     // DesktopGamma is now per-monitor (derived from MHCDesktopGamma after monitors load below)
@@ -1340,7 +1344,7 @@ bool LoadSettings() {
     g_framePacerSpinWait.store(GetPrivateProfileBool(L"General", L"FramePacerSpinWait", true, iniPath.c_str()));
     g_frameBufferEnabled.store(GetPrivateProfileBool(L"General", L"FrameBuffer", true, iniPath.c_str()));
     g_framePacerLogEnabled.store(GetPrivateProfileBool(L"General", L"FramePacerLog", false, iniPath.c_str()));
-    int idleMs = (int)GetPrivateProfileIntW(L"General", L"FrameBufferIdleMs", 3000, iniPath.c_str());
+    int idleMs = (int)IniGetIntW(L"General", L"FrameBufferIdleMs", 3000, iniPath.c_str());
     if (idleMs < 0) idleMs = 0;
     if (idleMs > 3600000) idleMs = 3600000;
     g_frameBufferIdleMs.store(idleMs);
@@ -1362,11 +1366,11 @@ bool LoadSettings() {
     g_hotkeyHdrEnabled.store(GetPrivateProfileBool(L"General", L"HotkeyHdrEnabled", true, iniPath.c_str()));
     g_hotkeyAnalysisEnabled.store(GetPrivateProfileBool(L"General", L"HotkeyAnalysisEnabled", true, iniPath.c_str()));
     wchar_t keyBuf[4] = {};
-    GetPrivateProfileStringW(L"General", L"HotkeyGammaKey", L"G", keyBuf, 4, iniPath.c_str());
+    IniGetStringW(L"General", L"HotkeyGammaKey", L"G", keyBuf, 4, iniPath.c_str());
     { wchar_t ch = towupper(keyBuf[0]); g_hotkeyGammaKey = (ch >= L'A' && ch <= L'Z') ? (char)ch : 'G'; }
-    GetPrivateProfileStringW(L"General", L"HotkeyHdrKey", L"Z", keyBuf, 4, iniPath.c_str());
+    IniGetStringW(L"General", L"HotkeyHdrKey", L"Z", keyBuf, 4, iniPath.c_str());
     { wchar_t ch = towupper(keyBuf[0]); g_hotkeyHdrKey = (ch >= L'A' && ch <= L'Z') ? (char)ch : 'Z'; }
-    GetPrivateProfileStringW(L"General", L"HotkeyAnalysisKey", L"X", keyBuf, 4, iniPath.c_str());
+    IniGetStringW(L"General", L"HotkeyAnalysisKey", L"X", keyBuf, 4, iniPath.c_str());
     { wchar_t ch = towupper(keyBuf[0]); g_hotkeyAnalysisKey = (ch >= L'A' && ch <= L'Z') ? (char)ch : 'X'; }
 
     // Load startup settings
@@ -1378,10 +1382,10 @@ bool LoadSettings() {
         wchar_t buf[MAX_PATH] = {};
         g_dlcFolder = ReadLongINIString(L"UI", L"DlcFolder", iniPath.c_str());
         g_dlcFolderLast = ReadLongINIString(L"UI", L"DlcFolderLast", iniPath.c_str());
-        const int days = (int)GetPrivateProfileIntW(L"UI", L"RecalReminderDays", 90, iniPath.c_str());
+        const int days = (int)IniGetIntW(L"UI", L"RecalReminderDays", 90, iniPath.c_str());
         g_recalReminderDays = days >= 0 && days <= 3650 ? days : 90;
         buf[0] = 0;
-        GetPrivateProfileStringW(L"UI", L"Theme", L"dark", buf, MAX_PATH, iniPath.c_str());
+        IniGetStringW(L"UI", L"Theme", L"dark", buf, MAX_PATH, iniPath.c_str());
         g_uiTheme = _wcsicmp(buf, L"gray") == 0 ? 1 : (_wcsicmp(buf, L"light") == 0 ? 2 : 0);   // unknown -> dark
         g_uiDlcCharts = ReadLongINIString(L"UI", L"DlcCharts", iniPath.c_str());
     }

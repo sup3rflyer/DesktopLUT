@@ -7,6 +7,7 @@
 #include "fald.h"    // the FALD constants (shared/fald_temporal.h, shared/fald_core_mode.h)
 #include <cstdio>
 #include <cmath>
+#include <fstream>
 #include <cwctype>
 #include <memory>
 #include <string>
@@ -1997,12 +1998,14 @@ TEST_CASE("IniWriteBatch: values already stored are not written at all") {
         CHECK(IniWritesIssued() == writes);
     }
     CHECK(ReadFileBytes(ini.path) == before);
-    // A changed value goes through, and only it.
+    // A changed value goes through in ONE atomic write on flush, and only when dirty.
     {
         const uint64_t writes = IniWritesIssued();
-        IniWriteBatch batch(ini.path);
-        ms.hdrColorCorrection.tonemap.targetPeakNits = 1600.0f;
-        SaveMonitorSettings(L"Display0", ms, ini.c_str());
+        {
+            IniWriteBatch batch(ini.path);
+            ms.hdrColorCorrection.tonemap.targetPeakNits = 1600.0f;
+            SaveMonitorSettings(L"Display0", ms, ini.c_str());
+        }
         CHECK(IniWritesIssued() == writes + 1);
     }
     CHECK(GetPrivateProfileFloat(L"Display0", L"HDR_TonemapTargetPeak", 0.0f, ini.c_str()) == 1600.0f);
@@ -2017,12 +2020,33 @@ TEST_CASE("IniWriteBatch: a write that failed is retried by the next one") {
     IniWriteBatch batch(ini.path);
     {
         WriteLock lock(ini.c_str());
-        WritePrivateProfileFloat(L"S", L"k", 2.0f, ini.c_str());   // refused: the file is locked
+        WritePrivateProfileFloat(L"S", L"k", 2.0f, ini.c_str());
+        CHECK_FALSE(batch.Flush());   // refused: the file is locked; original untouched on disk
     }
     CHECK(GetPrivateProfileFloat(L"S", L"k", 0.0f, ini.c_str()) == 1.0f);
-    CHECK(batch.AnyWriteFailed());   // SaveSettings then leaves IniVersion as it was
-    WritePrivateProfileFloat(L"S", L"k", 2.0f, ini.c_str());       // not mistaken for "already stored"
+    CHECK(batch.AnyWriteFailed());   // SaveSettings then knows the flush failed
+    WritePrivateProfileFloat(L"S", L"k", 2.0f, ini.c_str());       // retry after lock clears
+    CHECK(batch.Flush());
     CHECK(GetPrivateProfileFloat(L"S", L"k", 0.0f, ini.c_str()) == 2.0f);
+}
+
+TEST_CASE("Atomic UTF-8 INI: preserves comments, deletes sections, handles UTF-16 LE legacy input") {
+    TempIni ini;
+    // Seed with UTF-16 LE BOM + comments + two sections
+    {
+        const std::wstring content = L"; top comment\r\n[Keep]\r\nKey=Hello\r\n[Drop]\r\nA=1\r\nB=2\r\n";
+        std::ofstream f(ini.path, std::ios::binary);
+        const unsigned char bom[2] = { 0xFF, 0xFE };
+        f.write(reinterpret_cast<const char*>(bom), 2);
+        f.write(reinterpret_cast<const char*>(content.data()), static_cast<std::streamsize>(content.size() * 2));
+    }
+    CHECK(GetPrivateProfileFloat(L"Drop", L"A", 0.0f, ini.c_str()) == 1.0f);
+    CHECK(DeleteIniSection(L"Drop", ini.c_str()));
+    CHECK(GetPrivateProfileFloat(L"Drop", L"A", -1.0f, ini.c_str()) == -1.0f);
+    const std::string saved = ReadFileBytes(ini.path);
+    CHECK(saved.find("; top comment") != std::string::npos);
+    CHECK(saved.find("Key=Hello") != std::string::npos);
+    CHECK(saved.find("[Drop]") == std::string::npos);
 }
 
 TEST_CASE("IniWriteBatch: a batch whose writes all landed reports none failed") {
