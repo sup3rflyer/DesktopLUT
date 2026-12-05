@@ -1,5 +1,6 @@
 #include "doctest.h"
 #include "settings.h"
+#include "actions/actions.h"
 #include "globals.h"
 #include "monitor_identity.h"
 #include "processing.h"
@@ -2047,6 +2048,52 @@ TEST_CASE("Atomic UTF-8 INI: preserves comments, deletes sections, handles UTF-1
     CHECK(saved.find("; top comment") != std::string::npos);
     CHECK(saved.find("Key=Hello") != std::string::npos);
     CHECK(saved.find("[Drop]") == std::string::npos);
+}
+
+TEST_CASE("ForgetParkedDisplay removes parked entry & INI section and refuses live displays") {
+    struct ExeIniGuard {
+        std::wstring path = GetIniPath();
+        ExeIniGuard() { _wremove(path.c_str()); }
+        ~ExeIniGuard() { _wremove(path.c_str()); }
+    } guard;
+    g_gui.monitors.clear();
+    g_gui.monitorSettings.clear();
+    g_gui.parkedSettings.clear();
+
+    MonitorSettings live;
+    live.slot = 0;
+    live.identity.devicePath = L"\\\\?\\DISPLAY#LIVE0#1";
+    live.identity.friendlyName = L"Live Panel";
+    MonitorSettings parked;
+    parked.slot = 1;
+    parked.identity.devicePath = L"\\\\?\\DISPLAY#OLD1#1";
+    parked.identity.friendlyName = L"Old Panel";
+    g_gui.monitorSettings.push_back(live);
+    g_gui.parkedSettings.push_back(parked);
+    SaveSettings();
+    REQUIRE(EnumerateSavedSectionIndices(kDisplaySectionPrefix, guard.path.c_str()).size() == 2);
+
+    // Refuses live slot 0
+    auto refuse = act::ForgetParkedDisplay(0, L"Live Panel", /*cleanupColorProfiles=*/false);
+    CHECK_FALSE(refuse.ok());
+    CHECK(g_gui.monitorSettings.size() == 1);
+
+    // Forgets parked slot 1
+    auto ok = act::ForgetParkedDisplay(1, L"Old Panel", /*cleanupColorProfiles=*/false);
+    CHECK(ok.ok());
+    CHECK(ok.changed);
+    CHECK(g_gui.parkedSettings.empty());
+    const auto slotsAfter = EnumerateSavedSectionIndices(kDisplaySectionPrefix, guard.path.c_str());
+    REQUIRE(slotsAfter.size() == 1);
+    CHECK(slotsAfter[0] == 0);
+
+    // Idempotent second call
+    auto again = act::ForgetParkedDisplay(1, L"Old Panel", /*cleanupColorProfiles=*/false);
+    CHECK(again.ok());
+    CHECK_FALSE(again.changed);
+
+    g_gui.monitorSettings.clear();
+    g_gui.parkedSettings.clear();
 }
 
 TEST_CASE("IniWriteBatch: a batch whose writes all landed reports none failed") {

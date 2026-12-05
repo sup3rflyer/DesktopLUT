@@ -117,10 +117,14 @@ bool ShouldRestorePriorDefault(const std::wstring& prior, bool fileExists);
 Result MhcSetRefreshTrim(int mon, bool on);
 void ReloadRefreshTrim();                                             // read the DIP again, then resolve every display
 
-// ---- Display name ----------------------------------------------------------------------------------
+// ---- Display name & parked display management -----------------------------------------------------
 // The user's name for a display, live or remembered. Found by storage slot (live or parked); a live
 // display not yet given a slot is found by its live index. Empty = back to the automatic name.
 Result SetDisplayLabel(int slot, int liveIndex, const std::wstring& label);
+// Forget a disconnected (parked) display: drop it from g_gui.parkedSettings, delete [Display<slot>]
+// from DesktopLUT.ini, and optionally clean up its now-unreferenced DesktopLUT_*.icm files.
+// Refuses if the slot is currently connected (live).
+Result ForgetParkedDisplay(int slot, const std::wstring& displayName = {}, bool cleanupColorProfiles = true);
 
 // ---- Settings ------------------------------------------------------------------------------------
 void SetHotkeyEnabled(int hotkeyId, bool on);      // HOTKEY_GAMMA / HOTKEY_HDR_TOGGLE / HOTKEY_ANALYSIS

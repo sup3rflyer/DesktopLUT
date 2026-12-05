@@ -833,6 +833,43 @@ Result SetDisplayLabel(int slot, int liveIndex, const std::wstring& label) {
     return Done(changed);
 }
 
+Result ForgetParkedDisplay(int slot, const std::wstring& displayName, bool cleanupColorProfiles) {
+    if (slot < 0) return Fail(notify::Sev::Warning, L"Cannot forget a display without a storage slot");
+    std::wstring label = displayName;
+    bool removed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+        for (const MonitorSettings& ms : g_gui.monitorSettings) {
+            if (ms.slot == slot) return Fail(notify::Sev::Warning, L"Display is currently connected");
+        }
+        auto it = std::find_if(g_gui.parkedSettings.begin(), g_gui.parkedSettings.end(),
+                               [slot](const MonitorSettings& ms) { return ms.slot == slot; });
+        if (it == g_gui.parkedSettings.end()) return Done(false);
+        if (label.empty()) {
+            label = !it->label.empty() ? it->label
+                  : (!it->identity.friendlyName.empty() ? it->identity.friendlyName
+                                                        : (L"Display " + std::to_wstring(slot)));
+        }
+        g_gui.parkedSettings.erase(it);
+        removed = true;
+    }
+    if (!removed) return Done(false);
+
+    const std::wstring section = std::wstring(kDisplaySectionPrefix) + std::to_wstring(slot);
+    const std::wstring iniPath = GetIniPath();
+    DeleteIniSection(section.c_str(), iniPath.c_str());
+    SaveSettings();
+    if (cleanupColorProfiles) {
+        std::unique_lock<std::mutex> mhcLock(g_mhcMaintenanceMutex, std::try_to_lock);
+        if (mhcLock.owns_lock()) {
+            CleanupOrphanedMhcProfiles();
+        }
+    }
+    notify::Post(notify::Sev::Info, -1, L"display", L"Forgot remembered display " + label);
+    GuiNotifySettingsChanged(-1);
+    return Done(true);
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Settings
 
