@@ -14,6 +14,7 @@
 #include "version.h"
 #include "globals.h"
 #include "gui.h"
+#include "desktoplut_ipc_server.h"
 #include "gui_mhc.h"   // MhcProfileMetadataPeakNits
 #include "mhc_preview.h"   // MhcPreviewHolds
 #include "uninstall_win.h"   // REMOVE EVERYTHING
@@ -1756,11 +1757,32 @@ bool PickFolder(HWND owner, std::wstring& path) {
 
 void SettingsCalibration(const Snapshot& snap) {
     RowCtx row = BeginRow("DLC CONTROL");
-    RowTip(row, "Lets DLC drive DesktopLUT over a local pipe while it calibrates.");
+    RowTip(row, "Lets DLC drive DesktopLUT over a local pipe while it calibrates.\n"
+                "Resets to OFF when DesktopLUT restarts.");
     RowPlace(row);
     bool v = false;
-    if (OnOff("##set_calib", g_calibrationControlEnabled.load(), &v)) Post([v]() { ApplyCalibrationControl(v); });
+    const bool armed = g_calibrationControlEnabled.load();
+    const bool flagArmed = !armed && IsCalibrationArmedByFlag();
+    if (OnOff("##set_calib", armed, &v)) Post([v]() { ApplyCalibrationControl(v); });
+    if (armed) {
+        RowNext(row);
+        RowText(row, "ARMED (THIS SESSION)", pal::Alarm, Font::Label, kSizeLabel);
+    } else if (flagArmed) {
+        RowNext(row);
+        RowText(row, "ARMED (FLAG FILE)", pal::Alarm, Font::Label, kSizeLabel,
+                L"DesktopLUT_Calibration.flag next to DesktopLUT.exe is arming the calibration pipe.");
+    }
     EndRow(row);
+
+    if (IsCalibrationSessionActive()) {
+        row = BeginRow("SESSION");
+        RowTip(row, "A calibration session is active (watchdogs and automatic profile updates are paused).\n"
+                    "If DLC crashed or closed unexpectedly, click ABORT & RESTORE to return to your saved setup.");
+        if (RowButtons(row, "abort_calib", { "ABORT & RESTORE" }) == 0)
+            Post([]() { AbortCalibrationSession(); });
+        RowText(row, "CALIBRATION IN PROGRESS", pal::Alarm, Font::Label, kSizeLabel);
+        EndRow(row);
+    }
 
     row = BeginRow("DLC FOLDER");
     RowTip(row, "Where DLC keeps its profile, runs and results.\n"

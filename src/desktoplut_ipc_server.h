@@ -54,6 +54,16 @@ void AbortLiveEditsForShutdown();
 // holding the calibration lock.
 bool IsCalibrationOrLiveEditActive();
 
+// True specifically while a DLC calibration session (calibration.enter .. exit) is open.
+bool IsCalibrationSessionActive();
+
+// True when the pipe is armed via a DesktopLUT_Calibration.flag file next to the exe (outside the UI toggle).
+bool IsCalibrationArmedByFlag();
+
+// GUI-thread recovery action: exits any stuck calibration session (restoring pre-session snapshots) and
+// aborts any open live grayscale edit.
+void AbortCalibrationSession();
+
 // GUI-thread handler for a marshaled mutating command. Call from GUIWndProc:
 //     case WM_CALIB_CMD: return HandleCalibrationGuiCommand(wParam, lParam);
 LRESULT HandleCalibrationGuiCommand(WPARAM wParam, LPARAM lParam);

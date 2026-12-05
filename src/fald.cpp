@@ -1268,18 +1268,44 @@ static bool DumpBuffer(ID3D11Buffer* buf, const std::wstring& file, std::vector<
     return !out.empty();
 }
 
-// Consume a pending dump request: the directory (with a trailing separator) or "" when none.
-static std::wstring TakeDumpRequest(MonitorContext* ctx) {
-    if (!ctx->faldDumpRequested.load(std::memory_order_acquire)) return L"";
+struct FaldDumpRequest {
     std::wstring dir;
+    std::shared_ptr<void> token;
+    bool requireToken = false;
+};
+
+struct ClientTokenImpersonateScope {
+    bool active = false;
+    bool ok = true;
+    ClientTokenImpersonateScope(HANDLE tok, bool required) {
+        if (tok) {
+            active = SetThreadToken(nullptr, tok) != FALSE;
+            ok = active;
+        } else {
+            ok = !required;
+        }
+    }
+    ~ClientTokenImpersonateScope() { if (active) RevertToSelf(); }
+    ClientTokenImpersonateScope(const ClientTokenImpersonateScope&) = delete;
+    ClientTokenImpersonateScope& operator=(const ClientTokenImpersonateScope&) = delete;
+};
+
+// Consume a pending dump request: the directory (with a trailing separator) + optional client token, or empty when none.
+static FaldDumpRequest TakeDumpRequest(MonitorContext* ctx) {
+    FaldDumpRequest req;
+    if (!ctx->faldDumpRequested.load(std::memory_order_acquire)) return req;
     {
-        // the IPC handler writes faldDumpDir under g_monitorsMutex before publishing the flag
+        // the IPC handler writes faldDumpDir/Token under g_monitorsMutex before publishing the flag
         std::lock_guard<std::mutex> lk(g_monitorsMutex);
-        dir = ctx->faldDumpDir;
+        req.dir = std::move(ctx->faldDumpDir);
+        req.token = std::move(ctx->faldDumpToken);
+        req.requireToken = ctx->faldDumpRequireToken;
+        ctx->faldDumpDir.clear();
+        ctx->faldDumpRequireToken = false;
     }
     ctx->faldDumpRequested.store(false, std::memory_order_release);
-    if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
-    return dir;
+    if (!req.dir.empty() && req.dir.back() != L'\\' && req.dir.back() != L'/') req.dir += L'\\';
+    return req;
 }
 
 // Fields + the INPUT frame (the main pass output the layer reads), after the compute passes.
@@ -1738,8 +1764,11 @@ void FaldRunPasses(MonitorContext* ctx, ID3D11RenderTargetView* finalRT, bool ne
     FaldCoreTimingStamp(&r->coreTiming, g_context, tslot, 6);
     r->framesRun++;
     r->lastPartial = partial;
-    const std::wstring dumpDir = TakeDumpRequest(ctx);
-    if (!dumpDir.empty()) DumpFields(ctx, r, dumpDir);   // before the commit: the state file is the map the pass read
+    const FaldDumpRequest dumpReq = TakeDumpRequest(ctx);
+    if (!dumpReq.dir.empty()) {
+        ClientTokenImpersonateScope imp(dumpReq.token.get(), dumpReq.requireToken);
+        if (imp.ok) DumpFields(ctx, r, dumpReq.dir);   // before the commit: the state file is the map the pass read
+    }
     if (panel) {                           // PanelDriveState.commit: round 1's INSTANTANEOUS map is the next frame's target
         FaldPassScope ps(FALD_PASS_COMMIT);
         if (plan.seedStates) {             // (k = 0: it replaces the previous frame's — the later frame is the one shown);
@@ -1753,7 +1782,10 @@ void FaldRunPasses(MonitorContext* ctx, ID3D11RenderTargetView* finalRT, bool ne
     RunPixel(ctx, r, finalRT, mapSrv(trun.debugFiltMap, 1));
     FaldCoreTimingEnd(&r->coreTiming, g_context, tslot);
     if (r->convTune.Active()) TuneConvDispatch(r, mapSrv(trun.trueMap, 1), mapSrv(trun.estMap, 1));   // one timed dispatch
-    if (!dumpDir.empty()) DumpOutput(ctx, r, finalRT, dumpDir);
+    if (!dumpReq.dir.empty()) {
+        ClientTokenImpersonateScope imp(dumpReq.token.get(), dumpReq.requireToken);
+        if (imp.ok) DumpOutput(ctx, r, finalRT, dumpReq.dir);
+    }
 
     // The commit's indices and the settle hold (render.cpp asks FaldSettlePending on an acquire timeout and re-runs the
     // layer on its own intermediate): shared/fald_temporal.cpp FaldTemporalEndRun.

@@ -57,10 +57,10 @@ def _de_table(de: dict[str, Any]) -> str:
     if core.get("n"):
         extra += (f"<p class='muted'>practical core (Rec.709 ≤ ref-white): "
                   f"avg {_num(core.get('avg'))} · max {_num(core.get('max'))} "
-                  f"over {core.get('n')} patches</p>")
+                  f"over {html.escape(str(core.get('n')))} patches</p>")
     if clamped.get("n"):
         extra += (f"<p class='muted'>at gamut floor (unreachable targets): "
-                  f"avg {_num(clamped.get('avg'))} over {clamped.get('n')} patches</p>")
+                  f"avg {_num(clamped.get('avg'))} over {html.escape(str(clamped.get('n')))} patches</p>")
     return f"<div class='bignums'>{tds}</div><p class='muted'>source: {html.escape(str(src))}</p>{extra}"
 
 

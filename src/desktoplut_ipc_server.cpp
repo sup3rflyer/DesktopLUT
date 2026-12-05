@@ -36,9 +36,12 @@
 #include "ipc_json.h"
 #include "ipc_grayscale.h"
 #include "ipc_client_check.h"
+#include "ipc_validate.h"
+#include "lut.h"
 #include "settings.h"
 #include "processing.h"
 #include "gui.h"
+#include "actions/notify.h"
 #include "actions/reconcile.h"
 #include "actions/gs_live.h"
 #include "actions/mhc_edit.h"
@@ -147,6 +150,7 @@ CalibState g_calib;
 struct CalibGuiCall {
     std::string method;
     JsonValue params;
+    std::shared_ptr<void> clientToken;   // optional impersonation token from pipe client (e.g. runtime.fald_dump)
     JsonValue result = JObj();
     std::string error;
     std::atomic<bool> done{false};   // release-stored by the GUI thread after result/error
@@ -156,6 +160,20 @@ struct CalibGuiCall {
     CalibGuiCall& operator=(const CalibGuiCall&) = delete;
     ~CalibGuiCall() { if (doneEvent) CloseHandle(doneEvent); }
 };
+
+std::shared_ptr<void> DuplicatePipeClientToken(HANDLE pipe) {
+    if (!pipe) return nullptr;
+    if (!ImpersonateNamedPipeClient(pipe)) return nullptr;
+    HANDLE tok = nullptr;
+    HANDLE dup = nullptr;
+    if (OpenThreadToken(GetCurrentThread(), TOKEN_DUPLICATE | TOKEN_IMPERSONATE | TOKEN_QUERY, TRUE, &tok)) {
+        DuplicateTokenEx(tok, TOKEN_IMPERSONATE | TOKEN_QUERY, nullptr, SecurityImpersonation, TokenImpersonation, &dup);
+        CloseHandle(tok);
+    }
+    RevertToSelf();
+    if (!dup) return nullptr;
+    return std::shared_ptr<void>(dup, [](void* h) { if (h) CloseHandle(static_cast<HANDLE>(h)); });
+}
 // Set by StopCalibrationIpcServer: ends every pipe wait and every pending GUI-call wait.
 // Manual reset; process lifetime (never closed — the server thread may outlive a Stop).
 HANDLE g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -1447,12 +1465,9 @@ void DoMhcSetGrayscale(const JsonValue& p, JsonValue& result, std::string& error
 void DoMhcSetBaseLut(const JsonValue& p, JsonValue& result, std::string& error) {
     int mon; bool isHDR;
     if (!ParseMonitorMode(p, mon, isHDR, error)) return;
-    std::wstring cube = Utf8ToWide(p.getStr("cube_path"));
-    if (cube.empty()) { error = "missing parameter: cube_path"; return; }
-    if (GetFileAttributesW(cube.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        error = "cube_path does not exist";
-        return;
-    }
+    std::wstring rawCube = Utf8ToWide(p.getStr("cube_path"));
+    std::wstring cube;
+    if (!ipc_val::ValidateLocalDiskPath(rawCube, /*expectDir=*/false, cube, error, "cube_path")) return;
     // Validate up-front so a malformed cube fails here with a clear error, rather than
     // silently falling back to identity at apply time.
     std::vector<float> r, g, b;
@@ -1624,15 +1639,17 @@ static void FaldPropagate(int mon, bool isHDR) {
 void DoSetFaldParams(const JsonValue& p, JsonValue& result, std::string& error) {
     int mon; bool isHDR;
     if (!ParseMonitorMode(p, mon, isHDR, error)) return;
-    std::wstring path = Utf8ToWide(p.getStr("params_path"));
-    if (path.empty()) { error = "missing parameter: params_path"; return; }
-    DWORD attrs = GetFileAttributesW(path.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) { error = "params_path is not a file"; return; }
-    // A readable panel file must be a fit for this mode (FLD1/FLD2 = PQ = HDR; FLD3 word 40 = 1 = gamma = SDR
-    // under ACM). A file the peek cannot classify is accepted here and refused by the loader (logged once).
+    std::wstring rawPath = Utf8ToWide(p.getStr("params_path"));
+    std::wstring path;
+    if (!ipc_val::ValidateLocalDiskPath(rawPath, /*expectDir=*/false, path, error, "params_path")) return;
+    // Require a valid FALD panel file (FLD1..FLD4) whose transfer matches the requested mode.
     uint32_t transfer = 0;
     const bool known = FaldPanelFileTransfer(path, transfer);
-    if (known && !FaldTransferMatchesMode(transfer, isHDR)) {
+    if (!known) {
+        error = "params_path is not a valid FALD panel file";
+        return;
+    }
+    if (!FaldTransferMatchesMode(transfer, isHDR)) {
         error = std::string("panel file transfer ") + (transfer == FALD_TRANSFER_GAMMA ? "gamma (SDR fit)" : "pq (HDR fit)") +
                 " does not match mode " + (isHDR ? "HDR" : "SDR");   // DLC mock: identical text
         return;
@@ -1808,12 +1825,32 @@ void DoFaldStarfield(const JsonValue& p, JsonValue& result, std::string& error) 
     result.set("nb_hi", JNum((double)out.nbHi));
 }
 
-void DoFaldDump(const JsonValue& p, JsonValue& result, std::string& error) {
+void DoFaldDump(const JsonValue& p, std::shared_ptr<void> clientToken, JsonValue& result, std::string& error) {
     int mon; bool isHDR;
     if (!ParseMonitorMode(p, mon, isHDR, error)) return;
-    std::wstring dir = Utf8ToWide(p.getStr("dir"));
-    if (dir.empty()) { error = "missing parameter: dir"; return; }
-    if (GetFileAttributesW(dir.c_str()) == INVALID_FILE_ATTRIBUTES) { error = "dir does not exist"; return; }
+    std::wstring rawDir = Utf8ToWide(p.getStr("dir"));
+    std::wstring dir;
+    if (!ipc_val::ValidateLocalDiskPath(rawDir, /*expectDir=*/true, dir, error, "dir")) return;
+    if (!clientToken) { error = "client impersonation token unavailable"; return; }
+
+    if (g_dwmHookMode.load()) {
+        if (!RequestDwmHookFaldDump(mon, isHDR, dir, std::move(clientToken), error)) return;
+        result.set("monitor_mode", JStr(MonitorModeKey(mon, isHDR)));
+        result.set("dir", JStr(WideToUtf8(dir)));
+        result.set("note", JStr("written by the DWM hook on the next frame the FALD layer runs; look for fald_dump.txt"));
+        return;
+    }
+
+    bool faldEnabled = false;
+    {
+        std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+        if (mon < 0 || mon >= (int)g_gui.monitorSettings.size()) { error = "monitor index out of range"; return; }
+        const FaldSettings& fs = isHDR ? g_gui.monitorSettings[mon].hdrColorCorrection.fald
+                                       : g_gui.monitorSettings[mon].sdrColorCorrection.fald;
+        faldEnabled = fs.enabled && !fs.paramsPath.empty();
+    }
+    if (!faldEnabled) { error = "FALD layer is not enabled on this monitor/mode"; return; }
+
     bool found = false;
     {
         std::lock_guard<std::mutex> lk(g_monitorsMutex);
@@ -1827,6 +1864,8 @@ void DoFaldDump(const JsonValue& p, JsonValue& result, std::string& error) {
                 }
                 if (ctx.faldDumpRequested.load()) { error = "a fald dump is still pending for this monitor"; return; }
                 ctx.faldDumpDir = dir;                                            // written before the flag ...
+                ctx.faldDumpToken = std::move(clientToken);
+                ctx.faldDumpRequireToken = true;
                 ctx.faldDumpRequested.store(true, std::memory_order_release);     // ... which publishes it
                 ctx.redrawRequested.store(true);                                  // fire on a static desktop too
                 found = true; break;
@@ -1842,11 +1881,16 @@ void DoFaldDump(const JsonValue& p, JsonValue& result, std::string& error) {
 void DoSet3dlut(const JsonValue& p, JsonValue& result, std::string& error) {
     int mon; bool isHDR;
     if (!ParseMonitorMode(p, mon, isHDR, error)) return;
-    std::wstring cube = Utf8ToWide(p.getStr("cube_path"));
-    if (cube.empty()) { error = "missing parameter: cube_path"; return; }
-    if (GetFileAttributesW(cube.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        error = "cube_path does not exist";
-        return;
+    std::wstring rawCube = Utf8ToWide(p.getStr("cube_path"));
+    std::wstring cube;
+    if (!ipc_val::ValidateLocalDiskPath(rawCube, /*expectDir=*/false, cube, error, "cube_path")) return;
+    {
+        std::vector<float> lutData;
+        int lutSize = 0;
+        if (!LoadLUT(cube, lutData, lutSize)) {
+            error = "cube_path is not a valid 3D LUT (.cube or eeColor .txt)";
+            return;
+        }
     }
     {
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
@@ -2208,6 +2252,8 @@ std::string Dispatch(const std::string& request) {
                 auto call = std::make_shared<CalibGuiCall>();
                 call->method = method;
                 call->params = params;
+                if (method == "runtime.fald_dump" && t_clientPipe)
+                    call->clientToken = DuplicatePipeClientToken(t_clientPipe);
                 uint64_t id;
                 {
                     std::lock_guard<std::mutex> lk(g_guiCallsMutex);
@@ -2258,29 +2304,37 @@ std::string Dispatch(const std::string& request) {
 // ===========================================================================
 HANDLE g_serverThread = nullptr;
 
+bool FlagFileArmsCalibration() {
+    wchar_t path[MAX_PATH];
+    const DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return false;
+    std::wstring p(path, len);
+    const size_t slash = p.find_last_of(L"\\/");
+    const std::wstring dir = (slash != std::wstring::npos) ? p.substr(0, slash + 1) : L"";
+    const std::wstring flag = dir + L"DesktopLUT_Calibration.flag";
+    const DWORD attrs = GetFileAttributesW(flag.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+}
+
 bool ServerEnabled() {
-    // In-app toggle (Settings checkbox / tray) — the human's deliberate arming
-    // action. Persisted, so a checkbox left on re-arms at next launch.
+    // In-app toggle (Settings / tray) — deliberate per-session consent (never persisted across restarts).
     if (g_calibrationControlEnabled.load()) return true;
-    // Headless/dev/CI enable: env var or a flag file next to the exe.
-    // DESKTOPLUT_CALIBRATION=1 (or true/yes/on) arms; anything else — including a value too
-    // long for the buffer, which GetEnvironmentVariableW reports by NOT writing it — does not.
+#if defined(_DEBUG) || defined(DLUT_HOOK_TESTING)
+    // Dev/test-only env var arming (disabled in Release so an unelevated process cannot arm the pipe
+    // via HKCU\Environment for the next elevated launch).
     wchar_t env[8] = {0};
     DWORD n = GetEnvironmentVariableW(L"DESKTOPLUT_CALIBRATION", env, 8);
     if (n > 0 && n < 8) {
         if (wcscmp(env, L"1") == 0 || _wcsicmp(env, L"true") == 0 ||
             _wcsicmp(env, L"yes") == 0 || _wcsicmp(env, L"on") == 0) return true;
     }
-    wchar_t path[MAX_PATH];
-    if (GetModuleFileNameW(nullptr, path, MAX_PATH) == 0) return false;
-    std::wstring p(path);
-    size_t slash = p.find_last_of(L"\\/");
-    std::wstring dir = (slash != std::wstring::npos) ? p.substr(0, slash + 1) : L"";
-    std::wstring flag = dir + L"DesktopLUT_Calibration.flag";
-    return GetFileAttributesW(flag.c_str()) != INVALID_FILE_ATTRIBUTES;
+#endif
+    return FlagFileArmsCalibration();
 }
 
-// Build a protected DACL granting access to the current user + SYSTEM only.
+// Build a protected DACL granting least-privilege pipe client access to the current user (no WRITE_DAC,
+// WRITE_OWNER, or FILE_CREATE_PIPE_INSTANCE), full control to SYSTEM, and a Medium-integrity Mandatory Label
+// so Low-integrity/AppContainer tokens are blocked at the kernel boundary before connecting.
 PSECURITY_DESCRIPTOR BuildLocalUserSd() {
     HANDLE token = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return nullptr;
@@ -2294,7 +2348,8 @@ PSECURITY_DESCRIPTOR BuildLocalUserSd() {
     }
     CloseHandle(token);
     if (!sidStr) return nullptr;
-    std::wstring sddl = L"D:P(A;;GA;;;" + std::wstring(sidStr) + L")(A;;GA;;;SY)";
+    // 0x0012019B = FILE_READ_DATA|FILE_WRITE_DATA|FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES|FILE_READ_EA|FILE_WRITE_EA|READ_CONTROL|SYNCHRONIZE
+    std::wstring sddl = L"D:P(A;;0x0012019B;;;" + std::wstring(sidStr) + L")(A;;GA;;;SY)S:(ML;;NW;;;ME)";
     LocalFree(sidStr);
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr))
@@ -2429,31 +2484,37 @@ DWORD WINAPI ServerThreadProc(LPVOID) {
     if (!io.ov.hEvent) { LocalFree(sd); return 0; }
     DWORD lastCreateError = 0;
     bool keepServing = true;
+    // Keep one pipe handle alive across connections (DisconnectNamedPipe instead of CloseHandle per request)
+    // so there is never an inter-request gap where another process can squat the pipe name.
+    HANDLE pipe = INVALID_HANDLE_VALUE;
     while (keepServing && WaitForSingleObject(g_stopEvent, 0) != WAIT_OBJECT_0) {
-        // FILE_FLAG_FIRST_PIPE_INSTANCE: never serve under a name another process created first.
-        HANDLE pipe = CreateNamedPipeW(
-            g_pipeName.c_str(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1,                       // single instance — one client at a time
-            64 * 1024, 64 * 1024,
-            0,
-            &sa);
         if (pipe == INVALID_HANDLE_VALUE) {
-            const DWORD e = GetLastError();
-            if (e != lastCreateError) {   // once per distinct failure, not every 500 ms
-                std::cerr << "[Calibration IPC] CreateNamedPipe failed (error " << e
-                          << (e == ERROR_ACCESS_DENIED ? ", name already in use" : "") << "); retrying"
-                          << std::endl;
-                lastCreateError = e;
+            // FILE_FLAG_FIRST_PIPE_INSTANCE: never serve under a name another process created first.
+            pipe = CreateNamedPipeW(
+                g_pipeName.c_str(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,                       // single instance — one client at a time
+                64 * 1024, 64 * 1024,
+                0,
+                &sa);
+            if (pipe == INVALID_HANDLE_VALUE) {
+                const DWORD e = GetLastError();
+                if (e != lastCreateError) {   // once per distinct failure, not every 500 ms
+                    std::cerr << "[Calibration IPC] CreateNamedPipe failed (error " << e
+                              << (e == ERROR_ACCESS_DENIED ? ", name already in use" : "") << "); retrying"
+                              << std::endl;
+                    lastCreateError = e;
+                }
+                if (WaitForSingleObject(g_stopEvent, 500) == WAIT_OBJECT_0) break;
+                continue;
             }
-            if (WaitForSingleObject(g_stopEvent, 500) == WAIT_OBJECT_0) break;
-            continue;
+            lastCreateError = 0;
         }
-        lastCreateError = 0;
 
         OVERLAPPED& ov = io.Reset();
         bool connected = false;
+        bool fatalPipeErr = false;
         if (ConnectNamedPipe(pipe, &ov)) {
             connected = true;
         } else {
@@ -2462,11 +2523,21 @@ DWORD WINAPI ServerThreadProc(LPVOID) {
                 connected = true;
             } else if (e == ERROR_IO_PENDING) {
                 DWORD n = 0;
-                connected = (FinishOverlapped(pipe, ov, FALSE, INFINITE, n) == IoResult::Done);
+                const IoResult r = FinishOverlapped(pipe, ov, FALSE, INFINITE, n);
+                connected = (r == IoResult::Done);
+                fatalPipeErr = (r == IoResult::Failed);
+            } else {
+                fatalPipeErr = true;
             }
         }
         if (connected && WaitForSingleObject(g_stopEvent, 0) != WAIT_OBJECT_0)
             keepServing = HandleConnection(pipe, io, serverIdentity);
+        if (!DisconnectNamedPipe(pipe) || fatalPipeErr) {
+            CloseHandle(pipe);
+            pipe = INVALID_HANDLE_VALUE;
+        }
+    }
+    if (pipe != INVALID_HANDLE_VALUE) {
         DisconnectNamedPipe(pipe);
         CloseHandle(pipe);
     }
@@ -2485,6 +2556,26 @@ void AbortLiveEditsForShutdown() {
     if (act::GsEditActive()) act::EndGsEdit(true);
     // The interface's profile editor: cancelled (as on closing the window), the profile that ran goes back on.
     if (act::MhcEditActive()) act::EndMhcEdit(false);
+}
+
+bool IsCalibrationSessionActive() {
+    std::lock_guard<std::mutex> lk(g_calibMutex);
+    return g_calib.active;
+}
+
+bool IsCalibrationArmedByFlag() {
+    return FlagFileArmsCalibration();
+}
+
+void AbortCalibrationSession() {
+    JsonValue p = JObj();
+    p.set("restore_snapshot", JBool(true));
+    JsonValue res = JObj();
+    std::string err;
+    DoExitCalibration(p, res, err);
+    notify::Post(notify::Sev::Info, -1, L"calibration",
+                 L"Calibration session aborted; previous display settings restored.");
+    GuiNotifySettingsChanged(-1);
 }
 
 bool IsCalibrationOrLiveEditActive() {
@@ -2587,7 +2678,7 @@ LRESULT HandleCalibrationGuiCommand(WPARAM wParam, LPARAM /*lParam*/) {
         else if (m == "runtime.clear_3dlut") DoClear3dlut(params, result, error);
         else if (m == "runtime.set_fald_params") DoSetFaldParams(params, result, error);
         else if (m == "runtime.fald_debug") DoFaldDebug(params, result, error);
-        else if (m == "runtime.fald_dump") DoFaldDump(params, result, error);
+        else if (m == "runtime.fald_dump") DoFaldDump(params, call->clientToken, result, error);
         else if (m == "runtime.fald_temporal") DoFaldTemporal(params, result, error);
         else if (m == "runtime.fald_starfield") DoFaldStarfield(params, result, error);
         else if (m == "hook.set_routing") DoHookSetRouting(params, result, error);

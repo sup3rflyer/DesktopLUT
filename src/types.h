@@ -105,6 +105,7 @@ enum MhcReloadReason : unsigned { kMhcReloadPending = 0, kMhcReloadOverlayLoss =
 #define ID_TRAY_CALIBRATION 2006
 // 2007 was ID_TRAY_CLASSIC_UI ("Classic interface", removed with the classic window)
 #define ID_TRAY_FALD_VIEW   2008   // "End FALD view": shown only while a FALD view is on
+#define ID_TRAY_ABORT_CALIB 2009   // "Abort calibration & restore": shown while a calibration session is active
 
 // ============================================================================
 // Constants
@@ -644,6 +645,8 @@ struct MonitorContext {
     struct FaldResources* fald = nullptr;
     MovableAtomic<bool> faldDumpRequested{false};
     std::wstring faldDumpDir;
+    std::shared_ptr<void> faldDumpToken;   // pipe client impersonation token (CloseHandle deleter)
+    bool faldDumpRequireToken = false;     // true when armed over IPC: fail closed if impersonation fails
 
     // Overlay path: re-process the last captured desktop frame even though Desktop Duplication
     // reports no new frame. Set when a setting that changes the rendered output lands on the render

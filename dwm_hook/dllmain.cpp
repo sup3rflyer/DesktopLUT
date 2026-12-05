@@ -862,6 +862,16 @@ static void UpdateLocalTonemapFromShared() {
 			fp.hostPid = local.hostPid;   // live panel-file deliveries are named by it (hook_fald.h)
 			g_numLocalFald++;
 		}
+		// Authenticated host-triggered FALD dump (shared/dwm_hook_config.h faldDumpRequest).
+		static uint32_t s_lastFaldDumpGen = 0;
+		const uint32_t dumpGen = local.faldDumpRequest >> 8;
+		const uint32_t dumpIdx = local.faldDumpRequest & 0xFu;
+		if (dumpGen != 0 && dumpGen != s_lastFaldDumpGen) {
+			s_lastFaldDumpGen = dumpGen;
+			if (dumpIdx < numMons) {
+				FaldArmHookDump(local.monitors[dumpIdx].left, local.monitors[dumpIdx].top);
+			}
+		}
 	}
 
 	if (local.lutReloadFlag) {

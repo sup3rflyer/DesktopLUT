@@ -86,9 +86,16 @@ struct DwmHookSharedConfig {
     // preview. Taken from _reserved like the fields above: a host that predates it leaves 0 (no preview).
     uint32_t mhcPreviewGen;
 
-    uint32_t _reserved[2];           // Future expansion
+    // Authenticated host-triggered FALD dump request (replaces Release Temp file polling).
+    // Low 4 bits = monitors[] index (0..7), upper 24 bits (>> 8) = monotonic generation (0 = none).
+    // The DLL writes dumps strictly into its own hook\fald_dump\ folder, never an arbitrary path.
+    uint32_t faldDumpRequest;
+
+    uint32_t _reserved[1];           // Future expansion
 };
 static_assert(sizeof(DwmHookSharedConfig) == 464, "DwmHookSharedConfig must be 464 bytes");
+static_assert(offsetof(DwmHookSharedConfig, faldDumpRequest) == 464 - 2 * sizeof(uint32_t),
+              "faldDumpRequest must sit where _reserved[0] was");
 static_assert(offsetof(DwmHookSharedConfig, mhcPreviewGen) == 464 - 3 * sizeof(uint32_t),
               "mhcPreviewGen must sit where _reserved[0] was");
 static_assert(offsetof(DwmHookSharedConfig, hdrDitherOff) == 464 - 5 * sizeof(uint32_t),

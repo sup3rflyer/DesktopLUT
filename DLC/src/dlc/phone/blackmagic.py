@@ -69,7 +69,11 @@ class RestApi:
                                      headers={"Content-Type": "application/json"} if data else {})
         try:
             with urllib.request.urlopen(req, timeout=self.timeout, context=self._ctx) as r:
-                raw = r.read().decode()
+                max_bytes = 4 * 1024 * 1024
+                raw_bytes = r.read(max_bytes + 1)
+                if len(raw_bytes) > max_bytes:
+                    raise BackendError(f"Blackmagic REST response exceeded {max_bytes} bytes on {path}")
+                raw = raw_bytes.decode()
                 return r.status, (json.loads(raw) if raw.strip() else None)
         except urllib.error.HTTPError as e:
             return e.code, None

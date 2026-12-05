@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <memory>
 #include "../shared/dwm_hook_config.h"
 
 struct DwmHookMonitorLUT {
@@ -82,6 +83,11 @@ bool CreateDwmHookSharedMemory();
 
 // Update shared memory with current tonemap params. Called on GUI changes and WM_DISPLAYCHANGE.
 void UpdateDwmHookSharedConfig();
+
+// Trigger a one-shot authenticated FALD field dump inside DwmHook.dll for monitor `monIdx` (in hook\fald_dump\)
+// and copy the resulting files into `destDir` under `clientToken` impersonation.
+bool RequestDwmHookFaldDump(int monIdx, bool isHDR, const std::wstring& destDir,
+                            std::shared_ptr<void> clientToken, std::string& error);
 
 // Close shared memory mapping. Called on uninject/stop.
 void CloseDwmHookSharedMemory();

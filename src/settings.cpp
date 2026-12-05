@@ -1235,7 +1235,8 @@ void SaveSettings() {
         IniWriteString(L"General", L"FrameBufferIdleMs", buf, iniPath.c_str());
     }
     WritePrivateProfileBool(L"General", L"DwmHookMode", g_dwmHookMode.load(), iniPath.c_str());
-    WritePrivateProfileBool(L"General", L"CalibrationControl", g_calibrationControlEnabled.load(), iniPath.c_str());
+    // CalibrationControl is intentionally per-session (never persisted armed across restarts).
+    WritePrivateProfileBool(L"General", L"CalibrationControl", false, iniPath.c_str());
     // One line in the INI: a raw line break in the value would end it there (the rest of the list lost).
     IniWriteString(L"General", L"GammaWhitelist", NormalizeWhitelistRaw(g_gammaWhitelistRaw).c_str(), iniPath.c_str());
     WritePrivateProfileBool(L"General", L"VRRWhitelistEnabled", g_vrrWhitelistEnabled.load(), iniPath.c_str());
@@ -1332,7 +1333,8 @@ bool LoadSettings() {
     g_framePacerLogEnabled.store(GetPrivateProfileBool(L"General", L"FramePacerLog", false, iniPath.c_str()));
     g_frameBufferIdleMs.store((int)GetPrivateProfileIntW(L"General", L"FrameBufferIdleMs", 3000, iniPath.c_str()));
     g_dwmHookMode.store(GetPrivateProfileBool(L"General", L"DwmHookMode", DefaultDwmHookMode(), iniPath.c_str()));
-    g_calibrationControlEnabled.store(GetPrivateProfileBool(L"General", L"CalibrationControl", false, iniPath.c_str()));
+    // CalibrationControl is per-session: always start disarmed (ignoring stale CalibrationControl=1 in older INIs).
+    g_calibrationControlEnabled.store(false);
 
     // Load gamma whitelist (expanding buffer to avoid truncation)
     g_gammaWhitelistRaw = ReadLongINIString(L"General", L"GammaWhitelist", iniPath.c_str());

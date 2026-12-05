@@ -8,6 +8,7 @@
 #include "globals.h"
 #include "gui.h"
 #include "ipc_client_check.h"
+#include "ipc_validate.h"
 
 #include <windows.h>
 #include <atomic>
@@ -391,4 +392,31 @@ TEST_CASE("Calibration pipe client check: enforced on the real pipe") {
     SUBCASE("our own token is served") {
         CHECK(Contains(RoundTrip(R"({"method":"no.such.method"})"), "unknown method"));
     }
+}
+
+TEST_CASE("IPC path validation rejects UNC, device paths, NULs, and type mismatches") {
+    std::wstring canon;
+    std::string err;
+
+    CHECK_FALSE(ipc_val::ValidateLocalDiskPath(L"", false, canon, err, "cube_path"));
+    CHECK_FALSE(ipc_val::ValidateLocalDiskPath(L"\\\\attacker\\share\\lut.cube", false, canon, err, "cube_path"));
+    CHECK_FALSE(ipc_val::ValidateLocalDiskPath(L"\\\\.\\pipe\\DesktopLUT.Calibration", false, canon, err, "cube_path"));
+    CHECK_FALSE(ipc_val::ValidateLocalDiskPath(L"\\\\?\\C:\\Windows\\win.ini", false, canon, err, "cube_path"));
+
+    std::wstring withNul = L"C:\\Windows\\win.ini";
+    withNul.push_back(L'\0');
+    withNul += L".cube";
+    CHECK_FALSE(ipc_val::ValidateLocalDiskPath(withNul, false, canon, err, "cube_path"));
+
+    // Real local temp directory + regular file
+    wchar_t tmpDir[MAX_PATH]{};
+    REQUIRE(GetTempPathW(MAX_PATH, tmpDir) > 0);
+    CHECK(ipc_val::ValidateLocalDiskPath(tmpDir, true, canon, err, "dir"));
+    CHECK_FALSE(ipc_val::ValidateLocalDiskPath(tmpDir, false, canon, err, "cube_path"));
+
+    wchar_t tmpFile[MAX_PATH]{};
+    REQUIRE(GetTempFileNameW(tmpDir, L"dlv", 0, tmpFile) != 0);
+    CHECK(ipc_val::ValidateLocalDiskPath(tmpFile, false, canon, err, "cube_path"));
+    CHECK_FALSE(ipc_val::ValidateLocalDiskPath(tmpFile, true, canon, err, "dir"));
+    DeleteFileW(tmpFile);
 }

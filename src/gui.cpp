@@ -830,6 +830,10 @@ void ShowTrayMenu(HWND hwnd) {
         AppendMenu(hMenu, MF_STRING, ID_TRAY_FALD_VIEW, L"End FALD view");
         AppendMenu(hMenu, MF_SEPARATOR, 0, nullptr);
     }
+    if (IsCalibrationSessionActive()) {
+        AppendMenu(hMenu, MF_STRING, ID_TRAY_ABORT_CALIB, L"Abort calibration & restore");
+        AppendMenu(hMenu, MF_SEPARATOR, 0, nullptr);
+    }
     AppendMenu(hMenu, MF_STRING, ID_TRAY_SHOW, L"Show");
     AppendMenu(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenu(hMenu, act::LiveLayersSuspended() ? (MF_STRING | MF_CHECKED) : MF_STRING, ID_TRAY_SUSPEND,
@@ -1701,6 +1705,9 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         switch (LOWORD(wParam)) {
         case ID_TRAY_FALD_VIEW:
             act::ClearFaldViews();
+            return 0;
+        case ID_TRAY_ABORT_CALIB:
+            AbortCalibrationSession();
             return 0;
         case ID_TRAY_SHOW:
             ShowActiveUi(true);

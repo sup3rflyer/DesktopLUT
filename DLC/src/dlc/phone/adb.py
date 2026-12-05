@@ -8,6 +8,7 @@ Everything here is a subprocess call with an argument *list* (never a shell stri
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import time
@@ -74,7 +75,7 @@ class Adb:
         return ""
 
     def free_gb(self, path: str = "/sdcard") -> float:
-        row = self.shell(f"df -k {path}").splitlines()[-1].split()
+        row = self.shell(f"df -k {shlex.quote(path)}").splitlines()[-1].split()
         return int(row[3]) / 2**20
 
     def battery_pct(self) -> int | None:
@@ -119,7 +120,7 @@ class Adb:
         return bool(focus) and not any(g in focus for g in guards)
 
     def key(self, name: str) -> None:
-        self.shell(f"input keyevent {name}")
+        self.shell(f"input keyevent {shlex.quote(name)}")
 
     def tap(self, x: int, y: int) -> None:
         self.shell(f"input tap {int(x)} {int(y)}")
@@ -128,13 +129,13 @@ class Adb:
         self.shell(f"input swipe {int(x0)} {int(y0)} {int(x1)} {int(y1)} {int(ms)}")
 
     def text(self, s: str) -> None:
-        self.shell("input text " + s.replace(" ", "%s"))
+        self.shell("input text " + shlex.quote(s.replace(" ", "%s")))
 
     def launch(self, package: str) -> None:
-        self.shell(f"monkey -p {package} -c android.intent.category.LAUNCHER 1")
+        self.shell(f"monkey -p {shlex.quote(package)} -c android.intent.category.LAUNCHER 1")
 
     def force_stop(self, package: str) -> None:
-        self.shell(f"am force-stop {package}")
+        self.shell(f"am force-stop {shlex.quote(package)}")
 
     # -- files ------------------------------------------------------------------------------------------
     def screencap(self) -> bytes:
@@ -152,11 +153,11 @@ class Adb:
         self.run("push", str(local), remote, timeout=900.0)
 
     def rm(self, remote: str) -> None:
-        self.shell(f"rm -f '{remote}'")
+        self.shell(f"rm -f -- {shlex.quote(remote)}")
 
     def stat_dir(self, remote_dir: str) -> dict[str, tuple[int, int]]:
         """``{name: (size_bytes, mtime_epoch)}`` for every regular file in a phone directory (one adb call)."""
-        out = self.shell(f"cd '{remote_dir}' 2>/dev/null && stat -c '%s %Y %n' * 2>/dev/null", check=False)
+        out = self.shell(f"cd -- {shlex.quote(remote_dir)} 2>/dev/null && stat -c '%s %Y %n' -- * 2>/dev/null", check=False)
         res: dict[str, tuple[int, int]] = {}
         for ln in out.splitlines():
             parts = ln.split(" ", 2)
@@ -166,7 +167,8 @@ class Adb:
 
     def media_scan(self, remote: str) -> None:
         self.shell(
-            "content call --method scan_file --uri content://media/external/file --arg '%s'" % remote, check=False)
+            f"content call --method scan_file --uri content://media/external/file --arg {shlex.quote(remote)}",
+            check=False)
 
     # -- time -------------------------------------------------------------------------------------------
     def clock_offset(self, samples: int = 7) -> tuple[float, float]:

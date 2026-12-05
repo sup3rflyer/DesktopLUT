@@ -300,11 +300,20 @@ class PhoneRig:
         assert rec.capture is not None
         return rec.capture
 
+    def _safe_out_path(self, label: str, suffix: str) -> Path:
+        if not label or label in (".", "..") or any(ch in label for ch in ("/", "\\", ":", "\x00")) or ".." in label:
+            raise ValueError(f"invalid capture label (must be a plain filename stem): {label!r}")
+        base = self.out_dir.resolve()
+        target = (base / f"{label}{suffix}").resolve()
+        if not target.is_relative_to(base) or target.parent != base:
+            raise ValueError(f"capture label escapes output directory: {label!r}")
+        return target
+
     def _finish(self, label: str, b: CameraBackend, name: str, rec: Recording, expect: dict, pre: dict, offset: float,
                 unc: float, t_stop: float, delete_remote: bool, err: BaseException | None,
                 at_stop: tuple[dict, list[str], list[str]] | None = None) -> Capture:
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        local = self.out_dir / f"{label}{Path(name).suffix}"
+        local = self._safe_out_path(label, Path(name).suffix)
         remote = f"{b.media_dir}/{name}"
         self.adb.pull(remote, local)
         problems: list[str] = []
@@ -330,7 +339,7 @@ class PhoneRig:
         if changed_during:
             warnings.append(f"{len(changed_during)} camera setting(s) changed during the clip (start -> stop), "
                             "requested exposure excluded: " + evmod.describe(changed_during))
-        manifest = self.out_dir / f"{label}.json"
+        manifest = self._safe_out_path(label, ".json")
         captured_at = time.strftime("%Y-%m-%dT%H:%M:%S")
         manifest.write_text(json.dumps(dict(
             label=label, backend=b.describe(), remote=remote, local=str(local),

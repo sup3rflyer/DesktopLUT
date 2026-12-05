@@ -2156,7 +2156,27 @@ static void ComputeFlatResponse(FaldMonitor* m) {
 // A dump costs a staging copy, a Map (which stalls the GPU) and a file write. Per frame in DWM's
 // present path that is the stall recorded in HANDOFF_HAGS_FLIPQUEUE_2026-09-06.md, so it is armed
 // once by a trigger file, consumed by the next run, and disarmed immediately.
+static SRWLOCK g_dumpLock = SRWLOCK_INIT;
 static std::wstring g_dumpDir;        // non-empty = the next run dumps, then clears it
+static bool g_dumpFilterPos = false;  // true when armed for a specific monitor (left, top)
+static int g_dumpLeft = 0, g_dumpTop = 0;
+
+void FaldArmHookDump(int left, int top) {
+    char baseA[MAX_PATH] = {};
+    if (!DwmHookWritePathA("fald_dump", baseA, sizeof(baseA)) || baseA[0] == '\0') return;
+    CreateDirectoryA(baseA, nullptr);
+    wchar_t dirW[MAX_PATH] = {};
+    if (MultiByteToWideChar(CP_ACP, 0, baseA, -1, dirW, MAX_PATH) == 0) return;
+    std::wstring dir = dirW;
+    if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
+    AcquireSRWLockExclusive(&g_dumpLock);
+    g_dumpDir = std::move(dir);
+    g_dumpFilterPos = true;
+    g_dumpLeft = left;
+    g_dumpTop = top;
+    ReleaseSRWLockExclusive(&g_dumpLock);
+    LogF("FALD: authenticated host dump armed for mon(%d,%d) -> %s", left, top, baseA);
+}
 
 #if defined(_DEBUG) || defined(DLUT_HOOK_TESTING)
 static const char* FaldDumpTriggerPath() {
@@ -2548,8 +2568,16 @@ bool FaldRun(FaldMonitor* m, ID3D11RenderTargetView* dstRTV, bool newContent, un
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&t0);
 
-    const std::wstring dumpDir = g_dumpDir;
-    g_dumpDir.clear();                       // one frame only, whatever happens below
+    std::wstring dumpDir;
+    {
+        AcquireSRWLockExclusive(&g_dumpLock);
+        if (!g_dumpDir.empty() && (!g_dumpFilterPos || (m->left == g_dumpLeft && m->top == g_dumpTop))) {
+            dumpDir = std::move(g_dumpDir);
+            g_dumpDir.clear();
+            g_dumpFilterPos = false;
+        }
+        ReleaseSRWLockExclusive(&g_dumpLock);
+    }
 
     ResolveFeatures(m);                      // starfield and the core on or off for THIS frame
 

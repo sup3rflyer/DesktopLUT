@@ -172,6 +172,10 @@ double FaldLastRunMicros(const FaldMonitor* m);
 // development act, and the trigger file names the output directory.
 void FaldPollDumpRequest();
 
+// Authenticated host-triggered FALD dump: arms the next run on the display at (left, top) to write
+// its fields into the DLL's own hook\fald_dump\ directory (never an arbitrary path).
+void FaldArmHookDump(int left, int top);
+
 void FaldReleaseAll();
 
 #ifdef DLUT_HOOK_TESTING

@@ -1905,6 +1905,131 @@ bool CreateDwmHookSharedMemory()
     return true;
 }
 
+static std::atomic<uint32_t> g_hookFaldDumpReq{ 0 };
+static std::atomic<bool> g_hookFaldDumpInFlight{ false };
+
+bool RequestDwmHookFaldDump(int monIdx, bool isHDR, const std::wstring& destDir,
+                            std::shared_ptr<void> clientToken, std::string& error)
+{
+    if (!IsDwmHookActive()) { error = "DWM hook is not active"; return false; }
+    if (!clientToken) { error = "client impersonation token unavailable"; return false; }
+
+    int targetLeft = 0, targetTop = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+        if (monIdx < 0 || monIdx >= (int)g_gui.monitors.size() || monIdx >= (int)g_gui.monitorSettings.size()) {
+            error = "monitor index out of range";
+            return false;
+        }
+        const FaldSettings& fs = isHDR ? g_gui.monitorSettings[monIdx].hdrColorCorrection.fald
+                                       : g_gui.monitorSettings[monIdx].sdrColorCorrection.fald;
+        if (!fs.enabled || fs.paramsPath.empty()) {
+            error = "FALD layer is not enabled on this monitor/mode";
+            return false;
+        }
+        MONITORINFO info = { sizeof(info) };
+        if (!GetMonitorInfoW(g_gui.monitors[monIdx], &info)) {
+            error = "could not read monitor position";
+            return false;
+        }
+        targetLeft = info.rcMonitor.left;
+        targetTop = info.rcMonitor.top;
+    }
+
+    uint32_t dxgiIdx = MAX_DWM_HOOK_MONITORS;
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
+        const auto& mons = EnumerateDxgiMonitors();
+        for (uint32_t i = 0; i < mons.size() && i < MAX_DWM_HOOK_MONITORS; i++) {
+            if (mons[i].left == targetLeft && mons[i].top == targetTop) {
+                if (mons[i].hdr != isHDR) {
+                    error = std::string("monitor is in ") + (mons[i].hdr ? "HDR" : "SDR") + ", not " + (isHDR ? "HDR" : "SDR");
+                    return false;
+                }
+                dxgiIdx = i;
+                break;
+            }
+        }
+    }
+    if (dxgiIdx >= MAX_DWM_HOOK_MONITORS) { error = "monitor not found in DWM hook topology"; return false; }
+
+    bool expected = false;
+    if (!g_hookFaldDumpInFlight.compare_exchange_strong(expected, true)) {
+        error = "a hook FALD dump is already in progress";
+        return false;
+    }
+
+    // Clear stale dump files in %ProgramData%\DesktopLUT\hook\fald_dump\ before arming.
+    const HookFolderLayout layout = HookFolderLayoutUnder(ProgramDataFolder());
+    if (layout.hook.empty()) {
+        g_hookFaldDumpInFlight.store(false);
+        error = "hook folder unavailable";
+        return false;
+    }
+    HookDir hookWriteDir;
+    if (OpenPlainDirectory(layout.hook, hookWriteDir) == 0) {
+        DeleteChildAt(hookWriteDir.get(), L"fald_dump");
+    }
+    const std::wstring hookDumpDir = layout.InHook(L"fald_dump");
+
+    // Publish authenticated dump request over shared config and wake recomposition.
+    const uint32_t prevGen = g_hookFaldDumpReq.load(std::memory_order_relaxed) >> 8;
+    const uint32_t nextGen = ((prevGen + 1u) & 0xFFFFFFu) ? ((prevGen + 1u) & 0xFFFFFFu) : 1u;
+    g_hookFaldDumpReq.store((nextGen << 8) | (dxgiIdx & 0xFu), std::memory_order_release);
+    UpdateDwmHookSharedConfig();
+    if (g_gui.hwndMain) PostMessageW(g_gui.hwndMain, WM_FALD_RECOMPOSE, 0, 0);
+
+    // Copy dumped files from hook\fald_dump\ into destDir under the pipe client's token (never elevated write!).
+    std::wstring dst = destDir;
+    if (!dst.empty() && dst.back() != L'\\' && dst.back() != L'/') dst += L'\\';
+    const std::wstring writeRoot = layout.hook;
+    std::thread([hookDumpDir, dst, tok = std::move(clientToken), writeRoot]() {
+        struct ReleaseGuard { ~ReleaseGuard() { g_hookFaldDumpInFlight.store(false); } } releaseGuard;
+        const std::wstring sentinel = hookDumpDir + L"\\fald_dump.txt";
+        const ULONGLONG deadline = GetTickCount64() + 5000;
+        bool ready = false;
+        while (GetTickCount64() < deadline) {
+            if (GetFileAttributesW(sentinel.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                Sleep(50);   // let fald_out finish right after fald_dump.txt
+                ready = true;
+                break;
+            }
+            Sleep(25);
+        }
+        if (ready) {
+            WIN32_FIND_DATAW fd{};
+            HANDLE hFind = FindFirstFileW((hookDumpDir + L"\\*").c_str(), &fd);
+            if (hFind != INVALID_HANDLE_VALUE) {
+                do {
+                    if (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+                    std::vector<char> bytes;
+                    if (!ReadWholeFile(hookDumpDir + L"\\" + fd.cFileName, bytes, nullptr, 128ull * 1024 * 1024)) continue;
+                    if (SetThreadToken(nullptr, tok.get())) {
+                        HANDLE out = CreateFileW((dst + fd.cFileName).c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+                        if (out != INVALID_HANDLE_VALUE) {
+                            BY_HANDLE_FILE_INFORMATION fi{};
+                            if (GetFileInformationByHandle(out, &fi) &&
+                                !(fi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+                                SetFilePointer(out, 0, nullptr, FILE_BEGIN);
+                                SetEndOfFile(out);
+                                DWORD wrote = 0;
+                                WriteFile(out, bytes.data(), (DWORD)bytes.size(), &wrote, nullptr);
+                            }
+                            CloseHandle(out);
+                        }
+                        RevertToSelf();
+                    }
+                } while (FindNextFileW(hFind, &fd));
+                FindClose(hFind);
+            }
+        }
+        HookDir hd;
+        if (OpenPlainDirectory(writeRoot, hd) == 0) DeleteChildAt(hd.get(), L"fald_dump");
+    }).detach();
+    return true;
+}
+
 void UpdateDwmHookSharedConfig()
 {
     std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
@@ -1923,6 +2048,7 @@ void UpdateDwmHookSharedConfig()
     cfg.beaconSize = DWM_HOOK_BEACON_SIZE;
     cfg.hdrDitherOff = g_hdrDither.load() ? 0u : 1u;
     cfg.mhcPreviewGen = g_mhcPreviewPtr ? g_mhcPreviewPublished.load() : 0u;
+    cfg.faldDumpRequest = g_hookFaldDumpReq.load(std::memory_order_acquire);
 
     // Use cached DXGI monitor info (refreshed on inject and WM_DISPLAYCHANGE)
     const auto& mons = EnumerateDxgiMonitors();
