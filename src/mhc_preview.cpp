@@ -226,6 +226,7 @@ void ComposeMhcPreviewBase(const MhcPreviewSession& s, const GrayscaleSettings& 
         SetMhcBaseParams(base, p);
         MHCSettings forPeak;
         forPeak.baseGrayscale = base;
+        if (s.hdr) forPeak.panelPeakNits = s.params.peakNits;
         p.peakNits = MhcProfileMetadataPeakNits(forPeak, s.hdr);
         ComputeMhcScanoutBaseLuts(p, b);
     }
@@ -282,6 +283,10 @@ void ComputeMhcPreviewMatrix(const MHCSettings& work, bool hdr, MhcScanout& inou
 
 bool UpdateMhcPreviewProfile(MhcPreviewSession& s, const MHCSettings& work, bool matrixOnly) {
     if (!s.active) return false;
+    // HDR refresh trim depends on the matrix's neutral row sum (ApplyRefreshTrim), so a matrix
+    // change while trim is active must recompute the full scanout LUTs as well.
+    if (matrixOnly && s.hdr && MhcBakesRefreshTrim(work, true, ProfileEditPerm(work, true)))
+        matrixOnly = false;
     if (matrixOnly && s.shownValid) {
         ComputeMhcPreviewMatrix(work, s.hdr, s.shown);
     } else {

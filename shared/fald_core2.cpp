@@ -323,17 +323,22 @@ bool FaldCore2Ensure(FaldCore2* c, ID3D11Device* dev, unsigned int cols, unsigne
            && MakeTex(dev, cols * sub, rows * sub, DXGI_FORMAT_R32_FLOAT, c->nodeD[0], b, 4)
            && MakeTex(dev, cols * sub, rows * sub, DXGI_FORMAT_R32_FLOAT, c->nodeD[1], b, 4);
     if (ok && slices > 1) {               // the zone sweeps' node-peak partials: [ZonePartIndex(zone, slice)][sub * sub] uints
-        const unsigned int n = cols * rows * slices * sub * sub;
-        D3D11_BUFFER_DESC bd = {};
-        bd.ByteWidth = n * 4u; bd.Usage = D3D11_USAGE_DEFAULT;
-        bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS; bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED; bd.StructureByteStride = 4;
-        ok = SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &c->nodePartBuf));
-        if (ok) {
-            D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
-            ud.Format = DXGI_FORMAT_UNKNOWN; ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER; ud.Buffer.NumElements = n;
-            ok = SUCCEEDED(dev->CreateUnorderedAccessView(c->nodePartBuf, &ud, &c->nodePartUAV));
+        const unsigned long long n64 = (unsigned long long)cols * rows * slices * sub * sub;
+        if (n64 == 0 || n64 > 0x3FFFFFFFull) {
+            ok = false;
+        } else {
+            const unsigned int n = (unsigned int)n64;
+            D3D11_BUFFER_DESC bd = {};
+            bd.ByteWidth = n * 4u; bd.Usage = D3D11_USAGE_DEFAULT;
+            bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS; bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED; bd.StructureByteStride = 4;
+            ok = SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &c->nodePartBuf));
+            if (ok) {
+                D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+                ud.Format = DXGI_FORMAT_UNKNOWN; ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER; ud.Buffer.NumElements = n;
+                ok = SUCCEEDED(dev->CreateUnorderedAccessView(c->nodePartBuf, &ud, &c->nodePartUAV));
+            }
+            b += n64 * 4u;
         }
-        b += (unsigned long long)n * 4u;
     }
     if (ok) {
         D3D11_BUFFER_DESC cd = {};

@@ -223,7 +223,8 @@ void ReconcileWindowsToneMap(const char* why, bool reapply) {
         if (!e.want && !st.sent) continue;      // this display was never told anything (or was given back already)
         DXGI_OUTPUT_DESC1 desc;
         if (!InHdr(e.hmon, desc)) {
-            st.sentNits = 0.0f;   // leaving HDR drops it: the next HDR session gets it again
+            st.sent = false;      // leaving HDR drops Windows' override: reset both fields
+            st.sentNits = 0.0f;
             continue;
         }
         const EdidValues edid = EdidFor(di);
@@ -275,12 +276,11 @@ void ReconcileWindowsToneMap(const char* why, bool reapply) {
             notify::PostCondition(notify::Sev::Warning, -1, L"mhc", kToneMapKey, L"Windows tone map could not be applied",
                                   L"Windows may still report the panel's peak; retrying");
         }
-    } else if (!wait) {
+    } else if (!wait && !inBackoff) {
         if (g_failures > 0 && changed) std::cout << "[Windows tone map] applied after a retry" << std::endl;
         // A pass that really tried and had nothing failing: the warning is over. NOT a pass inside the retry backoff,
-        // which skips the work (it reaches this branch too, and the fault may still stand). Not gated on g_warned:
-        // a backoff pass has already cleared that flag below; a Resolve with nothing to end is one cheap ring walk.
-        if (!inBackoff) notify::Resolve(-1, L"mhc", kToneMapKey);
+        // which skips the work (it reaches this branch too, and the fault may still stand).
+        notify::Resolve(-1, L"mhc", kToneMapKey);
         g_failures = 0;
         g_retryNotBefore = 0;
         g_warned = false;

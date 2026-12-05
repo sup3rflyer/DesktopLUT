@@ -34,6 +34,7 @@ static const float PQ_c3 = 18.6875f;
 
 // PQ EOTF: PQ signal (0-1) -> linear light (0-1 normalized to 10000 nits)
 float PqEOTF(float pq) {
+    if (!std::isfinite(pq)) return 0.0f;
     float Vm = powf((std::max)(pq, 1e-10f), 1.0f / PQ_m2);
     float t = (std::max)(Vm - PQ_c1, 0.0f) / (std::max)(PQ_c2 - PQ_c3 * Vm, 1e-10f);
     return powf(t, 1.0f / PQ_m1);
@@ -41,6 +42,7 @@ float PqEOTF(float pq) {
 
 // PQ OETF: linear light (0-1 normalized to 10000 nits) -> PQ signal (0-1)
 float PqOETF(float L) {
+    if (!std::isfinite(L)) return 0.0f;
     float Y = (std::max)(L, 1e-10f);
     float Ym = powf(Y, PQ_m1);
     return powf((PQ_c1 + PQ_c2 * Ym) / (1.0f + PQ_c3 * Ym), PQ_m2);
@@ -279,6 +281,7 @@ void GenerateMHC2LUT_FromTRC_SDR(const std::vector<float>& trc, float* outLUT, i
 // Pipeline: pqIn → PqEOTF (target linear) → InvertTRC → pqOut
 // For a perfect PQ display: TRC(s) = PqEOTF(s)*10000/peak, so InvertTRC(target) = pqIn → identity.
 void GenerateMHC2LUT_FromTRC_HDR(const std::vector<float>& trc, float* outLUT, int lutSize, float peakNits) {
+    if (!std::isfinite(peakNits) || peakNits <= 0.0f) peakNits = 1000.0f;
     for (int j = 0; j < lutSize; j++) {
         float pqIn = (float)j / (float)(lutSize - 1);
         float targetLinear = PqEOTF(pqIn) * 10000.0f / peakNits;

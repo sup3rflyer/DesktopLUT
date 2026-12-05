@@ -1645,7 +1645,7 @@ def phase_export(s: Session, result: StageResult) -> None:
     # choose_scale rendered the fit on (they differ whenever the frame has no integer-cell canvas)
     geo = s.st["fald"].get("geometry") or {}
     frame = (int(geo["width"]), int(geo["height"])) if geo.get("width") and geo.get("height") else None
-    info = export_panel_params(FaldModel(params), bin_path, frame=frame)
+    info = export_panel_params(FaldModel(params), bin_path, frame=frame, require_runtime_compat=True)
     if info["lattice"]["fractional"]:
         fw, fh = info["lattice"]["frame_px"]
         result.note(f"fractional zone pitch: the panel file carries the {fw}x{fh}-px lattice extent (word 31) — "

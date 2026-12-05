@@ -147,6 +147,7 @@ struct FaldResources : FaldTemporalState {   // the temporal bookkeeping fields:
     bool stateComplete = false;            // the previous run left every texture of a complete run (FaldChangeInputs)
     bool fieldsStand = false;              // a full or partial run's textures stand for this panel / size: a held run (the
                                            // rate-cap governor's) corrects the new frame with them; false after a build, idle
+    bool heldPending = false;              // last run was held back by the rate-cap governor: static desktops need a deferred full run
     unsigned long long heldRuns = 0;       // the runs that kept the fields (the governor's cap; the log, the tests)
     unsigned long long lastSettingsKey = 0, lastFrameKey = 0;   // of the previous run
     uint32_t lastTrueMap = 0xFFFFFFFFu, lastEstMap = 0xFFFFFFFFu;   // the maps (FaldDriveMap) its kernels read: a run whose

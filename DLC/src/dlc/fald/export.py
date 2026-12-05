@@ -234,7 +234,8 @@ def lattice_fit(width: int, height: int, cols: int, rows: int) -> dict:
     return rec
 
 
-def export_panel_params(model: FaldModel, path: Path, gain_clip=(0.25, 4.0), frame: Optional[tuple[int, int]] = None) -> dict:
+def export_panel_params(model: FaldModel, path: Path, gain_clip=(0.25, 4.0), frame: Optional[tuple[int, int]] = None,
+                        require_runtime_compat: bool = False) -> dict:
     """Write the panel file for ``model``. ``frame`` = the monitor's resolution (width, height) the file is for; default =
     the model canvas (``p.width``, ``p.height``) — the frame itself whenever :func:`dlc.fald.profile.choose_scale` could
     render it exactly. The lattice is ``frame`` (:func:`header_lattice_words`: whole-pixel cells, or the extent of a
@@ -259,6 +260,9 @@ def export_panel_params(model: FaldModel, path: Path, gain_clip=(0.25, 4.0), fra
     v2 = p.tmin_rgb is not None
     v3 = p.transfer == "gamma"                       # an SDR/ACM fit always carries its transfer (FLD3)
     v5 = p.stat_kind == "ctxpow"                     # the P10 context statistic: FLD5 (the FLD4 layout + words 42-46)
+    if v5 and require_runtime_compat:
+        raise ValueError("stat_kind='ctxpow' (FLD5) is experimental and not supported by the DesktopLUT C++ runtime "
+                         "(FLD1-FLD4 only); pass allow_experimental_fld5 / require_runtime_compat=False for offline studies")
     v4 = len(p.boost_lut) > 0 or v5                  # a fit with a black-frame LED boost LUT: FLD4 (the long header + the block)
     if v3 and not (1.0 <= float(p.sdr_gamma) <= 4.0):
         raise ValueError(f"sdr_gamma {p.sdr_gamma!r} outside the loader's 1..4 gate")
@@ -314,9 +318,12 @@ def main(argv=None):
     ap.add_argument("out_bin", type=Path)
     ap.add_argument("--gain-min", type=float, default=0.25)
     ap.add_argument("--gain-max", type=float, default=4.0)
+    ap.add_argument("--allow-experimental-fld5", action="store_true",
+                    help="Allow exporting experimental FLD5 (ctxpow) files not supported by DesktopLUT C++ runtime")
     a = ap.parse_args(argv)
     model = FaldModel(load_fitted_params(a.fit_json))
-    info = export_panel_params(model, a.out_bin, (a.gain_min, a.gain_max))
+    info = export_panel_params(model, a.out_bin, (a.gain_min, a.gain_max),
+                               require_runtime_compat=not a.allow_experimental_fld5)
     print(json.dumps({k: (list(v) if isinstance(v, tuple) else v) for k, v in info.items()}, indent=1, default=str))
 
 

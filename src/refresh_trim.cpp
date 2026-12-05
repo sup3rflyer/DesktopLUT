@@ -35,7 +35,7 @@ void Fnv(uint64_t& h, const void* data, size_t n) {
     for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; }
 }
 
-void FnvDouble(uint64_t& h, double v) { Fnv(h, &v, sizeof(v)); }
+void FnvDouble(uint64_t& h, double v) { if (v == 0.0) v = 0.0; Fnv(h, &v, sizeof(v)); }
 
 std::string Upper(std::string s) {
     for (char& c : s) c = (char)toupper((unsigned char)c);
@@ -580,12 +580,11 @@ void ReconcileRefreshTrim(const char* why) {
             notify::PostCondition(notify::Sev::Warning, -1, L"mhc", kTrimKey, L"Refresh trim could not be applied",
                                   L"The HDR profile variant for this refresh rate could not be swapped in; retrying");
         }
-    } else if (!wait) {
+    } else if (!wait && !inBackoff) {
         // A pass that really tried and had no display failing: every trim warning is over, the per-display ones too
         // (a display whose rate went back, or that left, never gets a "landed" swap of its own). NOT a pass inside the
-        // retry backoff, which skips the swaps and reaches this branch as well. Not gated on g_warned: a backoff
-        // pass has already cleared that flag below; a Resolve with nothing to end is one cheap ring walk.
-        if (!inBackoff) notify::Resolve(notify::kAnyMonitor, L"mhc", kTrimKey);
+        // retry backoff, which skips the swaps and reaches this branch as well.
+        notify::Resolve(notify::kAnyMonitor, L"mhc", kTrimKey);
         g_failures = 0;
         g_retryNotBefore = 0;
         g_warned = false;

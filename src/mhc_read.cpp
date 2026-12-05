@@ -41,16 +41,20 @@ static const float g_bradfordD50toD65[9] = {
 bool ReadICCProfile(const std::wstring& path, ICCProfileData& outData) {
     outData = {};
 
-    // Read file
+    // Read file (with size cap and tellg error guard)
     std::ifstream file(path, std::ios::binary);
     if (!file.is_open()) return false;
     file.seekg(0, std::ios::end);
-    size_t fileSize = (size_t)file.tellg();
-    if (fileSize < 132) return false;  // Minimum: 128 header + 4 tag count
+    const std::streampos endPos = file.tellg();
+    constexpr size_t kMaxIccFileBytes = 64u * 1024u * 1024u;
+    if (endPos < 132 || (uint64_t)endPos > kMaxIccFileBytes) return false;  // Minimum: 128 header + 4 tag count
+    const size_t fileSize = (size_t)endPos;
     file.seekg(0);
     std::vector<uint8_t> data(fileSize);
-    file.read(reinterpret_cast<char*>(data.data()), fileSize);
+    file.read(reinterpret_cast<char*>(data.data()), (std::streamsize)fileSize);
+    const bool readOk = (size_t)file.gcount() == fileSize;
     file.close();
+    if (!readOk) return false;
 
     const uint8_t* d = data.data();
 
@@ -91,7 +95,7 @@ bool ReadICCProfile(const std::wstring& path, ICCProfileData& outData) {
     float chadInv[9] = { 1,0,0, 0,1,0, 0,0,1 };
     bool hasChadInv = false;
     if (auto* tag = findTag(MakeSig("chad"))) {
-        if (tag->offset + 44 <= fileSize) {
+        if (tag->size >= 44 && (uint64_t)tag->offset + 44 <= fileSize) {
             const uint8_t* p = d + tag->offset;
             if (ReadBE32(p) == MakeSig("sf32")) {
                 float chad[9];
@@ -109,7 +113,7 @@ bool ReadICCProfile(const std::wstring& path, ICCProfileData& outData) {
     // Read rXYZ/gXYZ/bXYZ tags -> extract primaries
     auto readXYZTag = [&](uint32_t sig, float outXYZ[3]) -> bool {
         auto* tag = findTag(sig);
-        if (!tag || tag->offset + 20 > fileSize) return false;
+        if (!tag || tag->size < 20 || (uint64_t)tag->offset + 20 > fileSize) return false;
         const uint8_t* p = d + tag->offset;
         if (ReadBE32(p) != MakeSig("XYZ ")) return false;
         outXYZ[0] = ReadS15Fixed16(p + 8);
@@ -149,7 +153,7 @@ bool ReadICCProfile(const std::wstring& path, ICCProfileData& outData) {
     // than un-adapting rXYZ/gXYZ/bXYZ when the profile uses a non-standard CAT
     // (e.g., DaVinci Resolve profiles have 'arts' tag instead of 'chad')
     if (auto* tag = findTag(MakeSig("chrm"))) {
-        if (tag->offset + 36 <= fileSize) {  // 12 header + 3*8 data minimum
+        if (tag->size >= 36 && (uint64_t)tag->offset + 36 <= fileSize) {  // 12 header + 3*8 data minimum
             const uint8_t* p = d + tag->offset;
             uint16_t numChannels = ReadBE16(p + 8);
             if (numChannels >= 3) {
@@ -302,15 +306,20 @@ bool ReadICCProfile(const std::wstring& path, ICCProfileData& outData) {
 
     // Read description tag
     if (auto* tag = findTag(MakeSig("desc"))) {
-        if (tag->offset + 12 <= fileSize) {
+        if (tag->size >= 12 && (uint64_t)tag->offset + 12 <= fileSize) {
             const uint8_t* p = d + tag->offset;
             uint32_t typeSig = ReadBE32(p);
-            if (typeSig == MakeSig("mluc") && tag->offset + 28 <= fileSize) {
-                uint32_t strLen = ReadBE32(p + 20);
-                uint32_t strOff = ReadBE32(p + 24);
-                if ((size_t)tag->offset + strOff + strLen <= fileSize) {
-                    for (uint32_t i = 0; i < strLen / 2; i++) {
-                        outData.description += (wchar_t)ReadBE16(p + strOff + i * 2);
+            if (typeSig == MakeSig("mluc") && tag->size >= 28 && (uint64_t)tag->offset + 28 <= fileSize) {
+                uint32_t numRecords = ReadBE32(p + 8);
+                if (numRecords >= 1) {
+                    uint32_t strLen = ReadBE32(p + 20);
+                    uint32_t strOff = ReadBE32(p + 24);
+                    if ((uint64_t)strOff + (uint64_t)strLen <= (uint64_t)tag->size &&
+                        (uint64_t)tag->offset + (uint64_t)strOff + (uint64_t)strLen <= (uint64_t)fileSize) {
+                        const uint32_t maxChars = (std::min)(strLen / 2, 1024u);
+                        for (uint32_t i = 0; i < maxChars; i++) {
+                            outData.description += (wchar_t)ReadBE16(p + strOff + i * 2);
+                        }
                     }
                 }
             }
@@ -319,7 +328,7 @@ bool ReadICCProfile(const std::wstring& path, ICCProfileData& outData) {
 
     // Read lumi tag (peak luminance in cd/m²)
     if (auto* tag = findTag(MakeSig("lumi"))) {
-        if (tag->offset + 20 <= fileSize) {
+        if (tag->size >= 20 && (uint64_t)tag->offset + 20 <= fileSize) {
             const uint8_t* p = d + tag->offset;
             if (ReadBE32(p) == MakeSig("XYZ ")) {
                 // Y component = luminance in cd/m²
@@ -367,23 +376,16 @@ bool ExtractGrayscaleFromICC(const ICCProfileData& icc, GrayscaleSettings& outGr
         // a PQ BT.2020 .cube file and load it in the 3D LUT tab.
         return false;  // No grayscale extracted for HDR
     } else {
-        // SDR: sqrt-distribution points
-        // ICC TRC: input signal -> linear light output
-        // GrayscaleSettings: points[i] = output linear value for input (i/(N-1))^2
-        // TRC index is in signal domain, so convert linear to signal using gamma
-        float gamma = (icc.gamma > 0.1f) ? icc.gamma : 2.2f;
+        // SDR: sqrt-distribution signal points
+        // ICC TRC maps display signal -> linear light; invert it against the target power-law gamma
+        // (2.2 or 2.4) so GrayscaleSettings::points[i] holds the corrected signal for input signal (i/(N-1))^2.
+        float targetGamma = outGrayscale.use24Gamma ? 2.4f : 2.2f;
         for (int i = 0; i < N; i++) {
             float t = (float)i / (float)(N - 1);
-            float inputLinear = t * t;  // Input level (sqrt distribution)
-
-            // Convert linear to signal domain for TRC indexing
-            float signal = powf(inputLinear, 1.0f / gamma);
-            float idx = signal * (float)(curveLen - 1);
-            int i0 = (int)idx;
-            int i1 = (std::min)(i0 + 1, (int)curveLen - 1);
-            float frac = idx - floorf(idx);
-            float iccVal = avgCurve[i0] + (avgCurve[i1] - avgCurve[i0]) * frac;
-            outGrayscale.points[i] = iccVal;
+            float signalIn = t * t;  // Input signal level (sqrt distribution)
+            float linearTarget = powf(signalIn, targetGamma);
+            float signalOut = InvertTRC(avgCurve, linearTarget);
+            outGrayscale.points[i] = std::clamp(signalOut, 0.0f, 1.0f);
         }
         outGrayscale.enabled = true;
     }
@@ -456,21 +458,51 @@ bool ExtractGrayscaleFromCube(const std::wstring& path, GrayscaleSettings& outGr
 // ============================================================================
 
 bool Load1DCubeLUT(const std::wstring& path, std::vector<float>& outR, std::vector<float>& outG, std::vector<float>& outB) {
-    std::ifstream file(path);
+    std::ifstream file(path, std::ios::binary);
     if (!file.is_open()) {
         std::wcerr << L"Failed to open 1D LUT file: " << path << std::endl;
         return false;
     }
+    file.seekg(0, std::ios::end);
+    const std::streampos endPos = file.tellg();
+    constexpr uint64_t kMax1DCubeBytes = 64ull * 1024ull * 1024ull;
+    if (endPos <= 0 || (uint64_t)endPos > kMax1DCubeBytes) {
+        std::wcerr << L"Invalid 1D LUT file size: " << path << std::endl;
+        return false;
+    }
+    file.seekg(0);
 
     int lutSize = 0;
     std::vector<float> tempR, tempG, tempB;
     std::string line;
+    bool firstLine = true;
 
     while (std::getline(file, line)) {
-        if (line.empty() || line[0] == '#') continue;
+        if (firstLine && line.compare(0, 3, "\xEF\xBB\xBF") == 0) line.erase(0, 3);
+        firstLine = false;
+        const size_t start = line.find_first_not_of(" \t\r");
+        if (start == std::string::npos) continue;
+        if (start > 0) line.erase(0, start);
+        if (line[0] == '#') continue;
         if (line.find("TITLE") == 0) continue;
-        if (line.find("DOMAIN_MIN") == 0) continue;
-        if (line.find("DOMAIN_MAX") == 0) continue;
+        if (line.find("DOMAIN_MIN") == 0 || line.find("DOMAIN_MAX") == 0) {
+            const bool isMin = line.find("DOMAIN_MIN") == 0;
+            std::istringstream iss(line.substr(10));
+            iss.imbue(std::locale::classic());
+            float d[3];
+            if (!(iss >> d[0] >> d[1] >> d[2])) {
+                std::cerr << "1D LUT error: malformed " << (isMin ? "DOMAIN_MIN" : "DOMAIN_MAX") << std::endl;
+                return false;
+            }
+            const float want = isMin ? 0.0f : 1.0f;
+            for (float v : d) {
+                if (!std::isfinite(v) || std::fabs(v - want) > 1e-6f) {
+                    std::cerr << "1D LUT error: unsupported " << (isMin ? "DOMAIN_MIN" : "DOMAIN_MAX") << std::endl;
+                    return false;
+                }
+            }
+            continue;
+        }
 
         // Must be a 1D LUT
         if (line.find("LUT_3D_SIZE") == 0) {
@@ -499,14 +531,22 @@ bool Load1DCubeLUT(const std::wstring& path, std::vector<float>& outR, std::vect
         iss.imbue(std::locale::classic());
         float r, g, b;
         if (iss >> r >> g >> b) {
+            if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
+                std::cerr << "1D LUT error: non-finite entry" << std::endl;
+                return false;
+            }
+            if (tempR.size() >= 65536) {
+                std::cerr << "1D LUT error: exceeds maximum 65536 entries" << std::endl;
+                return false;
+            }
             tempR.push_back(r);
             tempG.push_back(g);
             tempB.push_back(b);
         }
     }
 
-    if (tempR.empty()) {
-        std::cerr << "No 1D LUT data found in file" << std::endl;
+    if (tempR.size() < 2) {
+        std::cerr << "No valid 1D LUT data found in file" << std::endl;
         return false;
     }
 

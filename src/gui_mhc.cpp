@@ -217,6 +217,7 @@ void BuildMHC2MatrixParams(const MHCSettings& mhc, bool isHDR, MHC2ProfileParams
     if (mhc.primariesEnabled) {
         params.primariesEnabled = true;
         int preset = mhc.primariesPreset;
+        if (preset < 0 || preset >= g_numPresetPrimaries) preset = 0;
         if (preset == g_numPresetPrimaries - 1) {
             const auto& cp = mhc.customPrimaries;
             params.displayPrimaries = { cp.Rx, cp.Ry, cp.Gx, cp.Gy, cp.Bx, cp.By, cp.Wx, cp.Wy };
@@ -513,9 +514,13 @@ bool BuildMHC2ParamsForPerm(const MHCSettings& mhc, bool isHDR, int monitorIndex
         params.whiteBalanceGains[2] = 1.0f;
     }
 
-    // Disable desktop gamma if PERM_DG bit is not set (or not HDR)
-    if (!(perm & MHCSettings::PERM_DG) || !isHDR) {
+    // Desktop gamma follows PERM_DG strictly (HDR only, not grayscale-bypassed): prevents
+    // baking a non-DG profile into a PERM_DG cache slot and permanently poisoning it.
+    if (!(perm & MHCSettings::PERM_DG) || !isHDR || (perm & MHCSettings::PERM_NOGRAY)) {
         params.desktopGammaEnabled = false;
+    } else {
+        params.desktopGammaEnabled = true;
+        params.sdrWhiteNits = IsValidSdrWhiteNits(mhc.dgSdrWhiteNits) ? mhc.dgSdrWhiteNits : 80.0f;
     }
 
     // Disable correction grayscale if PERM_GS bit is not set
@@ -656,6 +661,14 @@ bool MhcPermDgBakedAt(const MHCSettings& m, int perm, float sdrWhiteNits) {
     return baked == 0.0f || SameSdrWhiteNits(baked, sdrWhiteNits);
 }
 
+// Monotonic suffix appended to GetTickCount64() so two installs within the same 15.6 ms tick
+// never generate identical .icm filenames (which caused DeleteFileW(oldPath) to delete the new file).
+static std::wstring NextMhcUniqueStamp() {
+    static std::atomic<uint64_t> s_seq{ 0 };
+    const uint64_t seq = s_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    return std::to_wstring(GetTickCount64()) + L"_" + std::to_wstring(seq);
+}
+
 bool EnsureMhcPermProfile(int monitorIndex, bool isHDR, uint8_t perm) {
     if (!IsMHC2ApiAvailable()) return false;
     perm = NormalizeMhcPerm(perm);
@@ -707,7 +720,7 @@ bool EnsureMhcPermProfile(int monitorIndex, bool isHDR, uint8_t perm) {
     swprintf_s(monTag, L"Mon%d", monitorIndex);
     std::wstring profileName = L"DesktopLUT_" + std::wstring(monTag)
         + L"_" + (isHDR ? L"HDR" : L"SDR") + L"_P" + std::to_wstring(perm) + TrimNameTag(params)
-        + L"_" + std::to_wstring(GetTickCount64()) + L".icm";
+        + L"_" + NextMhcUniqueStamp() + L".icm";
 
     wchar_t tempDir[MAX_PATH];
     GetTempPathW(MAX_PATH, tempDir);
@@ -857,7 +870,7 @@ std::wstring EngagePassthroughScanout(int monitorIndex, bool isHDR, const MHCSet
     wchar_t monTag[8];
     swprintf_s(monTag, L"Mon%d", monitorIndex);
     std::wstring profileName = L"DesktopLUT_" + std::wstring(monTag) + (isHDR ? L"_HDR" : L"_SDR")
-        + L"_Passthru_" + std::to_wstring(GetTickCount64()) + L".icm";
+        + L"_Passthru_" + NextMhcUniqueStamp() + L".icm";
     wchar_t tempDir[MAX_PATH];
     GetTempPathW(MAX_PATH, tempDir);
     std::wstring tempPath = std::wstring(tempDir) + profileName;
@@ -1055,6 +1068,8 @@ static bool SwapDgAll(bool dgEnabled) {
             if (i >= (int)g_gui.monitorSettings.size()) break;
             auto& mhc = g_gui.monitorSettings[i].hdrMHC;
             if (mhc.profileName.empty() || !mhc.enabled) continue;
+            // Never swap a monitor with desktopGammaEnabled==false into PERM_DG.
+            if (dgEnabled && !mhc.desktopGammaEnabled) continue;
 
             newPerm = mhc.activePerm;
             if (dgEnabled) newPerm |= MHCSettings::PERM_DG;
@@ -1167,7 +1182,7 @@ bool GenerateAndInstallMhcProfile(int monitorIndex, bool isHDR) {
     wchar_t monTag[8];
     swprintf_s(monTag, L"Mon%d", monitorIndex);
     std::wstring profileName = L"DesktopLUT_" + std::wstring(monTag)
-        + L"_" + (isHDR ? L"HDR" : L"SDR") + TrimNameTag(params) + L"_" + std::to_wstring(GetTickCount64()) + L".icm";
+        + L"_" + (isHDR ? L"HDR" : L"SDR") + TrimNameTag(params) + L"_" + NextMhcUniqueStamp() + L".icm";
 
     // Write to temp directory - InstallColorProfileW copies to system color dir
     wchar_t tempDir[MAX_PATH];
@@ -1208,7 +1223,8 @@ bool GenerateAndInstallMhcProfile(int monitorIndex, bool isHDR) {
     DisengageIdentityForDisplay(monitorIndex, isHDR, displayInfo);
 
     // Clean up old profile file only after new profile is confirmed installed
-    if (!oldProfileName.empty() && !IsMhcIdentityProfileName(oldProfileName)) {
+    if (!oldProfileName.empty() && !IsMhcIdentityProfileName(oldProfileName) &&
+        _wcsicmp(oldProfileName.c_str(), profileName.c_str()) != 0) {
         wchar_t sysDir[MAX_PATH];
         GetSystemDirectory(sysDir, MAX_PATH);
         std::wstring oldPath = std::wstring(sysDir) + L"\\spool\\drivers\\color\\" + oldProfileName;
@@ -1284,7 +1300,7 @@ static bool ReplaceInstalledMhcProfile(int monitorIndex, bool isHDR, const MHCSe
     wchar_t monTag[8];
     swprintf_s(monTag, L"Mon%d", monitorIndex);
     std::wstring newProfileName = L"DesktopLUT_" + std::wstring(monTag)
-        + L"_" + (isHDR ? L"HDR" : L"SDR") + TrimNameTag(params) + L"_" + std::to_wstring(GetTickCount64()) + L".icm";
+        + L"_" + (isHDR ? L"HDR" : L"SDR") + TrimNameTag(params) + L"_" + NextMhcUniqueStamp() + L".icm";
 
     wchar_t tempDir[MAX_PATH];
     GetTempPathW(MAX_PATH, tempDir);
@@ -1316,7 +1332,8 @@ static bool ReplaceInstalledMhcProfile(int monitorIndex, bool isHDR, const MHCSe
     DisengageIdentityForDisplay(monitorIndex, isHDR, displayInfo);
 
     // Clean up old profile file only after new one is confirmed installed
-    if (!oldProfileName.empty()) {
+    if (!oldProfileName.empty() && !IsMhcIdentityProfileName(oldProfileName) &&
+        _wcsicmp(oldProfileName.c_str(), newProfileName.c_str()) != 0) {
         wchar_t sysDir[MAX_PATH];
         GetSystemDirectory(sysDir, MAX_PATH);
         std::wstring oldPath = std::wstring(sysDir) + L"\\spool\\drivers\\color\\" + oldProfileName;

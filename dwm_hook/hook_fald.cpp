@@ -1148,7 +1148,8 @@ static void ResolveFeatures(FaldMonitor* m) {
     const bool wasCore2 = m->core2On;                             // the always-on core (shared/fald_core2.h)
     const uint32_t wasCoreFlags = m->core2Flags;
     m->core2Flags = FaldCore2FlagsOfMode(m->coreModeWanted);
-    if (m->core2Flags && FaldCore2ShadersReady()) {
+    const bool core2CapOk = !(m->core2Flags & FALD_CORE2_CAP) || FaldCore2CapFits(m->params.cols, m->params.rows, m->params.sub);
+    if (m->core2Flags && core2CapOk && FaldCore2ShadersReady()) {
         if (!m->core2) m->core2 = FaldCore2Create();
         m->core2On = FaldCore2Ensure(m->core2, g_dev, m->params.cols, m->params.rows, m->params.sub, m->zoneSlices);
     } else if (m->core2 || m->core2On) {
@@ -1854,7 +1855,7 @@ static const StatDispatch kStatPartial = { true, false, 0, 0 };
 static void RunStat(FaldMonitor* m, uint32_t roundIdx, StatDispatch d = kStatFull) {
     const FaldPanelParams& p = m->params;
     if (d.partial && !d.indirect && m->touched.empty()) return;   // no touched zone: nothing to sweep (no zero-group dispatch)
-    m->runMode = (m->runMode & ~0xFFu) | (d.partial ? 1u : 0u);   // the sweep's zones: the group's or the list's
+    m->runMode = (m->runMode & ~0xFFu) | (d.partial ? 1u : (d.indirect ? 2u : 0u));   // 1 = list, 2 = full-lattice compare inside partial run, 0 = full
     FillCB(m, roundIdx);
     g_ctx->CSSetShader(g_statCS, nullptr, 0);
     BindCommon(m, true);
@@ -1946,13 +1947,14 @@ static void SelectConvVariant(FaldMonitor* m, unsigned int v) {
 // hook's sources in the test exe: %TEMP%\DesktopLUT_fald_conv_tune_test.txt — never the real hook's file).
 static std::string ConvTuneCachePath() {
     if (!g_faldConvTuneCachePath.empty()) return g_faldConvTuneCachePath == "-" ? std::string() : g_faldConvTuneCachePath;
-    char path[MAX_PATH] = {};
 #ifdef DLUT_HOOK_TESTING
+    char path[MAX_PATH] = {};
     ExpandEnvironmentStringsA("%TEMP%\\DesktopLUT_fald_conv_tune_test.txt", path, sizeof(path));
-#else
-    DwmHookWritePathA(DWM_HOOK_CONV_TUNE_FILE_A, path, sizeof(path));
-#endif
     return path;
+#else
+    // Avoid synchronous file I/O inside dwm.exe's Present path: auto-tune runs purely in-memory on GPU.
+    return std::string();
+#endif
 }
 
 // At build, mirror of src/fald.cpp StartConvTune: the key of this device + lattice; the cache if it knows the key (the test
@@ -2059,7 +2061,7 @@ static void RunGain(FaldMonitor* m, uint32_t roundIdx, bool indirect = false) {
     g_ctx->Dispatch(gx, gy, 1);
     UnbindCompute();
     // horizontal: A -> B
-    FillCB(m, 1, 0);
+    FillCB(m, roundIdx, 0);
     g_ctx->CSSetShader(g_blurCS, nullptr, 0);
     BindCommon(m, true);
     g_ctx->CSSetShaderResources(9, 1, &m->gainASRV);
@@ -2067,7 +2069,7 @@ static void RunGain(FaldMonitor* m, uint32_t roundIdx, bool indirect = false) {
     g_ctx->Dispatch(gx, gy, 1);
     UnbindCompute();
     // vertical: B -> A
-    FillCB(m, 1, 1);
+    FillCB(m, roundIdx, 1);
     g_ctx->CSSetShader(g_blurCS, nullptr, 0);
     BindCommon(m, true);
     g_ctx->CSSetShaderResources(9, 1, &m->gainBSRV);
@@ -2122,7 +2124,7 @@ static void RunPanelClock(FaldMonitor* m, bool partial) {
 static void RunStarS0(FaldMonitor* m, bool partial, bool indirectFull = false, bool indirectPart = false) {
     const FaldPanelParams& p = m->params;
     if (partial && !indirectFull && m->touched.empty()) return;   // no touched zone: nothing to sweep (no zero-group dispatch)
-    m->runMode = (m->runMode & ~0xFFu) | (partial ? 1u : 0u);
+    m->runMode = (m->runMode & ~0xFFu) | (partial ? 1u : (indirectFull ? 2u : 0u));
     FillCB(m, 0);
     ID3D11ShaderResourceView* in2[2] = { m->interSRV, m->curveSRV };
     g_ctx->CSSetConstantBuffers(0, 1, &m->cb);
@@ -2389,6 +2391,17 @@ static void DumpFields(FaldMonitor* m, const std::wstring& dir) {
         DumpTexture(m->starPlan2Tex, dir + L"fald_star_plan2.f32", p.cols, p.rows, 16);
         DumpTexture(m->starBgTex, dir + L"fald_star_bg.f32", p.cols, p.rows, 16);
     }
+    if (m->core2On) {   // always-on core KC5 (same files as src/fald.cpp DumpFields)
+        const FaldCore2Debug cd = FaldCore2DebugViews(m->core2);
+        DumpTexture(cd.stat, dir + L"fald_core2_stat.f32", cd.cols, cd.rows, 16);
+        DumpTexture(cd.zone, dir + L"fald_core2_zone.f32", cd.cols, cd.rows, 16);
+        DumpTexture(cd.alphaState, dir + L"fald_core2_alpha_state.f32", cd.cols, cd.rows, 4);
+        if (cd.flags != 0u) {
+            DumpTexture(cd.nodePeak, dir + L"fald_core3_node_peak.u32", cd.cols * cd.sub, cd.rows * cd.sub, 4);
+            DumpTexture(cd.nodeD, dir + L"fald_core3_node_d.f32", cd.cols * cd.sub, cd.rows * cd.sub, 4);
+            DumpTexture(cd.nodeD0, dir + L"fald_core3_node_d0.f32", cd.cols * cd.sub, cd.rows * cd.sub, 4);
+        }
+    }
 }
 
 static void DumpFrame(ID3D11ShaderResourceView* srv, const std::wstring& file, UINT w, UINT h) {
@@ -2519,13 +2532,23 @@ static void RunCoreCap(FaldMonitor* m, uint32_t round, bool partial) {
 }
 
 // The settings a run's textures depend on besides the panel file and the frame (the change-driven path's settingsSame).
+// Hash only fields that affect this monitor's computed textures (excluding exempt rects and the other mode's panelGen).
 static unsigned long long SettingsKey(const FaldMonitor* m) {
     unsigned long long h = 1469598103934665603ull;
     auto mix = [&h](const void* p, size_t n) { const unsigned char* b = (const unsigned char*)p; for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; } };
-    const uint32_t words[6] = { m->debugMode, m->pedMode, m->starOn ? 1u : 0u, m->gainFused ? 1u : 0u, m->convVariant,
-                                m->core2On ? m->core2Flags : 0u };   // the always-on core's mode (its fields are part of the state)
+    const uint32_t words[7] = { m->debugMode, m->pedMode, m->starOn ? 1u : 0u, m->gainFused ? 1u : 0u, m->convVariant,
+                                m->core2On ? m->core2Flags : 0u,
+                                m->tuning.panelGen[m->isHdr ? 1 : 0] };
     mix(words, sizeof(words));
-    mix(&m->tuning, sizeof(m->tuning));
+    if (m->starOn) {
+        const float sf[11] = { m->tuning.starEven, m->tuning.starTargetGain, m->tuning.starTargetSigma,
+                               m->tuning.starKeepNits, m->tuning.starCapNits, m->tuning.starStrength,
+                               m->tuning.starAreaLo, m->tuning.starAreaHi, m->tuning.starPeakHi,
+                               m->tuning.starNbLo, m->tuning.starNbHi };
+        const uint32_t su[2] = { m->tuning.starReach, m->tuning.starEvenReach };
+        mix(sf, sizeof(sf));
+        mix(su, sizeof(su));
+    }
     mix(&m->tempSettings, sizeof(m->tempSettings));
     return h;
 }
@@ -2610,24 +2633,14 @@ bool FaldPlanPartial(FaldMonitor* m, unsigned long long lutPassKey) {
     return m->planPartial;
 }
 
-static bool FaldRunImpl(FaldMonitor* m, ID3D11RenderTargetView* dstRTV, bool newContent, unsigned long long lutPassKey,
-                        ID3D11Buffer* frameChanged, unsigned int frameChangedOffset) {
+bool FaldRun(FaldMonitor* m, ID3D11RenderTargetView* dstRTV, bool newContent, unsigned long long lutPassKey,
+             ID3D11Buffer* frameChanged, unsigned int frameChangedOffset) {
+    try {
     if (!m || !m->valid || !m->interSRV || !dstRTV) return false;
 
     LARGE_INTEGER t0, t1, freq;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&t0);
-
-    std::wstring dumpDir;
-    {
-        AcquireSRWLockExclusive(&g_dumpLock);
-        if (!g_dumpDir.empty() && (!g_dumpFilterPos || (m->left == g_dumpLeft && m->top == g_dumpTop))) {
-            dumpDir = std::move(g_dumpDir);
-            g_dumpDir.clear();
-            g_dumpFilterPos = false;
-        }
-        ReleaseSRWLockExclusive(&g_dumpLock);
-    }
 
     ResolveFeatures(m);                      // starfield and the core on or off for THIS frame
 
@@ -2662,19 +2675,33 @@ static bool FaldRunImpl(FaldMonitor* m, ID3D11RenderTargetView* dstRTV, bool new
     if (held) {
         m->runMode = FaldRunModeWord(false, FaldConvSoOf(m->convVariant), 0);
         g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
-        // debug view 7's "filtered" map as the last full run bound it (mode 3 without clock textures runs as off)
-        const FaldDriveMap filtMap = (m->tempSettings.mode == FALD_TEMPORAL_PANEL && m->clkEstTex) ? FALD_MAP_CLOCK_EST : FALD_MAP_DRIVE;
+        // debug view 7's "filtered" map as the last full run bound it (mode 3 without seeded clock textures runs as off)
+        const FaldDriveMap filtMap = (m->tempSettings.mode == FALD_TEMPORAL_PANEL && m->clkEstTex && !m->clkSeeded && m->stateValid)
+            ? FALD_MAP_CLOCK_EST : FALD_MAP_DRIVE;
         PixelPass(m, dstRTV, mapSrv(filtMap, 1), false);
         m->framesRun++; m->heldRuns++;
         m->lastPartial = false; m->lastRunKind = 2;
         m->stateComplete = false;             // the standing textures are not this frame's: the next present that is not held plans full
         FaldUnbindAll();
+        // Ask the host to kick DWM once more so a static desktop whose last frame was held gets a deferred full run.
+        if (m->settleEvt) SetEvent(m->settleEvt);
         WriteGovernorStatus(m);
         QueryPerformanceCounter(&t1);
         if (freq.QuadPart > 0) m->lastRunUs = (double)(t1.QuadPart - t0.QuadPart) * 1e6 / (double)freq.QuadPart;
         return true;
     }
-    const int ts = GpuTimingBegin(m);
+
+    // Pop any armed dump request only after the held early-return so a held run never discards it.
+    std::wstring dumpDir;
+    {
+        AcquireSRWLockExclusive(&g_dumpLock);
+        if (!g_dumpDir.empty() && (!g_dumpFilterPos || (m->left == g_dumpLeft && m->top == g_dumpTop))) {
+            dumpDir = std::move(g_dumpDir);
+            g_dumpDir.clear();
+            g_dumpFilterPos = false;
+        }
+        ReleaseSRWLockExclusive(&g_dumpLock);
+    }
 
     // LED lag (temporal drive state): the bookkeeping is shared/fald_temporal.cpp, the SAME code the overlay runs
     // (FaldTemporalBeginRun / EndRun); only the D3D side is here. The panel clock's textures exist only in mode 3.
@@ -2691,6 +2718,8 @@ static bool FaldRunImpl(FaldMonitor* m, ID3D11RenderTargetView* dstRTV, bool new
     // frame through the same pass).
     if (partial && (trun.trueMap != m->lastTrueMap || trun.estMap != m->lastEstMap)) partial = false;
     if (!partial) m->coreGov.OnFullRun(nowMs);
+    // Gate governor GPU timing strictly on full runs (!partial) after the routing rule settles.
+    const int ts = !partial ? GpuTimingBegin(m) : -1;
 
     if (partial && !m->touched.empty()) {                             // the list for the sweeps (t38)
         D3D11_MAPPED_SUBRESOURCE map;
@@ -2776,7 +2805,7 @@ static bool FaldRunImpl(FaldMonitor* m, ID3D11RenderTargetView* dstRTV, bool new
     // pixel pass: source + fields -> the back buffer (fullscreen triangle, no vertex buffer)
     PixelPass(m, dstRTV, mapSrv(trun.debugFiltMap, 1), partial);
     GpuTimingEnd(m, ts);
-    if (m->convTune.Active()) TuneConvDispatch(m, mapSrv(trun.trueMap, 1), mapSrv(trun.estMap, 1));   // one timed dispatch
+    if (!partial && m->convTune.Active()) TuneConvDispatch(m, mapSrv(trun.trueMap, 1), mapSrv(trun.estMap, 1));   // one timed dispatch on full runs
     // what this run leaves behind for the next present's plan (shared/fald_change.h)
     m->stateComplete = true;
     m->fieldsStand = true;
@@ -2839,12 +2868,6 @@ static bool FaldRunImpl(FaldMonitor* m, ID3D11RenderTargetView* dstRTV, bool new
         m->gpuSamples = 0;
     }
     return true;
-}
-
-bool FaldRun(FaldMonitor* m, ID3D11RenderTargetView* dstRTV, bool newContent, unsigned long long lutPassKey,
-             ID3D11Buffer* frameChanged, unsigned int frameChangedOffset) {
-    try {
-        return FaldRunImpl(m, dstRTV, newContent, lutPassKey, frameChanged, frameChangedOffset);
     } catch (...) {
         LOG_ONLY_ONCE("FALD: exception in FaldRun — unbinding and falling back to intermediate copy")
         if (g_ctx) FaldUnbindAll();

@@ -12,11 +12,19 @@
 #include <cmath>
 
 bool LoadLUT(const std::wstring& path, std::vector<float>& data, int& lutSize) {
-    std::ifstream file(path);
+    std::ifstream file(path, std::ios::binary);
     if (!file.is_open()) {
         std::wcerr << L"Failed to open LUT file: " << path << std::endl;
         return false;
     }
+    file.seekg(0, std::ios::end);
+    const std::streampos endPos = file.tellg();
+    constexpr uint64_t kMaxLutFileBytes = 256ull * 1024ull * 1024ull;
+    if (endPos <= 0 || (uint64_t)endPos > kMaxLutFileBytes) {
+        std::wcerr << L"Invalid LUT file size: " << path << std::endl;
+        return false;
+    }
+    file.seekg(0);
 
     data.clear();
     lutSize = 0;
@@ -99,6 +107,15 @@ bool LoadLUT(const std::wstring& path, std::vector<float>& data, int& lutSize) {
             iss.imbue(std::locale::classic());
             float r, g, b;
             if (iss >> r >> g >> b) {
+                if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
+                    std::cerr << "LUT error: non-finite entry in .cube" << std::endl;
+                    return false;
+                }
+                constexpr int kMaxEntries = 128 * 128 * 128;
+                if (count >= kMaxEntries) {
+                    std::cerr << "LUT error: too many entries in .cube" << std::endl;
+                    return false;
+                }
                 data.push_back(r);
                 data.push_back(g);
                 data.push_back(b);
@@ -123,6 +140,14 @@ bool LoadLUT(const std::wstring& path, std::vector<float>& data, int& lutSize) {
             iss.imbue(std::locale::classic());
             float r, g, b;
             if (iss >> r >> g >> b) {
+                if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
+                    std::cerr << "LUT error: non-finite entry in .txt" << std::endl;
+                    return false;
+                }
+                if (count >= 65 * 65 * 65 + 1) {
+                    std::cerr << "LUT error: too many entries in .txt" << std::endl;
+                    return false;
+                }
                 data.push_back(r);
                 data.push_back(g);
                 data.push_back(b);
@@ -146,6 +171,10 @@ bool LoadLUT(const std::wstring& path, std::vector<float>& data, int& lutSize) {
         }
     }
 
+    if (lutSize < 2 || lutSize > 128) {
+        std::cerr << "LUT error: missing or invalid LUT_3D_SIZE (" << lutSize << ")" << std::endl;
+        return false;
+    }
     int expected = lutSize * lutSize * lutSize;
     if (count != expected) {
         std::cerr << "LUT error: Expected " << expected << " entries, got " << count << std::endl;

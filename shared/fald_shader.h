@@ -611,19 +611,19 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
 #endif
     if (coreNodes && tid.x < sub * sub) {                         // the finished zone's node peaks, stored whole (an order-free
         const uint2 node = uint2(cx * sub + tid.x % sub, cy * sub + tid.x / sub);   // max: = the prototype's cleared InterlockedMax map);
-        if (RunModePartial() == 1u && coreNodePeakOut[node] != gNodeMax[tid.x]) InterlockedOr(changeFlags[0], 4u);   // moved -> the caps
+        if (RunModePartial() != 0u && coreNodePeakOut[node] != gNodeMax[tid.x]) InterlockedOr(changeFlags[0], 4u);   // moved -> the caps
         coreNodePeakOut[node] = gNodeMax[tid.x];
     }
     if (tid.x == 0) {
         float stat = min(gMax[0], gSum[0] / area0);   // min(brightest lit px, sum lit nits*px^2 / A0)
         float drive = DriveOf(stat);
-        // the partial path: a drive that moved flags this round (the decide pass then runs everything downstream)
-        if (RunModePartial() == 1u && driveOut[uint2(cx, cy)] != drive) InterlockedOr(changeFlags[roundIdx], 1u);
+        // the partial path (1 = touched list, 2 = full-lattice sweep inside a partial run): a drive that moved flags this round
+        if (RunModePartial() != 0u && driveOut[uint2(cx, cy)] != drive) InterlockedOr(changeFlags[roundIdx], 1u);
         driveOut[uint2(cx, cy)] = drive;
         if (coreOn) {                                 // P, M, lnG over ALL the zone's pixels (round 0; fald_core2.h) — on the
             const float M = gCSum[0] / (float)n;      // partial path a value that moved flags the core (bit 1 of [0])
             const float4 cs = float4(gCMax[0], M, gCLn[0] / (float)n, 0.0f);
-            if (RunModePartial() == 1u && any(coreStatOut[uint2(cx, cy)].xyz != cs.xyz)) InterlockedOr(changeFlags[0], 2u);
+            if (RunModePartial() != 0u && any(coreStatOut[uint2(cx, cy)].xyz != cs.xyz)) InterlockedOr(changeFlags[0], 2u);
             coreStatOut[uint2(cx, cy)] = cs;
         }
         if (boostN != 0u) {
@@ -637,7 +637,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
             uint newA = active ? 1u : 0u, oldA = (activeOut[uint2(cx, cy)] > 0.5f) ? 1u : 0u;
             if (newA != oldA) {
                 InterlockedAdd(boostCount[roundIdx], newA - oldA);
-                if (RunModePartial() == 1u) InterlockedOr(changeFlags[roundIdx], 1u);
+                if (RunModePartial() != 0u) InterlockedOr(changeFlags[roundIdx], 1u);
             }
             activeOut[uint2(cx, cy)] = active ? 1.0f : 0.0f;
         }
@@ -812,7 +812,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
         float4 statV = float4(peak, (has && speck && aEff < starAreaHi) ? 1.0f : 0.0f, sparse, solid);
         float4 bgV = float4(log(max(b, 1e-12f)), (gCount[0] != 0u) ? (float)gArg[0] : 0.0f, total, aEff);
         // the partial path: a zone whose star statistic moved flags the starfield (its plan is then re-formed everywhere)
-        if (RunModePartial() == 1u && (any(starStatOut[uint2(cx, cy)] != statV) || any(starBgOut[uint2(cx, cy)] != bgV)))
+        if (RunModePartial() != 0u && (any(starStatOut[uint2(cx, cy)] != statV) || any(starBgOut[uint2(cx, cy)] != bgV)))
             InterlockedOr(changeFlags[2], 1u);
         starStatOut[uint2(cx, cy)] = statV;
         starBgOut[uint2(cx, cy)] = bgV;

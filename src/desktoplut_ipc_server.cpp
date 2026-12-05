@@ -256,6 +256,7 @@ bool FinishGsLive(int mon, bool isHDR, const GsLiveState& st, bool bake) {
     // Bake the (restored or final) correctionGrayscale into the ICC (the full permutation).
     // No-op if MHC isn't active (no profileName).
     const bool rebuilt = RegenerateMhcIfActive(mon, isHDR) != MhcRegenResult::Failed;
+    if (!rebuilt) RestoreMhcScanout(preview);
     EndMhcPreview(preview);
     UpdateMhcFlagsLive(mon);
     StopGsLiveProcessing(st.startedForPreview, st.startedOverlayForPreview);

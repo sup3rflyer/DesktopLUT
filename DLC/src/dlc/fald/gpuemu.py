@@ -421,13 +421,16 @@ class Emu:
             raise ValueError(f"sampler={sampler!r} models a device's sub-texel fraction: give subtexel_bits (8)")
         self.sampler = sampler                 # with subtexel_bits: "hw" rounds the fraction, "warp" = WARP's rule
         self.W, self.H = width, height
-        if o.get("fractional"):
-            # the zone sweeps below reshape the lattice into equal cellW x cellH blocks; a fractional pitch (zones of
-            # floor / ceil of the pitch, docs/fald-fractional-pitch.md) is not emulated — refuse rather than mis-sweep
-            raise ValueError(f"gpuemu emulates whole-pixel zone lattices only; this panel file has a fractional pitch "
-                             f"({o['latW']} x {o['latH']} px over {o['cols']} x {o['rows']} zones)")
         self.white = float(o["white"]); self.gamma = float(o["sdrGamma"]); self.transfer = o["transfer"]
         self.sub = o["sub"]; self.cols = o["cols"]; self.rows = o["rows"]; self.cw = o["cellW"]; self.ch = o["cellH"]
+        self.latW = int(o.get("latW", self.cols * self.cw))
+        self.latH = int(o.get("latH", self.rows * self.ch))
+        self.fractional = bool(o.get("fractional", self.latW != self.cols * self.cw or self.latH != self.rows * self.ch))
+        # Zone edges matching HLSL ZoneEdgeX / ZoneEdgeY (shared/fald_shader.h)
+        self.x_edges = [(2 * c * self.latW + self.cols - 1) // (2 * self.cols) for c in range(self.cols + 1)]
+        self.y_edges = [(2 * r * self.latH + self.rows - 1) // (2 * self.rows) for r in range(self.rows + 1)]
+        self.zw = np.diff(self.x_edges).astype(np.int64)
+        self.zh = np.diff(self.y_edges).astype(np.int64)
         self.ox, self.oy = int(o.get("originX", 0)), int(o.get("originY", 0))
         self.floor = float(o["driveFloor"]); self.area0 = float(o["area0"])
         # P10 zone statistic (FLD5 words 42-46): 0 = area, 1 = the context statistic
@@ -452,20 +455,20 @@ class Emu:
         self.flatE = self.conv(np.ones((self.rows, self.cols)), o["kEst"])
         # bilinear sample tables for pixel centres (SampleLevel, linear, clamp) — FineUV with the lattice origin removed
         S = self.sub
-        xt = (np.arange(self.W) - self.ox + 0.5) / (self.cols * self.cw) * (self.cols * S) - 0.5
-        yt = (np.arange(self.H) - self.oy + 0.5) / (self.rows * self.ch) * (self.rows * S) - 0.5
+        xt = (np.arange(self.W) - self.ox + 0.5) / self.latW * (self.cols * S) - 0.5
+        yt = (np.arange(self.H) - self.oy + 0.5) / self.latH * (self.rows * S) - 0.5
         tx, ty = sampler_truncates(sampler, self.cols * S, self.rows * S)
         self.bx = self._axis(xt, self.cols * S, tx)
         self.by = self._axis(yt, self.rows * S, ty)
-        # the same sampler on a cols x rows texture (one texel per zone): texel coordinate (px - origin + 0.5) / cell - 0.5
+        # the same sampler on a cols x rows texture (one texel per zone): texel coordinate (px - origin + 0.5) / pitch - 0.5
         # = starfield._bilinear_zones — between zone CENTRES, the border zones held outside the outermost centres
         tx, ty = sampler_truncates(sampler, self.cols, self.rows)
-        self.zx = self._axis((np.arange(self.W) - self.ox + 0.5) / self.cw - 0.5, self.cols, tx)
-        self.zy = self._axis((np.arange(self.H) - self.oy + 0.5) / self.ch - 0.5, self.rows, ty)
+        self.zx = self._axis((np.arange(self.W) - self.ox + 0.5) * self.cols / self.latW - 0.5, self.cols, tx)
+        self.zy = self._axis((np.arange(self.H) - self.oy + 0.5) * self.rows / self.latH - 0.5, self.rows, ty)
         self.curve_trunc = sampler_truncates(sampler, int(o["curveN"]), 1)[0]   # the drive-curve LUT: curveN x 1
         xs = np.arange(self.W); ys = np.arange(self.H)
-        self.in_lattice = ((ys >= self.oy) & (ys < self.oy + self.rows * self.ch))[:, None] & \
-                          ((xs >= self.ox) & (xs < self.ox + self.cols * self.cw))[None, :]
+        self.in_lattice = ((ys >= self.oy) & (ys < self.oy + self.latH))[:, None] & \
+                          ((xs >= self.ox) & (xs < self.ox + self.latW))[None, :]
 
     def _axis(self, t, n, trunc=False):
         i0 = np.floor(t).astype(int)
@@ -498,18 +501,56 @@ class Emu:
         sparse, solid per zone from the layer's floored statistic, and — over ALL the zone's pixels, no drive-floor
         gate — the background b (darkest pixel), the un-gated sum and the effective lit area ABOVE the background
         a_eff = (sum - b n) / (peak_all - b); spk = the speck-zone flag. A zone whose peak is within max(STAR_FLAT_ABS,
-        STAR_FLAT_REL x peak) of its background is flat: not star-like, never divided. (The lattice lies inside the frame
-        — FaldLatticeFits — so every zone has n = cellW x cellH pixels; the shader counts the in-frame ones.)"""
+        STAR_FLAT_REL x peak) of its background is flat: not star-like, never divided."""
         s = np.minimum(img.max(axis=0), self.white)
-        s = s[self.oy: self.oy + self.rows * self.ch, self.ox: self.ox + self.cols * self.cw]
-        blocks = s.reshape(self.rows, self.ch, self.cols, self.cw)
-        lit = blocks > self.floor
-        peak = np.where(lit, blocks, 0.0).max(axis=(1, 3)).astype(np.float32)
-        total = np.where(lit, blocks, 0.0).astype(np.float32).sum(axis=(1, 3), dtype=np.float32)
-        peak_all = blocks.max(axis=(1, 3)).astype(np.float32)
-        b = blocks.min(axis=(1, 3)).astype(np.float32)
-        sum_all = blocks.astype(np.float32).sum(axis=(1, 3), dtype=np.float32)
-        n = f32(self.cw * self.ch)
+        if not self.fractional:
+            s = s[self.oy: self.oy + self.latH, self.ox: self.ox + self.latW]
+            blocks = s.reshape(self.rows, self.ch, self.cols, self.cw)
+            lit = blocks > self.floor
+            peak = np.where(lit, blocks, 0.0).max(axis=(1, 3)).astype(np.float32)
+            total = np.where(lit, blocks, 0.0).astype(np.float32).sum(axis=(1, 3), dtype=np.float32)
+            peak_all = blocks.max(axis=(1, 3)).astype(np.float32)
+            b = blocks.min(axis=(1, 3)).astype(np.float32)
+            sum_all = blocks.astype(np.float32).sum(axis=(1, 3), dtype=np.float32)
+            n = f32(self.cw * self.ch)
+            drive, _ = self.zone_drive(blocks, peak, total)
+            flat = blocks.astype(np.float32).transpose(0, 2, 1, 3).reshape(self.rows, self.cols, -1)
+            ly_, lx_ = np.divmod(np.arange(self.ch * self.cw), self.cw)
+            key = np.maximum(np.abs(2 * lx_ - (self.cw - 1)) * self.ch, np.abs(2 * ly_ - (self.ch - 1)) * self.cw).astype(np.int64)
+            order = key * (self.cw * self.ch) + (self.cw * self.ch - 1 - np.arange(self.ch * self.cw))
+            arg = np.argmax(np.where(flat >= flat.max(axis=2, keepdims=True), order[None, None, :], -1), axis=2)
+        else:
+            s = s[self.oy: self.oy + self.latH, self.ox: self.ox + self.latW].astype(np.float32)
+            peak = np.zeros((self.rows, self.cols), dtype=np.float32)
+            total = np.zeros((self.rows, self.cols), dtype=np.float32)
+            peak_all = np.zeros((self.rows, self.cols), dtype=np.float32)
+            b = np.zeros((self.rows, self.cols), dtype=np.float32)
+            sum_all = np.zeros((self.rows, self.cols), dtype=np.float32)
+            arg = np.zeros((self.rows, self.cols), dtype=np.int64)
+            lsum = np.zeros((self.rows, self.cols), dtype=np.float32)
+            n = (self.zh[:, None] * self.zw[None, :]).astype(np.float32)
+            for r in range(self.rows):
+                y0, y1 = self.y_edges[r], self.y_edges[r + 1]
+                zh = y1 - y0
+                for c in range(self.cols):
+                    x0, x1 = self.x_edges[c], self.x_edges[c + 1]
+                    zw = x1 - x0
+                    blk = s[y0:y1, x0:x1]
+                    lit = blk > self.floor
+                    if np.any(lit):
+                        peak[r, c] = float(np.where(lit, blk, 0.0).max())
+                        total[r, c] = float(np.where(lit, blk, 0.0).sum(dtype=np.float32))
+                    peak_all[r, c] = float(blk.max())
+                    b[r, c] = float(blk.min())
+                    sum_all[r, c] = float(blk.sum(dtype=np.float32))
+                    if self.statKind == 1:
+                        lsum[r, c] = float(np.log(np.maximum(blk, self.ctxEps)).astype(np.float32).sum(dtype=np.float32))
+                    flat = blk.reshape(-1)
+                    ly_, lx_ = np.divmod(np.arange(zh * zw), zw)
+                    key = np.maximum(np.abs(2 * lx_ - (zw - 1)) * zh, np.abs(2 * ly_ - (zh - 1)) * zw).astype(np.int64)
+                    order = key * (zw * zh) + (zw * zh - 1 - np.arange(zh * zw))
+                    arg[r, c] = int(np.argmax(np.where(flat >= flat.max(), order, -1)))
+            drive, _ = self._zone_drive_from_sums(peak, total, n, lsum if self.statKind == 1 else None)
         has = peak > 0
         span = (peak_all - b).astype(np.float32)
         speck = span > np.maximum(f32(STAR_FLAT_ABS), f32(STAR_FLAT_REL) * peak_all)
@@ -517,19 +558,11 @@ class Emu:
         sparse = np.where(has & speck, 1.0 - star_smooth(sp.area_lo, sp.area_hi, a_eff), 0.0)
         if sp.peak_hi > 0.0:
             sparse = sparse * (1.0 - star_smooth(sp.peak_hi, 2.0 * sp.peak_hi, peak))
-        drive, _ = self.zone_drive(blocks, peak, total)
         solid = np.where(has, (1.0 - sparse) * drive, 0.0)
         ln_b = np.log(np.maximum(b, f32(1e-12))).astype(np.float32)
-        # the zone-local position of the brightest pixel (float32 values as the GPU compares them; ties: nearest the
-        # zone border — largest max(|2 lx - (cw - 1)| ch, |2 ly - (ch - 1)| cw) — then the first in row-major order)
-        flat = blocks.astype(np.float32).transpose(0, 2, 1, 3).reshape(self.rows, self.cols, -1)
-        ly_, lx_ = np.divmod(np.arange(self.ch * self.cw), self.cw)
-        key = np.maximum(np.abs(2 * lx_ - (self.cw - 1)) * self.ch, np.abs(2 * ly_ - (self.ch - 1)) * self.cw).astype(np.int64)
-        order = key * (self.cw * self.ch) + (self.cw * self.ch - 1 - np.arange(self.ch * self.cw))
-        arg = np.argmax(np.where(flat >= flat.max(axis=2, keepdims=True), order[None, None, :], -1), axis=2)
         return {"peak": peak, "total": total, "sparse": sparse.astype(np.float32), "solid": solid.astype(np.float32),
-                "b": b, "ln_b": ln_b, "sum_all": sum_all, "a_eff": a_eff, "arg": arg,       # arg = ly * cellW + lx
-                "spk": has & speck & (a_eff < f32(sp.area_hi))}     # spk: the speck-zone flag (a star-sized area above the background)
+                "b": b, "ln_b": ln_b, "sum_all": sum_all, "a_eff": a_eff, "arg": arg,
+                "spk": has & speck & (a_eff < f32(sp.area_hi))}
 
     def star_plan(self, st, sp: StarfieldParams):
         """g_faldStarWeightSource (S1) + g_faldStarPlanSource (S2), float32: the tapered protection field, the zone
@@ -590,11 +623,13 @@ class Emu:
         corner shared with a neighbour of LARGER peak whose own brightest pixel lies within STAR_FLANK_NEAR_PX of that
         edge (and, along the edge, within STAR_FLANK_NEAR_PX of this zone's); + the number of neighbours that fulfil the same
         geometry with an EQUAL peak."""
-        cw, ch = self.cw, self.ch
-        ly, lx = np.divmod(arg, cw)
+        zw_grid = np.broadcast_to(self.zw[None, :], peak.shape)
+        zh_grid = np.broadcast_to(self.zh[:, None], peak.shape)
+        ly, lx = np.divmod(arg, zw_grid)
         rows, cols = peak.shape
         pad = lambda a: np.pad(a, 1, mode="constant")
         pp, px, py = pad(peak), pad(lx), pad(ly)
+        pzw, pzh = pad(zw_grid), pad(zh_grid)
         flank = np.zeros((rows, cols), dtype=bool)
         equal = np.zeros((rows, cols), dtype=int)
         for dy in (-1, 0, 1):
@@ -604,16 +639,17 @@ class Emu:
                 sl = (slice(1 + dy, 1 + dy + rows), slice(1 + dx, 1 + dx + cols))
                 ok = (pp[sl] >= peak) & (pp[sl] > 0)                     # larger = flank, equal = a partner sharing the vote
                 nx, ny = px[sl], py[sl]
+                nzw, nzh = pzw[sl], pzh[sl]
                 if dx == 1:
-                    ok &= (lx >= cw - STAR_FLANK_PX) & (nx < STAR_FLANK_NEAR_PX)
+                    ok &= (lx >= zw_grid - STAR_FLANK_PX) & (nx < STAR_FLANK_NEAR_PX)
                 elif dx == -1:
-                    ok &= (lx < STAR_FLANK_PX) & (nx >= cw - STAR_FLANK_NEAR_PX)
+                    ok &= (lx < STAR_FLANK_PX) & (nx >= nzw - STAR_FLANK_NEAR_PX)
                 else:
                     ok &= np.abs(lx - nx) <= STAR_FLANK_NEAR_PX
                 if dy == 1:
-                    ok &= (ly >= ch - STAR_FLANK_PX) & (ny < STAR_FLANK_NEAR_PX)
+                    ok &= (ly >= zh_grid - STAR_FLANK_PX) & (ny < STAR_FLANK_NEAR_PX)
                 elif dy == -1:
-                    ok &= (ly < STAR_FLANK_PX) & (ny >= ch - STAR_FLANK_NEAR_PX)
+                    ok &= (ly < STAR_FLANK_PX) & (ny >= nzh - STAR_FLANK_NEAR_PX)
                 else:
                     ok &= np.abs(ly - ny) <= STAR_FLANK_NEAR_PX
                 flank |= ok & (pp[sl] > peak)
@@ -628,8 +664,12 @@ class Emu:
         ln_t = self.sample_zone(plan["ln_t"])
         m = img.max(axis=0)
         own = np.zeros((self.H, self.W), dtype=bool)                    # the own-zone gate: a nearest-zone Load of spk
-        own[self.oy: self.oy + self.rows * self.ch, self.ox: self.ox + self.cols * self.cw] = \
-            np.repeat(np.repeat(plan["spk"], self.ch, axis=0), self.cw, axis=1)
+        if not self.fractional:
+            own[self.oy: self.oy + self.latH, self.ox: self.ox + self.latW] = \
+                np.repeat(np.repeat(plan["spk"], self.ch, axis=0), self.cw, axis=1)
+        else:
+            own[self.oy: self.oy + self.latH, self.ox: self.ox + self.latW] = \
+                np.repeat(np.repeat(plan["spk"], self.zh, axis=0), self.zw, axis=1)
         live = (w_px > 0.0) & (m > 0.0) & own & self.in_lattice
         safe = np.maximum(m, 1e-12)
         t_px = np.exp(ln_t)
@@ -693,16 +733,10 @@ class Emu:
         return np.where(stat32 < f32(self.floor), 0.0, d).astype(np.float32)
 
     # ---- the zone statistic -> drive (both the stat pass and the starfield's S0 `solid`)
-    def zone_drive(self, blocks, peak, total):
-        """Drive per zone from the zone's pixels ``blocks`` (rows, ch, cols, cw; brightest channel capped at white), its
-        lit peak and lit sum: kind 0 = drive_of(min(peak, total / A0)); kind 1 (P10, FLD5) = the context statistic
-        (geometric mean of max(s, eps) over ALL the zone's pixels -> w, gamma; black-only floor in drive space).
-        Returns (drive, stat)."""
+    def _zone_drive_from_sums(self, peak, total, n, lsum=None):
         if self.statKind != 1:
             stat = np.minimum(peak, total / f32(self.area0)).astype(np.float32)
             return self.drive_of(stat), stat
-        n = f32(blocks.shape[1] * blocks.shape[3])
-        lsum = np.log(np.maximum(blocks, self.ctxEps)).astype(np.float32).sum(axis=(1, 3), dtype=np.float32)
         m = np.exp(lsum / n).astype(np.float32)
         w = (m / (self.ctxM0 + m)).astype(np.float32)
         gam = (self.ctxGLit + (f32(1.0) - self.ctxGLit) * (f32(1.0) - w)).astype(np.float32)
@@ -711,27 +745,72 @@ class Emu:
         fl = np.where(peak > 0, self.ctxFloor * (f32(1.0) - w) * self.drive_of(peak), f32(0.0)).astype(np.float32)
         return np.maximum(self.drive_of(stat), fl).astype(np.float32), stat
 
+    def zone_drive(self, blocks, peak, total):
+        """Drive per zone from the zone's pixels ``blocks`` (rows, ch, cols, cw; brightest channel capped at white), its
+        lit peak and lit sum: kind 0 = drive_of(min(peak, total / A0)); kind 1 (P10, FLD5) = the context statistic
+        (geometric mean of max(s, eps) over ALL the zone's pixels -> w, gamma; black-only floor in drive space).
+        Returns (drive, stat)."""
+        if self.statKind != 1:
+            return self._zone_drive_from_sums(peak, total, f32(blocks.shape[1] * blocks.shape[3]))
+        n = f32(blocks.shape[1] * blocks.shape[3])
+        lsum = np.log(np.maximum(blocks, self.ctxEps)).astype(np.float32).sum(axis=(1, 3), dtype=np.float32)
+        return self._zone_drive_from_sums(peak, total, n, lsum)
+
     # ---- CS stat (lattice cells only; pixels outside the frame do not count)
     def stat_drive(self, img):
         s = np.minimum(img.max(axis=0), self.white)
-        s = s[self.oy: self.oy + self.rows * self.ch, self.ox: self.ox + self.cols * self.cw]
-        blocks = s.reshape(self.rows, self.ch, self.cols, self.cw)
-        lit = blocks > self.floor
-        m = np.where(lit, blocks, 0.0).max(axis=(1, 3))
-        tot = np.where(lit, blocks, 0.0).astype(np.float32).sum(axis=(1, 3), dtype=np.float32)
-        return self.zone_drive(blocks, m, tot)
+        s = s[self.oy: self.oy + self.latH, self.ox: self.ox + self.latW]
+        if not self.fractional:
+            blocks = s.reshape(self.rows, self.ch, self.cols, self.cw)
+            lit = blocks > self.floor
+            m = np.where(lit, blocks, 0.0).max(axis=(1, 3))
+            tot = np.where(lit, blocks, 0.0).astype(np.float32).sum(axis=(1, 3), dtype=np.float32)
+            return self.zone_drive(blocks, m, tot)
+        m = np.zeros((self.rows, self.cols), dtype=np.float32)
+        tot = np.zeros((self.rows, self.cols), dtype=np.float32)
+        lsum = np.zeros((self.rows, self.cols), dtype=np.float32) if self.statKind == 1 else None
+        n = (self.zh[:, None] * self.zw[None, :]).astype(np.float32)
+        for r in range(self.rows):
+            y0, y1 = self.y_edges[r], self.y_edges[r + 1]
+            for c in range(self.cols):
+                x0, x1 = self.x_edges[c], self.x_edges[c + 1]
+                blk = s[y0:y1, x0:x1]
+                lit = blk > self.floor
+                if np.any(lit):
+                    m[r, c] = float(np.where(lit, blk, 0.0).max())
+                    tot[r, c] = float(np.where(lit, blk, 0.0).astype(np.float32).sum(dtype=np.float32))
+                if lsum is not None:
+                    lsum[r, c] = float(np.log(np.maximum(blk, self.ctxEps)).astype(np.float32).sum(dtype=np.float32))
+        return self._zone_drive_from_sums(m, tot, n, lsum)
 
     # ---- CS stat, the boost part (u1): per zone, LIT-or-DIM / LIT-or-MEAN on the pixel's brightest channel (NOT capped
     # at white). Rule 1 sums pow(mc, gamma) over the pixels with mc > 0 in the shader's order (zone_pow_sum).
     def stat_active(self, img):
-        mc = img.max(axis=0)[self.oy: self.oy + self.rows * self.ch, self.ox: self.ox + self.cols * self.cw].astype(np.float32)
-        blocks = mc.reshape(self.rows, self.ch, self.cols, self.cw)
-        n = f32(self.cw * self.ch)
-        lit_f = (blocks > self.litNits).sum(axis=(1, 3)).astype(np.float32) / n
-        if self.boostRule == 1:
-            return (lit_f > self.litFrac) | (self.zone_pow_sum(blocks) / n >= self.meanThresh)
-        dim_f = (blocks > self.dimNits).sum(axis=(1, 3)).astype(np.float32) / n
-        return (lit_f > self.litFrac) | (dim_f > self.dimFrac)
+        mc = img.max(axis=0)[self.oy: self.oy + self.latH, self.ox: self.ox + self.latW].astype(np.float32)
+        if not self.fractional:
+            blocks = mc.reshape(self.rows, self.ch, self.cols, self.cw)
+            n = f32(self.cw * self.ch)
+            lit_f = (blocks > self.litNits).sum(axis=(1, 3)).astype(np.float32) / n
+            if self.boostRule == 1:
+                return (lit_f > self.litFrac) | (self.zone_pow_sum(blocks) / n >= self.meanThresh)
+            dim_f = (blocks > self.dimNits).sum(axis=(1, 3)).astype(np.float32) / n
+            return (lit_f > self.litFrac) | (dim_f > self.dimFrac)
+        active = np.zeros((self.rows, self.cols), dtype=bool)
+        for r in range(self.rows):
+            y0, y1 = self.y_edges[r], self.y_edges[r + 1]
+            for c in range(self.cols):
+                x0, x1 = self.x_edges[c], self.x_edges[c + 1]
+                blk = mc[y0:y1, x0:x1]
+                n = f32(blk.size)
+                lit_f = f32((blk > self.litNits).sum()) / n
+                if self.boostRule == 1:
+                    vals = self._pow32(blk.reshape(1, 1, -1))
+                    pw = self.zone_sweep_sum(vals)[0, 0]
+                    active[r, c] = bool((lit_f > self.litFrac) or (pw / n >= self.meanThresh))
+                else:
+                    dim_f = f32((blk > self.dimNits).sum()) / n
+                    active[r, c] = bool((lit_f > self.litFrac) or (dim_f > self.dimFrac))
+        return active
 
     def zone_pow_sum(self, blocks):
         """(rows, cols) float32: per zone the shader's sum of pow(mc, meanGamma) over its pixels with mc > 0, in the

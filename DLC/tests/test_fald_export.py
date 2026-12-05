@@ -183,13 +183,29 @@ def test_panelfile_reads_the_lattice_like_the_cpp_loader(tmp_path):
             read_panel_file(patched(words, "bad.bin"))
 
 
-def test_gpuemu_refuses_a_fractional_lattice(tmp_path):
-    """The GPU-order twin reshapes the lattice into equal blocks: it must refuse a fractional pitch, not mis-sweep it."""
+def test_gpuemu_and_core2emu_support_fractional_lattice(tmp_path):
+    """Emu and CoreEmu emulate fractional-pitch lattices using HLSL ZoneEdgeX/Y spans."""
+    from dlc.fald.core2emu import CoreEmu
     from dlc.fald.gpuemu import Emu
     from dlc.fald.panelfile import read_panel_file
     p = FaldParams(width=960, height=540, cols=12, rows=12)
     export_panel_params(FaldModel(p), tmp_path / "f.bin", frame=(1000, 540))
     o = read_panel_file(tmp_path / "f.bin")
     assert o["fractional"]
-    with pytest.raises(ValueError, match="fractional"):
-        Emu(o, width=1000, height=540)
+    emu = Emu(o, width=1000, height=540)
+    assert emu.latW == 1000 and emu.latH == 540 and sum(emu.zw) == 1000 and sum(emu.zh) == 540
+    img = np.full((3, 540, 1000), 100.0, dtype=np.float32)
+    d, _ = emu.stat_drive(img)
+    assert d.shape == (12, 12) and np.all(np.isfinite(d)) and np.all(d > 0.0)
+    cemu = CoreEmu(o, width=1000, height=540)
+    P, M, lnG = cemu.core_stats(img)
+    assert P.shape == (12, 12) and np.allclose(P, 100.0) and np.allclose(M, 100.0)
+    pn = cemu.node_peaks(img)
+    assert pn.shape == (12 * o["sub"], 12 * o["sub"]) and np.allclose(pn, 100.0)
+
+
+def test_export_runtime_compat_refuses_fld5(tmp_path):
+    """Runtime-compatible export refuses experimental FLD5 (ctxpow) because DesktopLUT C++ loads FLD1-FLD4."""
+    p = FaldParams(width=960, height=540, cols=12, rows=12, stat_kind="ctxpow")
+    with pytest.raises(ValueError, match="FLD5"):
+        export_panel_params(FaldModel(p), tmp_path / "ctx.bin", require_runtime_compat=True)

@@ -20,7 +20,7 @@ inline bool MatInv3(const float m[9], float out[9]) {
     float det = m[0] * (m[4] * m[8] - m[5] * m[7]) -
                 m[1] * (m[3] * m[8] - m[5] * m[6]) +
                 m[2] * (m[3] * m[7] - m[4] * m[6]);
-    if (fabs(det) < 1e-10f) return false;
+    if (!std::isfinite(det) || fabsf(det) < 1e-10f) return false;
     float invDet = 1.0f / det;
     out[0] = (m[4] * m[8] - m[5] * m[7]) * invDet;
     out[1] = (m[2] * m[7] - m[1] * m[8]) * invDet;
@@ -31,6 +31,7 @@ inline bool MatInv3(const float m[9], float out[9]) {
     out[6] = (m[3] * m[7] - m[4] * m[6]) * invDet;
     out[7] = (m[1] * m[6] - m[0] * m[7]) * invDet;
     out[8] = (m[0] * m[4] - m[1] * m[3]) * invDet;
+    for (int i = 0; i < 9; i++) if (!std::isfinite(out[i])) return false;
     return true;
 }
 

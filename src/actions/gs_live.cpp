@@ -149,8 +149,10 @@ void EndGsEdit(bool keep) {
     // scanout, and only then is the identity profile dropped: never a frame with nothing associated.
     StopMhcPreviewDraw(g_edit.preview);
     g_mhcEditDialogOpen.store(false);
-    if (RegenerateMhcIfActive(mon, hdr) == MhcRegenResult::Failed)
+    if (RegenerateMhcIfActive(mon, hdr) == MhcRegenResult::Failed) {
+        RestoreMhcScanout(g_edit.preview);
         notify::Post(notify::Sev::Warning, mon, L"mhc", L"MHC profile not updated (source file unreadable?)");
+    }
     EndMhcPreview(g_edit.preview);
     UpdateMhcFlagsLive(mon);
     StopPreviewProcessing(g_edit);

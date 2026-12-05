@@ -26,7 +26,7 @@ void CalculatePrimariesMatrix(const DisplayPrimariesData& src, const DisplayPrim
         float det = m[0] * (m[4] * m[8] - m[5] * m[7]) -
                     m[1] * (m[3] * m[8] - m[5] * m[6]) +
                     m[2] * (m[3] * m[7] - m[4] * m[6]);
-        if (fabs(det) < 1e-10f) return false;
+        if (!std::isfinite(det) || fabsf(det) < 1e-10f) return false;
         float invDet = 1.0f / det;
         out[0] = (m[4] * m[8] - m[5] * m[7]) * invDet;
         out[1] = (m[2] * m[7] - m[1] * m[8]) * invDet;
@@ -37,12 +37,14 @@ void CalculatePrimariesMatrix(const DisplayPrimariesData& src, const DisplayPrim
         out[6] = (m[3] * m[7] - m[4] * m[6]) * invDet;
         out[7] = (m[1] * m[6] - m[0] * m[7]) * invDet;
         out[8] = (m[0] * m[4] - m[1] * m[3]) * invDet;
+        for (int i = 0; i < 9; i++) if (!std::isfinite(out[i])) return false;
         return true;
     };
 
     // Convert chromaticity (x, y) to XYZ (assuming Y=1)
     auto xyToXYZ = [](float x, float y, float* X, float* Y, float* Z) {
-        if (y < 1e-6f) y = 1e-6f;
+        if (!std::isfinite(x)) x = 0.3127f;
+        if (!std::isfinite(y) || y < 1e-6f) y = 1e-6f;
         *X = x / y;
         *Y = 1.0f;
         *Z = (1.0f - x - y) / y;

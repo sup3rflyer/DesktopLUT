@@ -147,12 +147,21 @@ bool InstallMHC2ProfileFile(const std::wstring& profilePath) {
 
     // Delete existing file from system color directory so InstallColorProfileW
     // actually copies the new file (it won't overwrite existing files)
-    DeleteFileW(sysColorPath.c_str());
+    bool deletedOld = DeleteFileW(sysColorPath.c_str()) != FALSE;
+    const bool oldExisted = !deletedOld && (GetLastError() != ERROR_FILE_NOT_FOUND);
 
     // Install profile to system color directory (copies from profilePath)
     if (!g_pfnInstallColorProfile(nullptr, profilePath.c_str())) {
         DWORD err = GetLastError();
-        if (err != 183) {  // ERROR_ALREADY_EXISTS
+        if (err == ERROR_ALREADY_EXISTS && oldExisted) {
+            // Existing file couldn't be deleted before InstallColorProfileW (e.g. reused identity name);
+            // overwrite it directly so Windows does not keep stale bytes.
+            if (!CopyFileW(profilePath.c_str(), sysColorPath.c_str(), FALSE)) {
+                std::cerr << "MHC2: InstallColorProfileW ERROR_ALREADY_EXISTS and CopyFileW failed: "
+                          << GetLastError() << std::endl;
+                return false;
+            }
+        } else if (err != ERROR_ALREADY_EXISTS) {
             std::cerr << "MHC2: InstallColorProfileW failed: " << err << std::endl;
             return false;
         }
@@ -308,33 +317,29 @@ void CleanupOrphanedMhcProfiles() {
     const ULONGLONG keepAfter = ((ULONGLONG)nowFt.dwHighDateTime << 32 | nowFt.dwLowDateTime) - kRecentFt;
     auto ftValue = [](const FILETIME& ft) { return (ULONGLONG)ft.dwHighDateTime << 32 | ft.dwLowDateTime; };
 
-    // Build set of profile names currently referenced by settings
+    // Build set of profile names currently referenced by settings (case-insensitive for NTFS)
+    auto toLowerName = [](std::wstring s) {
+        for (auto& ch : s) ch = (wchar_t)towlower(ch);
+        return s;
+    };
     std::set<std::wstring> activeProfiles;
     {
         std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
         // Live AND parked displays: a panel that is powered off right now still owns
         // its profile files, and must find them intact when it comes back.
         auto collect = [&](const MonitorSettings& ms) {
-            // Keep the active profile name explicitly (mirrors SweepStaleMhcAssociations).
-            // The profileName == permNames[activePerm] invariant holds by convention, but a
-            // stale or hand-edited INI can break it; without this the active profile's file
-            // could be deleted at startup, after which verify reports "file missing" and
-            // never restores it.
-            if (!ms.sdrMHC.profileName.empty()) activeProfiles.insert(ms.sdrMHC.profileName);
-            if (!ms.hdrMHC.profileName.empty()) activeProfiles.insert(ms.hdrMHC.profileName);
-            // A live edit's identity scanout profile (mhc_preview.h) is in use until the edit ends.
-            if (!ms.sdrMHC.previewScanoutName.empty()) activeProfiles.insert(ms.sdrMHC.previewScanoutName);
-            if (!ms.hdrMHC.previewScanoutName.empty()) activeProfiles.insert(ms.hdrMHC.previewScanoutName);
+            if (!ms.sdrMHC.profileName.empty()) activeProfiles.insert(toLowerName(ms.sdrMHC.profileName));
+            if (!ms.hdrMHC.profileName.empty()) activeProfiles.insert(toLowerName(ms.hdrMHC.profileName));
+            if (!ms.sdrMHC.previewScanoutName.empty()) activeProfiles.insert(toLowerName(ms.sdrMHC.previewScanoutName));
+            if (!ms.hdrMHC.previewScanoutName.empty()) activeProfiles.insert(toLowerName(ms.hdrMHC.previewScanoutName));
             for (int k = 0; k < MHCSettings::PERM_COUNT; k++) {
                 if (!ms.sdrMHC.permNames[k].empty())
-                    activeProfiles.insert(ms.sdrMHC.permNames[k]);
+                    activeProfiles.insert(toLowerName(ms.sdrMHC.permNames[k]));
                 if (!ms.hdrMHC.permNames[k].empty())
-                    activeProfiles.insert(ms.hdrMHC.permNames[k]);
+                    activeProfiles.insert(toLowerName(ms.hdrMHC.permNames[k]));
             }
-            // The refresh-trim stash: variants for the other rates, kept for this run (not saved: after a restart
-            // they are orphans like any forgotten variant).
-            for (const auto& e : ms.sdrMHC.trimStash) activeProfiles.insert(e.name);
-            for (const auto& e : ms.hdrMHC.trimStash) activeProfiles.insert(e.name);
+            for (const auto& e : ms.sdrMHC.trimStash) activeProfiles.insert(toLowerName(e.name));
+            for (const auto& e : ms.hdrMHC.trimStash) activeProfiles.insert(toLowerName(e.name));
         };
         for (const auto& ms : g_gui.monitorSettings) collect(ms);
         for (const auto& ms : g_gui.parkedSettings) collect(ms);
@@ -364,7 +369,7 @@ void CleanupOrphanedMhcProfiles() {
         std::wstring fileName = fd.cFileName;
         if (IsMhcIdentityProfileName(fileName)) continue;
         if (ftValue(fd.ftCreationTime) >= keepAfter || ftValue(fd.ftLastWriteTime) >= keepAfter) continue;   // just installed
-        if (activeProfiles.find(fileName) == activeProfiles.end()) {
+        if (activeProfiles.find(toLowerName(fileName)) == activeProfiles.end()) {
             std::wstring fullPath = colorDir + fileName;
             if (DeleteFileW(fullPath.c_str())) {
                 std::wcout << L"MHC cleanup: deleted orphaned " << fileName << std::endl;
@@ -857,6 +862,8 @@ void ReapplyAllMhcProfiles() {
 
         DisplayInfo displayInfo;
         if (!GetDisplayInfoForMonitor(i, displayInfo)) continue;
+        // Another display owns the colour profile store: never overwrite its association.
+        if (MhcSourceYieldsStore(displayInfo.adapterId, displayInfo.sourceId)) continue;
 
         // Reapply SDR profile
         if (snap.sdrEnabled && !snap.sdrName.empty()) {

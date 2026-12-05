@@ -195,6 +195,10 @@ bool InitFaldShaders() {
 
 bool InitFaldShadersFrom(const FaldShaderSources& src) {
     if (!g_device) return false;
+    struct ShaderFailGuard {
+        bool ok = false;
+        ~ShaderFailGuard() { if (!ok) ReleaseFaldShaders(); }
+    } guard;
     ID3DBlob* b = nullptr;
     std::string common = src.common;
     if (!CompileOne(common + src.stat, "FaldStatCS", "cs_5_0", &b)) return false;
@@ -266,6 +270,7 @@ bool InitFaldShadersFrom(const FaldShaderSources& src) {
             std::cerr << "[FALD] core round 2 shaders unavailable (the setting runs as off): " << cerr2 << std::endl;
     }
     if (!InitFaldStates()) return false;
+    guard.ok = true;
     std::cout << "FALD correction shaders: compiled" << std::endl;
     return true;
 }
@@ -549,6 +554,11 @@ static bool MakeFloat4View(ID3D11Buffer* buf, size_t floats, ID3D11ShaderResourc
 
 static bool Build(MonitorContext* ctx, FaldResources* r, const std::wstring& path) {
     ReleaseAll(r);
+    struct BuildFailGuard {
+        FaldResources* res;
+        bool ok = false;
+        ~BuildFailGuard() { if (!ok) ReleaseAll(res); }
+    } buildGuard{ r };
     r->paramsPath = path;
     r->width = ctx->width; r->height = ctx->height;
     r->builtForHdr = ctx->isHDREnabled;
@@ -654,16 +664,17 @@ static bool Build(MonitorContext* ctx, FaldResources* r, const std::wstring& pat
     cbd.ByteWidth = FALD_CB_BYTES;   // 80 words, see FaldCB
     cbd.Usage = D3D11_USAGE_DYNAMIC; cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     if (FAILED(g_device->CreateBuffer(&cbd, nullptr, &r->cb))) { r->lastError = "constant buffer"; return false; }
-    r->valid = true;
-    r->lastError.clear();
-    ComputeFlatResponse(r);
-    FaldCoreTimingCreate(&r->coreTiming, g_device);   // the rate-cap governor's GPU timing (without it the layer is never capped)
     // the conv auto-tune (shared/fald_conv_tune.h): its scratch outputs, its timing ring, then the cache or tuning
     if (!MakeRWTexture(p.cols * p.sub, p.rows * p.sub, &r->tuneTrueTex, &r->tuneTrueUAV, &r->tuneTrueSRV)) { r->lastError = "tune scratch (B_true)"; return false; }
     if (!MakeRWTexture(p.cols * p.sub, p.rows * p.sub, &r->tuneEstTex, &r->tuneEstUAV, &r->tuneEstSRV)) { r->lastError = "tune scratch (B_est)"; return false; }
     if (!MakeRWTexture(p.cols * p.sub, p.rows * p.sub, &r->tuneFieldsTex, &r->tuneFieldsUAV, &r->tuneFieldsSRV, DXGI_FORMAT_R32G32B32A32_FLOAT)) { r->lastError = "tune scratch (fields)"; return false; }
+    ComputeFlatResponse(r);
+    FaldCoreTimingCreate(&r->coreTiming, g_device);   // the rate-cap governor's GPU timing (without it the layer is never capped)
     FaldCoreTimingCreate(&r->tuneTiming, g_device);
     StartConvTune(r);
+    r->valid = true;
+    r->lastError.clear();
+    buildGuard.ok = true;
     std::cout << "[FALD] Monitor " << ctx->index << " resources ready: " << p.cols << "x" << p.rows << " cells on a "
               << p.latW << "x" << p.latH << "-px lattice (" << (FaldLatticeFractional(p) ? "fractional pitch, " : "")
               << "zones up to " << p.cellW << "x" << p.cellH << " px), sub " << p.sub << ", white " << p.white << " nits, transfer "
@@ -848,7 +859,7 @@ static const StatDispatch kStatPartial = { true, false, 0, 0 };
 static void RunStat(FaldResources* r, uint32_t roundIdx, StatDispatch d = kStatFull) {
     const FaldPanelParams& p = r->params;
     if (d.partial && !d.indirect && r->touched.empty()) return;   // no touched zone: nothing to sweep (no zero-group dispatch)
-    r->runMode = (r->runMode & ~0xFFu) | (d.partial ? 1u : 0u);   // the sweep's zones: the group's or the list's
+    r->runMode = (r->runMode & ~0xFFu) | (d.partial ? 1u : (d.indirect ? 2u : 0u));   // 1 = list, 2 = full-lattice compare inside partial run, 0 = full
     FillCB(r, roundIdx);
     g_context->CSSetShader(g_faldStatCS, nullptr, 0);
     BindCommon(r, true);
@@ -913,7 +924,7 @@ static void RunDecide(FaldResources* r, uint32_t which, bool partial) {
 static void RunStarS0(FaldResources* r, bool partial, bool indirectFull = false, bool indirectPart = false) {
     const FaldPanelParams& p = r->params;
     if (partial && !indirectFull && r->touched.empty()) return;   // no touched zone: nothing to sweep (no zero-group dispatch)
-    r->runMode = (r->runMode & ~0xFFu) | (partial ? 1u : 0u);
+    r->runMode = (r->runMode & ~0xFFu) | (partial ? 1u : (indirectFull ? 2u : 0u));
     FillCB(r, 0);
     ID3D11ShaderResourceView* in2[2] = { r->interSRV, r->curveSRV };
     g_context->CSSetConstantBuffers(0, 1, &r->cb);
@@ -1057,9 +1068,9 @@ static std::string ConvTuneCachePath() {
     const size_t cut = dir.find_last_of(L"\\/");
     dir = cut == std::wstring::npos ? std::wstring() : dir.substr(0, cut + 1);
     const std::wstring w = dir + L"DesktopLUT_fald_conv_tune.txt";
-    const int n = WideCharToMultiByte(CP_ACP, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
     std::string s(n > 0 ? (size_t)n - 1 : 0, '\0');
-    if (n > 0) WideCharToMultiByte(CP_ACP, 0, w.c_str(), -1, &s[0], n, nullptr, nullptr);
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, &s[0], n, nullptr, nullptr);
     return s;
 }
 
@@ -1170,7 +1181,7 @@ static void RunGain(FaldResources* r, uint32_t roundIdx, bool indirect = false) 
     { FaldPassScope ps(roundIdx ? FALD_PASS_GAIN1 : FALD_PASS_GAIN0); g_context->Dispatch(gx, gy, 1); }
     UnbindCompute();
     // horizontal: A -> B
-    FillCB(r, 1, 0);
+    FillCB(r, roundIdx, 0);
     g_context->CSSetShader(g_faldBlurCS, nullptr, 0);
     BindCommon(r, true);
     g_context->CSSetShaderResources(9, 1, &r->gainASRV);
@@ -1178,7 +1189,7 @@ static void RunGain(FaldResources* r, uint32_t roundIdx, bool indirect = false) 
     { FaldPassScope ps(roundIdx ? FALD_PASS_BLURH1 : FALD_PASS_BLURH0); g_context->Dispatch(gx, gy, 1); }
     UnbindCompute();
     // vertical: B -> A
-    FillCB(r, 1, 1);
+    FillCB(r, roundIdx, 1);
     g_context->CSSetShader(g_faldBlurCS, nullptr, 0);
     BindCommon(r, true);
     g_context->CSSetShaderResources(9, 1, &r->gainBSRV);
@@ -1622,7 +1633,8 @@ void FaldRunPasses(MonitorContext* ctx, ID3D11RenderTargetView* finalRT, bool ne
     // The always-on core (FaldSettings::coreMode; shared/fald_core2.h): on = its zone / fine textures exist and its shaders
     // compiled; off = released, b3 / t41 / t42 / t48 unbound (CoreGain = identity) — today's layer bit for bit.
     r->core2Flags = FaldCore2FlagsOfMode(fs.coreMode);
-    if (r->core2Flags && FaldCore2ShadersReady()) {
+    const bool core2CapOk = !(r->core2Flags & FALD_CORE2_CAP) || FaldCore2CapFits(r->params.cols, r->params.rows, r->params.sub);
+    if (r->core2Flags && core2CapOk && FaldCore2ShadersReady()) {
         if (!r->core2) r->core2 = FaldCore2Create();
         r->core2On = FaldCore2Ensure(r->core2, g_device, r->params.cols, r->params.rows, r->params.sub, r->zoneSlices);
     } else if (r->core2 || r->core2On) {
@@ -1678,14 +1690,17 @@ void FaldRunPasses(MonitorContext* ctx, ID3D11RenderTargetView* finalRT, bool ne
         r->runMode = FaldRunModeWord(false, FaldConvSoOf(r->convVariant), 0);
         ID3D11RenderTargetView* nullRT0 = nullptr;
         g_context->OMSetRenderTargets(1, &nullRT0, nullptr);
-        // debug view 7's "filtered" map as the last full run bound it (mode 3 without clock textures runs as off)
-        const FaldDriveMap filtMap = (ts.mode == FALD_TEMPORAL_PANEL && clockOk) ? FALD_MAP_CLOCK_EST : FALD_MAP_DRIVE;
+        // debug view 7's "filtered" map as the last full run bound it (mode 3 without seeded clock textures runs as off)
+        const FaldDriveMap filtMap = (ts.mode == FALD_TEMPORAL_PANEL && clockOk && !r->clkSeeded && r->stateValid)
+            ? FALD_MAP_CLOCK_EST : FALD_MAP_DRIVE;
         RunPixel(ctx, r, finalRT, mapSrv(filtMap, 1));
         r->framesRun++; r->heldRuns++;
         r->lastPartial = false;
         r->stateComplete = false;              // the standing textures are not this frame's: the next run that is not held is full
+        r->heldPending = true;                 // static desktop: schedule a deferred full run once the spacing passes
         return;
     }
+    r->heldPending = false;
     const FaldTemporalRun trun = FaldTemporalBeginRun(r, ts, clockOk, qpcNow.QuadPart, qpcFreq.QuadPart, ctx->frameTimeExactMs);
     const bool panel = trun.panel;
     const FaldClockPlan plan = trun.clock;
@@ -1708,7 +1723,8 @@ void FaldRunPasses(MonitorContext* ctx, ID3D11RenderTargetView* finalRT, bool ne
     // the intermediate is read as an SRV
     ID3D11RenderTargetView* nullRT = nullptr;
     g_context->OMSetRenderTargets(1, &nullRT, nullptr);
-    const int tslot = FaldCoreTimingBegin(&r->coreTiming, g_context, r);   // the governor's timing of this full run
+    // Gate governor GPU timing strictly on full runs (!partial) so cheap partial runs never dilute the p90 window.
+    const int tslot = !partial ? FaldCoreTimingBegin(&r->coreTiming, g_context, r) : -1;
 
     // black-frame LED boost (panel files with a LUT): each round's boost comes from the zone flags of the frame the
     // panel receives in that round (the decide pass after its sweep finishes it from the persistent count), and is NOT
@@ -1781,7 +1797,7 @@ void FaldRunPasses(MonitorContext* ctx, ID3D11RenderTargetView* finalRT, bool ne
     // pixel pass: inter + fields -> finalRT (fullscreen triangle; g_vs already bound by the caller)
     RunPixel(ctx, r, finalRT, mapSrv(trun.debugFiltMap, 1));
     FaldCoreTimingEnd(&r->coreTiming, g_context, tslot);
-    if (r->convTune.Active()) TuneConvDispatch(r, mapSrv(trun.trueMap, 1), mapSrv(trun.estMap, 1));   // one timed dispatch
+    if (!partial && r->convTune.Active()) TuneConvDispatch(r, mapSrv(trun.trueMap, 1), mapSrv(trun.estMap, 1));   // one timed dispatch on full runs
     if (!dumpReq.dir.empty()) {
         ClientTokenImpersonateScope imp(dumpReq.token.get(), dumpReq.requireToken);
         if (imp.ok) DumpOutput(ctx, r, finalRT, dumpReq.dir);
@@ -1800,13 +1816,13 @@ void FaldRunPasses(MonitorContext* ctx, ID3D11RenderTargetView* finalRT, bool ne
 
 bool FaldSettlePending(const MonitorContext* ctx) {
     const FaldResources* r = ctx ? ctx->fald : nullptr;
-    return r && r->valid && FaldTemporalSettlePending(r);
+    return r && r->valid && (FaldTemporalSettlePending(r) || r->heldPending);
 }
 
 void FaldLayerIdle(MonitorContext* ctx) {
     FaldResources* r = ctx ? ctx->fald : nullptr;
     FaldTemporalIdle(r);
     if (r) {
-        r->stateComplete = false; r->fieldsStand = false;          // the previous run's textures stand for no frame the next run will see
+        r->stateComplete = false; r->fieldsStand = false; r->heldPending = false;   // the previous run's textures stand for no frame the next run will see
     }
 }

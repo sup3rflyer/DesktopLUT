@@ -92,12 +92,26 @@ class CoreEmu(Emu):
 
     # ---- the stat pass, round 0 (+)
     def core_stats(self, img):
-        mc = img.max(axis=0)[self.oy: self.oy + self.rows * self.ch, self.ox: self.ox + self.cols * self.cw].astype(np.float64)
-        b = mc.reshape(self.rows, self.ch, self.cols, self.cw)
-        n = self.ch * self.cw
-        P = np.minimum(b.max(axis=(1, 3)), self.white)
-        M = b.sum(axis=(1, 3)) / n
-        lnG = np.log(np.maximum(b, 0.05)).sum(axis=(1, 3)) / n
+        mc = img.max(axis=0)[self.oy: self.oy + self.latH, self.ox: self.ox + self.latW].astype(np.float64)
+        if not self.fractional:
+            b = mc.reshape(self.rows, self.ch, self.cols, self.cw)
+            n = self.ch * self.cw
+            P = np.minimum(b.max(axis=(1, 3)), self.white)
+            M = b.sum(axis=(1, 3)) / n
+            lnG = np.log(np.maximum(b, 0.05)).sum(axis=(1, 3)) / n
+            return P, M, lnG
+        P = np.zeros((self.rows, self.cols), dtype=np.float64)
+        M = np.zeros((self.rows, self.cols), dtype=np.float64)
+        lnG = np.zeros((self.rows, self.cols), dtype=np.float64)
+        for r in range(self.rows):
+            y0, y1 = self.y_edges[r], self.y_edges[r + 1]
+            for c in range(self.cols):
+                x0, x1 = self.x_edges[c], self.x_edges[c + 1]
+                blk = mc[y0:y1, x0:x1]
+                n = blk.size
+                P[r, c] = min(float(blk.max()), self.white)
+                M[r, c] = float(blk.sum()) / n
+                lnG[r, c] = float(np.log(np.maximum(blk, 0.05)).sum()) / n
         return P, M, lnG
 
     def core_zone(self, P, M, lnG):
@@ -115,9 +129,9 @@ class CoreEmu(Emu):
     def node_peaks(self, img):
         """per fine node the max of min(mc, white) over the pixels whose NEAREST node it is (the stat pass, round 0)"""
         S = self.sub
-        mc = np.minimum(img.max(axis=0), self.white)[self.oy: self.oy + self.rows * self.ch, self.ox: self.ox + self.cols * self.cw]
-        ty = (np.arange(self.rows * self.ch) + 0.5) * S / self.ch - 0.5
-        tx = (np.arange(self.cols * self.cw) + 0.5) * S / self.cw - 0.5
+        mc = np.minimum(img.max(axis=0), self.white)[self.oy: self.oy + self.latH, self.ox: self.ox + self.latW]
+        ty = (np.arange(self.latH) + 0.5) * (self.rows * S) / self.latH - 0.5
+        tx = (np.arange(self.latW) + 0.5) * (self.cols * S) / self.latW - 0.5
         ny = np.clip(np.floor(ty + 0.5).astype(int), 0, self.rows * S - 1)
         nx = np.clip(np.floor(tx + 0.5).astype(int), 0, self.cols * S - 1)
         out = np.zeros((self.rows * S, self.cols * S))
@@ -128,8 +142,8 @@ class CoreEmu(Emu):
     def cap_steps(self):
         """the min-plus cost per node step (x, y): s / 100 x the node pitch in px, in the shader's float32 order"""
         f32 = np.float32
-        sx = f32(f32(f32(self.cp.cap_s) * f32(0.01)) * f32(self.cols * self.cw)) / f32(self.cols * self.sub)
-        sy = f32(f32(f32(self.cp.cap_s) * f32(0.01)) * f32(self.rows * self.ch)) / f32(self.rows * self.sub)
+        sx = f32(f32(f32(self.cp.cap_s) * f32(0.01)) * f32(self.latW)) / f32(self.cols * self.sub)
+        sy = f32(f32(f32(self.cp.cap_s) * f32(0.01)) * f32(self.latH)) / f32(self.rows * self.sub)
         return float(sx), float(sy)
 
     @staticmethod

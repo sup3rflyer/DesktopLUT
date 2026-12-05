@@ -221,7 +221,8 @@ static void MatMul3(const float a[9], const float b[9], float out[9]) {
 
 // CIE xy to XYZ (Y=1)
 static void XyToXYZ(float x, float y, float XYZ[3]) {
-    if (y < 1e-6f) y = 1e-6f;
+    if (!std::isfinite(x)) x = 0.3127f;
+    if (!std::isfinite(y) || y < 1e-6f) y = 1e-6f;
     XYZ[0] = x / y;
     XYZ[1] = 1.0f;
     XYZ[2] = (1.0f - x - y) / y;
@@ -319,12 +320,16 @@ DisplayPrimariesData MhcSourcePrimaries(const MHC2ProfileParams& params) {
 
 bool MhcWhiteBalanceGains(const DisplayPrimariesData& src, float wx, float wy, float outGains[3]) {
     outGains[0] = outGains[1] = outGains[2] = 1.0f;
-    if (!(wy > 1e-6f) || !(wx > 0.0f) || wx + wy >= 1.0f) return false;
+    if (!std::isfinite(wx) || !std::isfinite(wy) || !(wy > 1e-6f) || !(wx > 0.0f) || wx + wy >= 1.0f) return false;
     float toXYZ[9], fromXYZ[9];
     if (!BuildRGBtoXYZ(src, toXYZ) || !MatInv3(toXYZ, fromXYZ)) return false;
     const float T[3] = { wx / wy, 1.0f, (1.0f - wx - wy) / wy };   // target white, Y = 1
-    for (int r = 0; r < 3; r++)
-        outGains[r] = fromXYZ[r * 3 + 0] * T[0] + fromXYZ[r * 3 + 1] * T[1] + fromXYZ[r * 3 + 2] * T[2];
+    float g[3];
+    for (int r = 0; r < 3; r++) {
+        g[r] = fromXYZ[r * 3 + 0] * T[0] + fromXYZ[r * 3 + 1] * T[1] + fromXYZ[r * 3 + 2] * T[2];
+        if (!std::isfinite(g[r]) || !(g[r] > 0.0f)) return false;
+    }
+    outGains[0] = g[0]; outGains[1] = g[1]; outGains[2] = g[2];
     return true;
 }
 
@@ -659,8 +664,10 @@ double MhcRefreshTrimGain(const MhcRefreshTrim& t, double nits) {
     // start slope is at most 3x the mean (Fritsch-Carlson), so it is monotone and never passes g = 1. A dimming trim
     // fading out only adds light; a brightening one takes it away, so its fade is stretched past the peak where needed
     // to keep the trimmed light rising at least half as fast as the level (|d ln g / d ln y| <= 3 v1 / (h ln 10)).
+    // Stretch the fade past peak for BOTH brightening and dimming trims (|v1|) so |d ln g / d ln y| <= 0.5 < 1,
+    // keeping y / g(y) strictly monotone and the fixed-point map y = nits * g(y) contracting.
     double lp = std::log10(t.peakNits);
-    if (v1 > 0.0) lp = (std::max)(lp, l1 + 6.0 * v1 / std::log(10.0));
+    if (v1 != 0.0) lp = (std::max)(lp, l1 + 6.0 * std::fabs(v1) / std::log(10.0));
     const double h = lp - l1, u = (std::min)((ly - l1) / h, 1.0);
     const double d = -v1 / h;                                           // the mean slope to g = 1
     const double m0 = s / d > 3.0 ? 3.0 * d : s;                        // s has d's sign, or is 0
@@ -669,16 +676,28 @@ double MhcRefreshTrimGain(const MhcRefreshTrim& t, double nits) {
 }
 
 double MhcRefreshTrimTarget(const MhcRefreshTrim& t, double nits) {
-    if (!t.active || !(nits > 0.0)) return nits;
+    if (!t.active || !(nits > 0.0) || !std::isfinite(nits)) return nits;
     // The knots are keyed by the 60-Hz light of the DRIVE: the drive whose 60-Hz light is y shows y / g(y) at the rate,
     // so solve y = nits * g(y). A contraction while |d ln g / d ln y| < 1 (~0.01 on the measured levels, ~0.05 on the
-    // fade above them): iterated until it stops moving.
+    // fade above them): iterated until it stops moving, with a bracketed bisection fallback if it didn't converge.
     double y = nits * MhcRefreshTrimGain(t, nits);
+    bool converged = false;
     for (int k = 0; k < 64; k++) {
         const double next = nits * MhcRefreshTrimGain(t, y);
         const bool done = std::fabs(next - y) <= 1e-14 * y;
         y = next;
-        if (done) break;
+        if (done) { converged = true; break; }
+    }
+    if (!converged) {
+        double lo = nits * 0.25, hi = nits * 4.0;
+        while (lo / MhcRefreshTrimGain(t, lo) > nits && lo > 1e-12) lo *= 0.5;
+        while (hi / MhcRefreshTrimGain(t, hi) < nits && hi < 1e9) hi *= 2.0;
+        for (int k = 0; k < 80; k++) {
+            const double mid = 0.5 * (lo + hi);
+            if (mid / MhcRefreshTrimGain(t, mid) < nits) lo = mid;
+            else hi = mid;
+        }
+        y = 0.5 * (lo + hi);
     }
     return y;
 }

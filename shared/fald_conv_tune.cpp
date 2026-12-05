@@ -91,9 +91,25 @@ std::string FormatLine(const FaldConvTuneRecord& r) {
     return s;
 }
 
+std::wstring Utf8PathToWide(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), (int)s.size(), nullptr, 0);
+    UINT cp = CP_UTF8;
+    if (n <= 0) {
+        cp = CP_ACP;
+        n = MultiByteToWideChar(CP_ACP, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    }
+    if (n <= 0) return std::wstring();
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(cp, 0, s.c_str(), (int)s.size(), &w[0], n);
+    return w;
+}
+
 std::vector<FaldConvTuneRecord> ReadAll(const std::string& path) {
     std::vector<FaldConvTuneRecord> out;
-    std::ifstream f(path);
+    const std::wstring wpath = Utf8PathToWide(path);
+    if (wpath.empty()) return out;
+    std::ifstream f(wpath.c_str());
     if (!f.good()) return out;
     std::string line;
     while (std::getline(f, line)) {
@@ -114,14 +130,27 @@ bool FaldConvTuneCacheLookup(const std::string& path, const std::string& key, Fa
 
 bool FaldConvTuneCacheStore(const std::string& path, const FaldConvTuneRecord& rec) {
     if (path.empty() || path == "-" || rec.key.empty() || rec.variant >= FALD_CONV_TUNE_VARIANTS) return false;
+    const std::wstring wpath = Utf8PathToWide(path);
+    if (wpath.empty()) return false;
     std::vector<FaldConvTuneRecord> all = ReadAll(path);
     all.erase(std::remove_if(all.begin(), all.end(), [&](const FaldConvTuneRecord& r) { return r.key == rec.key; }), all.end());
     all.push_back(rec);
     while (all.size() > FALD_CONV_TUNE_CACHE_LINES) all.erase(all.begin());
-    std::ofstream f(path, std::ios::trunc);
-    if (!f.good()) return false;
-    for (const FaldConvTuneRecord& r : all) f << FormatLine(r) << "\n";
-    return f.good();
+    std::string payload;
+    for (const FaldConvTuneRecord& r : all) { payload += FormatLine(r); payload.push_back('\n'); }
+    const std::wstring tmpPath = wpath + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetCurrentThreadId());
+    HANDLE h = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const BOOL okW = payload.empty() || (WriteFile(h, payload.data(), (DWORD)payload.size(), &written, nullptr) && written == (DWORD)payload.size());
+    CloseHandle(h);
+    if (!okW) { DeleteFileW(tmpPath.c_str()); return false; }
+    if (!MoveFileExW(tmpPath.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    return true;
 }
 
 void FaldConvTuner::UsePolicy(unsigned int policyVariant) {
