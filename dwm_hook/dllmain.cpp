@@ -268,6 +268,7 @@ static HANDLE g_unloadRequestEvent = NULL;        // named, auto-reset: the host
 static HANDLE g_unloadBusyEvent = NULL;           // named, manual-reset: this DLL refused and stays loaded
 static HANDLE g_attachWorkerThread = NULL;        // offloads heavy attach work outside LdrpLoaderLock
 static HANDLE g_attachDoneEvent = NULL;           // named, manual-reset: signaled when attach worker finishes staging/hooks
+static HANDLE g_attachOkEvent = NULL;             // named, manual-reset: signaled before g_attachDoneEvent iff attach succeeded
 
 static MH_STATUS HookCreateTracked(LPVOID target, LPVOID detour, LPVOID* original)
 {
@@ -552,7 +553,10 @@ static void TeardownAfterDrain(bool closeUnloadEvents)
 	// cannot render is unloaded by a live host on every re-injection).
 	HookUninitialize();
 	if (g_attachWorkerThread) { CloseHandle(g_attachWorkerThread); g_attachWorkerThread = NULL; }
-	CloseHandleOnce(&g_attachDoneEvent);
+	if (closeUnloadEvents) {
+		CloseHandleOnce(&g_attachDoneEvent);
+		CloseHandleOnce(&g_attachOkEvent);
+	}
 	if (g_hostMonitorThread) { CloseHandle(g_hostMonitorThread); g_hostMonitorThread = NULL; }
 	if (g_hostMonitorStopEvent) { CloseHandle(g_hostMonitorStopEvent); g_hostMonitorStopEvent = NULL; }
 	if (g_unloadThread) { CloseHandle(g_unloadThread); g_unloadThread = NULL; }
@@ -1453,6 +1457,8 @@ static DWORD WINAPI UnloadThreadFunc(LPVOID)
 		if (g_unloadBusyEvent) ResetEvent(g_unloadBusyEvent);
 		g_hookCalls.inside.fetch_sub(1, std::memory_order_acq_rel);
 		if (UnloadNow()) {
+			CloseHandleOnce(&g_attachDoneEvent);
+			CloseHandleOnce(&g_attachOkEvent);
 			CloseHandleOnce(&g_unloadRequestEvent);
 			CloseHandleOnce(&g_unloadBusyEvent);
 			FreeLibraryAndExitThread(g_hModule, 0);   // does not return
@@ -1466,9 +1472,12 @@ static DWORD WINAPI UnloadThreadFunc(LPVOID)
 
 // Heavy attach work — runs on a worker thread OUTSIDE LdrpLoaderLock so AOB scanning, file I/O,
 // MinHook thread freezes, and atomic OverlaysEnabled patching never deadlock under the loader lock.
-// Returns true if the DLL should stay resident (even in hookLevel=0 inert mode), false to self-unload.
-static bool AttachWorkerBody()
+// Returns true if the DLL should stay resident (even in hookLevel=0 inert mode), false on failure.
+// On failure, `keepLoaded` is set true if a dwm.exe thread could not be drained out of a partially
+// enabled hook (the DLL must remain mapped and inert rather than unmapping code under that thread).
+static bool AttachWorkerBody(bool& keepLoaded)
 {
+	keepLoaded = false;
 	log_to_file("AttachWorker: started (outside loader lock)");
 	{
 		char msg[MAX_PATH + 32];
@@ -2146,12 +2155,19 @@ static bool AttachWorkerBody()
 				if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
 					log_to_file("ERROR: MH_EnableHook failed");
 					// Some hooks may be live already and a thread inside one: off again, and that thread out, before
-					// the trampolines go and this DLL is unmapped.
+					// the trampolines go and this DLL is unmapped. Temporarily release our own worker inside-count so
+					// DrainHookThreads can actually observe 0 active hook threads and verify thread RIPs.
 					EnsurePatchesRestoredAndHooksDisabled();
-					if (!DrainHookThreads(kDwmHookDetachDrainMs))
-						log_to_file("WARNING: a thread of dwm.exe is still inside a hook that could not be enabled");
+					g_hookCalls.inside.fetch_sub(1, std::memory_order_acq_rel);
+					const bool drained = DrainHookThreads(kDwmHookDetachDrainMs);
+					g_hookCalls.inside.fetch_add(1, std::memory_order_acq_rel);
 					CloseHandleOnce(&g_hookFailedEvent);
 					CloseHandleOnce(&g_hostMonitorStopEvent);
+					if (!drained) {
+						log_to_file("WARNING: a thread of dwm.exe is still inside a hook that could not be enabled — staying loaded and inert");
+						keepLoaded = true;
+						return false;
+					}
 					HookUninitialize();
 					return false;
 				}
@@ -2231,18 +2247,33 @@ static bool AttachWorkerBody()
 
 static DWORD WINAPI AttachWorkerThreadFunc(LPVOID)
 {
-	const bool ok = AttachWorkerBody();
-	if (g_attachDoneEvent) SetEvent(g_attachDoneEvent);
+	bool keepLoaded = false;
+	const bool ok = AttachWorkerBody(keepLoaded);
 	if (ok) {
+		if (g_attachOkEvent) SetEvent(g_attachOkEvent);
+		if (g_attachDoneEvent) SetEvent(g_attachDoneEvent);
 		g_hookCalls.inside.fetch_sub(1, std::memory_order_acq_rel);
 		return 0;
 	}
-	// Failed to attach: tear down everything outside the loader lock and self-unload cleanly.
+	if (keepLoaded) {
+		// Unsafe to unmap (a dwm.exe thread did not drain out of a partially enabled hook):
+		// leave hooks disabled, keep DLL mapped & inert, and report failure (AttachOk stays unsignaled).
+		CloseHandleOnce(&g_unloadRequestEvent);
+		CloseHandleOnce(&g_unloadBusyEvent);
+		if (g_attachDoneEvent) SetEvent(g_attachDoneEvent);
+		g_hookCalls.inside.fetch_sub(1, std::memory_order_acq_rel);
+		return 0;
+	}
+	// Failed to attach and safe to unload: tear down everything outside the loader lock BEFORE signaling
+	// g_attachDoneEvent (with g_attachOkEvent left unsignaled) and self-unload cleanly.
 	EnsurePatchesRestoredAndHooksDisabled();
 	TeardownAfterDrain(false);
 	g_unloadPrepared.store(true, std::memory_order_release);
 	CloseHandleOnce(&g_unloadRequestEvent);
 	CloseHandleOnce(&g_unloadBusyEvent);
+	if (g_attachDoneEvent) SetEvent(g_attachDoneEvent);
+	CloseHandleOnce(&g_attachDoneEvent);
+	CloseHandleOnce(&g_attachOkEvent);
 	g_hookCalls.inside.fetch_sub(1, std::memory_order_acq_rel);
 	FreeLibraryAndExitThread(g_hModule, 0);
 }
@@ -2261,14 +2292,15 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 			setlocale(LC_NUMERIC, "C");
 			DwmHookInitDirs(hModule);
 
-			// Create unload & attach-done events with explicit DACLs (stack-built: zero heap allocation).
+			// Create unload & attach events with explicit DACLs (stack-built: zero heap allocation).
 			{
-				DwmHookSd busySd, reqSd, doneSd;
-				wchar_t requestName[96], busyName[96], doneName[96];
+				DwmHookSd busySd, reqSd, doneSd, okSd;
+				wchar_t requestName[96], busyName[96], doneName[96], okName[96];
 				const DWORD pid = GetCurrentProcessId();
 				DwmHookUnloadRequestEventName(pid, requestName, _countof(requestName));
 				DwmHookUnloadBusyEventName(pid, busyName, _countof(busyName));
 				DwmHookAttachDoneEventName(pid, doneName, _countof(doneName));
+				DwmHookAttachOkEventName(pid, okName, _countof(okName));
 				if (DwmHookObjectSd(busySd, DwmHookObjectKind::EventDllOwnsHostSignals)) {
 					g_unloadBusyEvent = CreateEventW(&busySd.sa, TRUE, FALSE, busyName);
 					if (g_unloadBusyEvent && GetLastError() == ERROR_ALREADY_EXISTS && !DwmHookHandleOwnerTrusted(g_unloadBusyEvent)) {
@@ -2294,12 +2326,24 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 						}
 					}
 				}
+				if (DwmHookObjectSd(okSd, DwmHookObjectKind::EventDllOwns)) {
+					g_attachOkEvent = CreateEventW(&okSd.sa, TRUE, FALSE, okName);
+					if (g_attachOkEvent) {
+						if (GetLastError() == ERROR_ALREADY_EXISTS && !DwmHookHandleOwnerTrusted(g_attachOkEvent)) {
+							CloseHandle(g_attachOkEvent);
+							g_attachOkEvent = NULL;
+						} else {
+							ResetEvent(g_attachOkEvent);
+						}
+					}
+				}
 			}
 
 			g_hookCalls.inside.fetch_add(1, std::memory_order_acq_rel);
 			g_attachWorkerThread = CreateThread(NULL, 0, AttachWorkerThreadFunc, NULL, 0, NULL);
 			if (!g_attachWorkerThread) {
 				g_hookCalls.inside.fetch_sub(1, std::memory_order_acq_rel);
+				CloseHandleOnce(&g_attachOkEvent);
 				CloseHandleOnce(&g_attachDoneEvent);
 				CloseHandleOnce(&g_unloadRequestEvent);
 				CloseHandleOnce(&g_unloadBusyEvent);

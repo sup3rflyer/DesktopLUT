@@ -141,6 +141,9 @@ void LoadMonitorSettingsPool(std::vector<MonitorSettings>& pool, const wchar_t* 
 // parked) under its [Display<slot>] section; a legacy section adopted since the last save
 // is marked Migrated=Display<slot> (kept on disk, skipped by later loads).
 void SaveSettings();
+// Atomically delete `section` (if non-null) and save all current settings in one locked batch.
+// Returns true iff the updated INI was flushed cleanly to disk.
+bool SaveSettingsDeletingSection(const wchar_t* section);
 
 // [UI] DlcCharts: the DLC tab's chart picks and chart options, as the interface encodes them (GUI thread).
 extern std::wstring g_uiDlcCharts;

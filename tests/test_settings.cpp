@@ -1,4 +1,5 @@
 #include "doctest.h"
+#include "ini_file.h"
 #include "settings.h"
 #include "actions/actions.h"
 #include "globals.h"
@@ -2102,6 +2103,27 @@ TEST_CASE("IniWriteBatch: a batch whose writes all landed reports none failed") 
     WritePrivateProfileFloat(L"S", L"k", 1.0f, ini.c_str());
     WritePrivateProfileFloat(L"S", L"k", 1.0f, ini.c_str());   // skipped
     CHECK_FALSE(batch.AnyWriteFailed());
+}
+
+TEST_CASE("IniDocument: leading-zero decimals, duplicate sections, and CR/CRLF line endings") {
+    ini_file::IniDocument doc;
+    // Bare \r, \r\r\n, duplicate [Dup] section (first wins), leading-zero decimal + 0x hex
+    const std::wstring raw =
+        L"[Num]\r"
+        L"Days=090\r\r\n"
+        L"Idle=0500\n"
+        L"Hex=0x20\r\n"
+        L"[Dup]\r\n"
+        L"Key=first\r\n"
+        L"[Dup]\r\n"
+        L"Key=second\r\n"
+        L"OnlySecond=ignored\r\n";
+    REQUIRE(doc.LoadFromText(raw));
+    CHECK(doc.GetInt(L"Num", L"Days", -1) == 90);
+    CHECK(doc.GetInt(L"Num", L"Idle", -1) == 500);
+    CHECK(doc.GetInt(L"Num", L"Hex", -1) == 32);
+    CHECK(doc.GetString(L"Dup", L"Key", L"") == L"first");
+    CHECK_FALSE(doc.HasKey(L"Dup", L"OnlySecond"));
 }
 
 TEST_CASE("LoadMHCSettings: a pre-identity [Monitor<N>] section is an older build's, whatever IniVersion says") {

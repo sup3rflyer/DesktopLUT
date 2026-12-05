@@ -1111,11 +1111,12 @@ def test_phase3b3b_contract_extensions_and_guards(tmp_path):
     # hook.set_routing identify
     id_res = ctrl.call("hook.set_routing", {"action": "identify"})
     assert id_res["reinjected"] is False and id_res["hook"]["routing"]["confirmed"] is True
-    # windows.query_profiles returns simulated associations
+    # windows.query_profiles returns simulated associations matching C++ object array format
     ctrl.apply_mhc(0, "SDR")
     qp = ctrl.query_profiles(0)
     assert qp["available"] is True and qp["hdr_active"] is False
     assert qp["sdr_profile"] and qp["active_profile"] == qp["sdr_profile"]
+    assert qp["profiles"] == [{"mode": "SDR", "profile": qp["sdr_profile"]}]
     # controller.set_layers accepts bypass_* and refresh_trim
     ctrl.set_layers(0, "HDR", bypass_3dlut=True, refresh_trim=True)
     assert ctrl.state()["layers"]["0:HDR"]["bypass_3dlut"] is True
@@ -1158,3 +1159,49 @@ def test_phase3b3b_contract_extensions_and_guards(tmp_path):
     rb = _rollback_restore(ctrl, calib_state2, monitor=0, mode="SDR", run_root=tmp_path, entered_calibration=False)
     assert rb["status"] == "rolled_back" and rb["inplace_restore"]["outcome"] == "restored"
     assert (ctrl.state()["runtime"].get("0:SDR") or {}).get("cube_path") is None
+    # verify-only rollback restores candidate cube via _rollback_restore
+    ctrl.set_3dlut(0, "SDR", str(new_cube))
+    verify_state = {
+        "flow": "verify-only",
+        "verify_candidate": {
+            "monitor": 0,
+            "mode": "SDR",
+            "installed": True,
+            "prior_cube": str(prior_cube),
+            "prior_enabled": True,
+            "candidate_cube": str(new_cube),
+        },
+    }
+    rb_verify = _rollback_restore(ctrl, verify_state, monitor=0, mode="SDR", run_root=tmp_path, entered_calibration=False)
+    assert rb_verify["status"] == "rolled_back"
+    assert rb_verify["verify_candidate"]["restored"] is True
+    assert ctrl.state()["runtime"]["0:SDR"]["cube_path"] == str(prior_cube)
+    # NamedPipeTransport loops on short raw writes
+    from dlc.desktoplut_client import DesktopLutCommand, NamedPipeTransport
+
+    class _ShortWritePipe:
+        def __init__(self) -> None:
+            self.written = bytearray()
+            self._resp = b'{"ok":true,"result":{"pong":true}}\n'
+
+        def __enter__(self) -> "_ShortWritePipe":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def write(self, data: memoryview) -> int:
+            chunk = bytes(data[:7])
+            self.written.extend(chunk)
+            return len(chunk)
+
+        def read(self, n: int) -> bytes:
+            out, self._resp = self._resp[:n], self._resp[n:]
+            return out
+
+    fake_pipe = _ShortWritePipe()
+    transport = NamedPipeTransport(r"\\.\pipe\test_short_write")
+    transport._open_pipe = lambda: fake_pipe  # type: ignore[method-assign]
+    resp = transport._request_blocking(DesktopLutCommand("state.get", {"monitor": 0}))
+    assert resp.ok is True and resp.result == {"pong": True}
+    assert fake_pipe.written == DesktopLutCommand("state.get", {"monitor": 0}).encode()

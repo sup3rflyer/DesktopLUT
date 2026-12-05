@@ -223,12 +223,14 @@ inline int DwmHookObjectAces(DwmHookObjectKind kind, DwmHookAceSpec* out)
     return n;
 }
 
-// A named object's descriptor: the creator's default owner, nothing inherited (named objects inherit nothing anyway).
-inline bool DwmHookObjectSd(DwmHookSd& out, DwmHookObjectKind kind)
+// A named object's descriptor. Pass `owner = DwmHookSidAdministrators()` from the elevated host so
+// systems with NoDefaultAdminOwner=1 still stamp Administrators as owner (matching DwmHookTrustedObjectOwner);
+// leave `owner = nullptr` from DwmHook.dll (running as DWM-n, which cannot claim Administrators as owner).
+inline bool DwmHookObjectSd(DwmHookSd& out, DwmHookObjectKind kind, PSID owner = nullptr)
 {
     DwmHookAceSpec aces[4];
     const int n = DwmHookObjectAces(kind, aces);
-    return DwmHookBuildSd(out, aces, n, nullptr, true);
+    return DwmHookBuildSd(out, aces, n, owner, true);
 }
 
 // Who owns the object behind `h` (opened with READ_CONTROL): trusted per DwmHookTrustedObjectOwner. A stack buffer,

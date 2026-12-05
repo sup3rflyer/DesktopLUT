@@ -1133,6 +1133,17 @@ TEST_CASE("ExtractGrayscaleFromICC: identity TRC SDR") {
     for (int i = 1; i < 20; i++) {
         CHECK(gs.points[i] >= gs.points[i-1] - 0.001f);
     }
+
+    // use24Gamma=true must NOT double-warp extracted points (GrayscaleSettings::points is always 2.2-domain;
+    // downstream MHC/shader paths apply MhcGamma24Warp ahead of sampling points).
+    GrayscaleSettings gs24;
+    gs24.pointCount = 20;
+    gs24.use24Gamma = true;
+    REQUIRE(ExtractGrayscaleFromICC(icc, gs24, false));
+    REQUIRE(gs24.points.size() == gs.points.size());
+    for (size_t i = 0; i < gs.points.size(); ++i) {
+        CHECK(gs24.points[i] == doctest::Approx(gs.points[i]).epsilon(1e-6));
+    }
 }
 
 TEST_CASE("ExtractGrayscaleFromICC: HDR returns false (SDR TRC not applicable)") {

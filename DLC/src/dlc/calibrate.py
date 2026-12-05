@@ -12917,6 +12917,10 @@ def _rollback_restore(controller: Any, calib_state: Optional[dict[str, Any]], *,
     live preview cancelled before the commit, the run's pre-touch-up curve re-applied and re-baked
     after it — ``rolled_back`` only when the read-back confirms it; otherwise ``rollback_unconfirmed``
     / ``rollback_failed`` with ``display_may_carry_touchup`` and the ``--abort`` to finish it."""
+    candidate = None
+    if isinstance(calib_state, dict):
+        candidate = verify_only.restore_candidate(controller, calib_state, why="rollback guard (run did not complete)",
+                                                  terminal=True)
     gswb: Optional[dict[str, Any]] = None
     if entered_calibration is False and (calib_state or {}).get("flow") == "grayscale-wb":
         gswb = restore_gswb_prior(controller, calib_state, monitor=monitor, mode=mode,
@@ -12956,6 +12960,12 @@ def _rollback_restore(controller: Any, calib_state: Optional[dict[str, Any]], *,
         status = {"restored": "rolled_back", "unconfirmed": "rollback_unconfirmed"}.get(
             gswb["outcome"], "rollback_failed")
         reason = "run did not complete; " + gswb["summary"]
+    elif entered_calibration is False and run_flow == "verify-only":
+        cand_back = (not isinstance(candidate, dict) or not candidate.get("installed")
+                     or candidate.get("restored") or candidate.get("kept"))
+        status = "rolled_back" if cand_back else "rollback_failed"
+        reason = ("run did not complete; verify-only candidate restored" if cand_back
+                  else "run did not complete; verify-only candidate could not be restored")
     elif report.get("complete"):
         status, reason = "rolled_back", "run did not complete; restored pre-run setup"
     elif report.get("restored") is True:
@@ -12965,7 +12975,8 @@ def _rollback_restore(controller: Any, calib_state: Optional[dict[str, Any]], *,
     else:
         status, reason = "rollback_unconfirmed", "run did not complete; " + report["summary"]
     payload: dict[str, Any] = {"status": status, "reason": reason, "snapshot_restore": report,
-                               "viewing_layers": layers, "run": str(run_root)}
+                               "viewing_layers": layers, "verify_candidate": candidate,
+                               "run": str(run_root)}
     if inplace is not None:
         payload["inplace_restore"] = inplace
     if gswb is not None and gswb["outcome"] != "not_needed":
@@ -14459,6 +14470,21 @@ def main(argv: Optional[list[str]] = None) -> int:  # pragma: no cover - live wi
     result = None
     paused = False
     calib = None   # bound inside the try; the finally checks `is not None` (setup/ctor may raise)
+    # Idle park (OLED burn-in safety): defined before `try:` so `finally:` can always park a kept daemon
+    # even if setup raises partway through.
+    park_level = profile.display_for(args.monitor).idle_park
+
+    def _park(why: str) -> Optional[dict[str, Any]]:
+        if presenter is None:
+            return None
+        from .measure_loop import park_presenter
+        rec = {**park_presenter(presenter, park_level, bit_depth), "why": why}
+        try:
+            ctx.log("idle park: " + json.dumps(rec))
+        except Exception:  # noqa: BLE001 - logging must never mask the real exit
+            pass
+        return rec
+
     try:
         if eff_flow != "build-correction":
             argyll_dir = profile.paths.get("argyll")
@@ -14574,22 +14600,6 @@ def main(argv: Optional[list[str]] = None) -> int:  # pragma: no cover - live wi
                                        "reason": "the dogegen daemon did not report its window (an older "
                                                  "daemon without the `window` command?)"}
             ctx.log("patch window: " + json.dumps(patch_window_report))
-        # Idle park (OLED burn-in safety): what the presenter shows while the run idles — a seam pause,
-        # a control.json pause, a kept daemon at exit. Black on an emissive panel, the historical
-        # mid-grey neutral otherwise (DisplayConfig.idle_park; quirks.idle_park overrides).
-        park_level = profile.display_for(args.monitor).idle_park
-
-        def _park(why: str) -> Optional[dict[str, Any]]:
-            if presenter is None:
-                return None
-            from .measure_loop import park_presenter
-            rec = {**park_presenter(presenter, park_level, bit_depth), "why": why}
-            try:
-                ctx.log("idle park: " + json.dumps(rec))
-            except Exception:  # noqa: BLE001 - logging must never mask the real exit
-                pass
-            return rec
-
         # Characterize tuning: start from the defaults, override only the --char-* flags that were set.
         char_overrides = {
             "noise_levels": (tuple(args.char_noise_levels) if args.char_noise_levels else None),

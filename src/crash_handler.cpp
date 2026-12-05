@@ -39,8 +39,13 @@ void InitDumpDirectory() {
     }
     if (lastSlash) *(lastSlash + 1) = L'\0';
     else exePath[0] = L'\0';
-    if (wcslen(exePath) + wcslen(L"crashdumps\\") + 1 <= MAX_PATH) {
-        swprintf_s(g_dumpDir, L"%scrashdumps\\", exePath);
+    // Reserve headroom for "DesktopLUT_YYYYMMDD_HHMMSS_4294967295.dmp" (~44 chars) so dump formatting
+    // never truncates or aborts inside the crash handler.
+    constexpr size_t kMinFileHeadroom = 48;
+    const size_t baseLen = wcslen(exePath) + wcslen(L"crashdumps\\");
+    if (baseLen + kMinFileHeadroom < MAX_PATH) {
+        const int n = _snwprintf_s(g_dumpDir, _countof(g_dumpDir), _TRUNCATE, L"%scrashdumps\\", exePath);
+        if (n <= 0 || (size_t)n >= _countof(g_dumpDir)) g_dumpDir[0] = L'\0';
     }
 }
 
@@ -52,10 +57,15 @@ bool IsPlainDirectoryOrMissing(const wchar_t* dir) {
 
 // Keep the newest kMaxDumpsKept - 1 existing dumps, so the one about to be written makes
 // kMaxDumpsKept. Names sort chronologically (DesktopLUT_YYYYMMDD_HHMMSS_pid.dmp).
-// Stack-only: zero heap allocations during crash handling.
+// Stack-only: zero heap allocations during crash handling; uses _snwprintf_s(..., _TRUNCATE)
+// so an overly long path never trips our own InvalidParameterHandler.
 void PruneOldDumps(const wchar_t* dir) {
+    if (!dir || dir[0] == L'\0') return;
+    const size_t dirLen = wcslen(dir);
+    if (dirLen + wcslen(L"DesktopLUT_*.dmp") + 1 > MAX_PATH) return;
     wchar_t pattern[MAX_PATH] = {};
-    if (swprintf_s(pattern, L"%sDesktopLUT_*.dmp", dir) <= 0) return;
+    const int pn = _snwprintf_s(pattern, _countof(pattern), _TRUNCATE, L"%sDesktopLUT_*.dmp", dir);
+    if (pn <= 0 || (size_t)pn >= _countof(pattern)) return;
 
     wchar_t names[kMaxPruneNames][64] = {};
     size_t count = 0;
@@ -84,8 +94,10 @@ void PruneOldDumps(const wchar_t* dir) {
     }
     const size_t removeCount = (count >= kMaxDumpsKept) ? (count - (kMaxDumpsKept - 1)) : 0;
     for (size_t i = 0; i < removeCount; ++i) {
+        if (dirLen + wcslen(names[i]) + 1 > MAX_PATH) continue;
         wchar_t full[MAX_PATH] = {};
-        if (swprintf_s(full, L"%s%s", dir, names[i]) > 0) DeleteFileW(full);
+        const int fn = _snwprintf_s(full, _countof(full), _TRUNCATE, L"%s%s", dir, names[i]);
+        if (fn > 0 && (size_t)fn < _countof(full)) DeleteFileW(full);
     }
 }
 
@@ -100,11 +112,13 @@ DWORD WINAPI WriteDumpThread(LPVOID param) {
     SYSTEMTIME st = {};
     GetLocalTime(&st);
     wchar_t path[MAX_PATH] = {};
-    if (swprintf_s(path, L"%sDesktopLUT_%04u%02u%02u_%02u%02u%02u_%lu.dmp",
-                   g_dumpDir,
-                   (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
-                   (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond,
-                   GetCurrentProcessId()) <= 0) {
+    const int n = _snwprintf_s(path, _countof(path), _TRUNCATE,
+                               L"%sDesktopLUT_%04u%02u%02u_%02u%02u%02u_%lu.dmp",
+                               g_dumpDir,
+                               (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
+                               (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond,
+                               GetCurrentProcessId());
+    if (n <= 0 || (size_t)n >= _countof(path)) {
         return 1;
     }
 

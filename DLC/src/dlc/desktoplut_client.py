@@ -12,6 +12,24 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+if os.name == "nt":
+    import msvcrt
+
+    _KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _KERNEL32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    ]
+    _KERNEL32.CreateFileW.restype = ctypes.c_void_p
+    _KERNEL32.CloseHandle.argtypes = [ctypes.c_void_p]
+    _KERNEL32.CloseHandle.restype = ctypes.c_int
+    _KERNEL32.WaitNamedPipeW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
+    _KERNEL32.WaitNamedPipeW.restype = ctypes.c_int
+    _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    _GENERIC_READ = 0x80000000
+    _GENERIC_WRITE = 0x40000000
+    _OPEN_EXISTING = 3
+
 
 DEFAULT_PIPE_NAME = r"\\.\pipe\DesktopLUT.Calibration"
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -121,32 +139,55 @@ class NamedPipeTransport:
         busy_deadline = time.monotonic() + min(max(0.5, self.timeout_s), 15.0)
         not_found_retries = 0
         while True:
-            try:
-                return open(self.pipe_name, "r+b", buffering=0)
-            except OSError as exc:
-                winerr = getattr(exc, "winerror", None)
-                if winerr == 231:  # ERROR_PIPE_BUSY
-                    rem_ms = int((busy_deadline - time.monotonic()) * 1000)
-                    if rem_ms <= 0:
-                        raise
-                    wait_ms = min(rem_ms, 2000)
-                    if os.name == "nt":
-                        try:
-                            ctypes.windll.kernel32.WaitNamedPipeW(self.pipe_name, wait_ms)
-                        except Exception:  # noqa: BLE001
+            if os.name == "nt":
+                # Open via kernel32.CreateFileW so ctypes.get_last_error() yields real Win32 codes
+                # (CPython's built-in open() goes through UCRT _wopen and never populates exc.winerror).
+                handle = _KERNEL32.CreateFileW(
+                    self.pipe_name,
+                    _GENERIC_READ | _GENERIC_WRITE,
+                    0,
+                    None,
+                    _OPEN_EXISTING,
+                    0,
+                    None,
+                )
+                if handle == _INVALID_HANDLE_VALUE or handle is None:
+                    winerr = ctypes.get_last_error()
+                    if winerr == 231:  # ERROR_PIPE_BUSY
+                        rem_ms = int((busy_deadline - time.monotonic()) * 1000)
+                        if rem_ms <= 0:
+                            raise ctypes.WinError(winerr)
+                        wait_ms = min(rem_ms, 2000)
+                        if not _KERNEL32.WaitNamedPipeW(self.pipe_name, wait_ms):
                             time.sleep(min(0.05, wait_ms / 1000.0))
-                    else:
-                        time.sleep(min(0.05, wait_ms / 1000.0))
-                    continue
-                if winerr == 2 and not_found_retries < 3:  # ERROR_FILE_NOT_FOUND (brief reconnect window)
-                    not_found_retries += 1
-                    time.sleep(0.05 * not_found_retries)
-                    continue
-                raise
+                        continue
+                    if winerr == 2 and not_found_retries < 3:  # ERROR_FILE_NOT_FOUND (brief reconnect window)
+                        not_found_retries += 1
+                        time.sleep(0.05 * not_found_retries)
+                        continue
+                    raise ctypes.WinError(winerr)
+                try:
+                    fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+                except Exception:
+                    _KERNEL32.CloseHandle(handle)
+                    raise
+                try:
+                    return os.fdopen(fd, "r+b", buffering=0)
+                except Exception:
+                    os.close(fd)
+                    raise
+            else:
+                return open(self.pipe_name, "r+b", buffering=0)
 
     def _request_blocking(self, command: DesktopLutCommand) -> DesktopLutResponse:
+        payload = command.encode()
         with self._open_pipe() as pipe:
-            pipe.write(command.encode())
+            view = memoryview(payload)
+            while len(view) > 0:
+                written = pipe.write(view)
+                if not written:
+                    raise DesktopLutApiError("DesktopLUT API pipe closed during write")
+                view = view[written:]
             chunks: list[bytes] = []
             total = 0
             while True:

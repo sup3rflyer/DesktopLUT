@@ -1152,8 +1152,8 @@ void DoExitCalibration(const JsonValue& p, JsonValue& result, std::string& /*err
         std::vector<ModeOp> ops;
         std::vector<int> touched;
         {
-            std::lock_guard<std::mutex> ck(g_calibMutex);
             std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+            std::lock_guard<std::mutex> ck(g_calibMutex);
             // Resolve every capture to its display's CURRENT index (the enumeration may have
             // shifted since the enter) and plan against the live settings as they are now,
             // before anything is copied back.
@@ -1505,8 +1505,8 @@ void DoLayersSet(const JsonValue& p, JsonValue& result, std::string& error) {
 void DoDisableAll(const JsonValue& /*p*/, JsonValue& result, std::string& /*error*/) {
     CleanupActiveGsLive();  // revert any in-flight grayscale live preview first
     {
-        std::lock_guard<std::mutex> ck(g_calibMutex);
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+        std::lock_guard<std::mutex> ck(g_calibMutex);
         // If called inside a calibration session, snapshot any non-entered display before wiping
         // its runtime LUT/shader corrections so calibration.exit(restore_snapshot=true) restores it too.
         if (g_calib.active) {
@@ -2599,7 +2599,8 @@ PSECURITY_DESCRIPTOR BuildLocalUserSd() {
     CloseHandle(token);
     if (!sidStr) return nullptr;
     // 0x0012019B = FILE_READ_DATA|FILE_WRITE_DATA|FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES|FILE_READ_EA|FILE_WRITE_EA|READ_CONTROL|SYNCHRONIZE
-    std::wstring sddl = L"D:P(A;;0x0012019B;;;" + std::wstring(sidStr) + L")(A;;GA;;;SY)S:(ML;;NW;;;ME)";
+    // S:(ML;;NWNR;;;ME) blocks Low-integrity / AppContainer both from writing AND from holding read-only opens.
+    std::wstring sddl = L"D:P(A;;0x0012019B;;;" + std::wstring(sidStr) + L")(A;;GA;;;SY)S:(ML;;NWNR;;;ME)";
     LocalFree(sidStr);
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr))
@@ -2817,15 +2818,37 @@ bool IsCalibrationArmedByFlag() {
     return FlagFileArmsCalibration();
 }
 
+// GUI-thread re-entrancy guard shared between HandleCalibrationGuiCommand and AbortCalibrationSession.
+static bool g_inCalibGuiCmd = false;
+static bool g_pendingAbortCalibration = false;
+
 void AbortCalibrationSession() {
+    // Disarm the opt-in pipe immediately so an active DLC process cannot re-mutate displays after user abort.
+    g_calibrationControlEnabled.store(false);
+    if (g_inCalibGuiCmd) {
+        g_pendingAbortCalibration = true;
+        return;
+    }
+    g_inCalibGuiCmd = true;
+    struct AbortGuard { ~AbortGuard() { g_inCalibGuiCmd = false; } } guard;
     JsonValue p = JObj();
     p.set("restore_snapshot", JBool(true));
     JsonValue res = JObj();
     std::string err;
     DoExitCalibration(p, res, err);
-    notify::Post(notify::Sev::Info, -1, L"calibration",
-                 L"Calibration session aborted; previous display settings restored.");
+    const JsonValue* restoredVal = res.find("restored");
+    const JsonValue* unrestoredVal = res.find("unrestored");
+    const bool fullyRestored = err.empty() && restoredVal && restoredVal->type == JsonValue::Bool &&
+                               restoredVal->b && (!unrestoredVal || unrestoredVal->arr.empty());
+    if (fullyRestored) {
+        notify::Post(notify::Sev::Info, -1, L"calibration",
+                     L"Calibration session aborted; previous display settings restored and pipe disarmed.");
+    } else {
+        notify::Post(notify::Sev::Warning, -1, L"calibration",
+                     L"Calibration session aborted and pipe disarmed; some display settings may need manual restore.");
+    }
     GuiNotifySettingsChanged(-1);
+    StopCalibrationIpcServer();
 }
 
 bool IsCalibrationOrLiveEditActive() {
@@ -2910,7 +2933,6 @@ LRESULT HandleCalibrationGuiCommand(WPARAM wParam, LPARAM /*lParam*/) {
     }
     // Prevent re-entrant dispatch if a handler pumps messages (e.g. StopProcessing / WaitForPreviewContext)
     // while another WM_CALIB_CMD is already queued on the GUI thread.
-    static bool g_inCalibGuiCmd = false;
     if (g_inCalibGuiCmd) {
         call->error = "concurrent calibration command rejected (another GUI command is already running)";
         call->done.store(true, std::memory_order_release);
@@ -2918,46 +2940,54 @@ LRESULT HandleCalibrationGuiCommand(WPARAM wParam, LPARAM /*lParam*/) {
         return 0;
     }
     g_inCalibGuiCmd = true;
-    struct GuiCmdGuard { ~GuiCmdGuard() { g_inCalibGuiCmd = false; } } guiCmdGuard;
+    {
+        struct GuiCmdGuard { ~GuiCmdGuard() { g_inCalibGuiCmd = false; } } guiCmdGuard;
 
-    const JsonValue& params = call->params;
-    JsonValue& result = call->result;
-    std::string& error = call->error;
-    try {
-        const std::string& m = call->method;
-        if (HeldByInterfaceEditor(m)) error = "an MHC editor is open in the DesktopLUT window: finish it (DONE or CANCEL) first";
-        else if (m == "calibration.enter") DoEnterNeutral(params, result, error);
-        else if (m == "calibration.exit") DoExitCalibration(params, result, error);
-        else if (m == "corrections.disable_all") DoDisableAll(params, result, error);
-        else if (m == "layers.set") DoLayersSet(params, result, error);
-        else if (m == "mhc.set_primaries") DoMhcSetPrimaries(params, result, error);
-        else if (m == "mhc.set_white") DoMhcSetWhite(params, result, error);
-        else if (m == "mhc.set_base_grayscale") DoMhcSetGrayscale(params, result, error, false);
-        else if (m == "mhc.set_base_lut") DoMhcSetBaseLut(params, result, error);
-        else if (m == "mhc.set_correction_grayscale") DoMhcSetGrayscale(params, result, error, true);
-        else if (m == "mhc.grayscale_live_begin") DoGrayscaleLiveBegin(params, result, error);
-        else if (m == "mhc.grayscale_set_live") DoGrayscaleSetLive(params, result, error);
-        else if (m == "mhc.grayscale_commit") DoGrayscaleCommit(params, result, error);
-        else if (m == "mhc.grayscale_cancel") DoGrayscaleCancel(params, result, error);
-        else if (m == "mhc.apply") DoMhcApply(params, result, error);
-        else if (m == "mhc.remove") DoMhcRemove(params, result, error);
-        else if (m == "runtime.set_3dlut") DoSet3dlut(params, result, error);
-        else if (m == "runtime.clear_3dlut") DoClear3dlut(params, result, error);
-        else if (m == "runtime.set_fald_params") DoSetFaldParams(params, result, error);
-        else if (m == "runtime.fald_debug") DoFaldDebug(params, result, error);
-        else if (m == "runtime.fald_dump") DoFaldDump(params, call->clientToken, result, error);
-        else if (m == "runtime.fald_temporal") DoFaldTemporal(params, result, error);
-        else if (m == "runtime.fald_starfield") DoFaldStarfield(params, result, error);
-        else if (m == "hook.set_routing") DoHookSetRouting(params, result, error);
-        else if (m == "runtime.set_grayscale_tweak") DoSetGrayscaleTweak(params, result, error);
-        else if (m == "runtime.disable_grayscale_tweak") DoDisableGrayscaleTweak(params, result, error);
-        else error = "unknown method: " + m;
-    } catch (const std::exception& e) {
-        error = std::string("exception: ") + e.what();
-    } catch (...) {
-        error = "unhandled exception";
+        const JsonValue& params = call->params;
+        JsonValue& result = call->result;
+        std::string& error = call->error;
+        try {
+            const std::string& m = call->method;
+            if (HeldByInterfaceEditor(m)) error = "an MHC editor is open in the DesktopLUT window: finish it (DONE or CANCEL) first";
+            else if (m == "calibration.enter") DoEnterNeutral(params, result, error);
+            else if (m == "calibration.exit") DoExitCalibration(params, result, error);
+            else if (m == "corrections.disable_all") DoDisableAll(params, result, error);
+            else if (m == "layers.set") DoLayersSet(params, result, error);
+            else if (m == "mhc.set_primaries") DoMhcSetPrimaries(params, result, error);
+            else if (m == "mhc.set_white") DoMhcSetWhite(params, result, error);
+            else if (m == "mhc.set_base_grayscale") DoMhcSetGrayscale(params, result, error, false);
+            else if (m == "mhc.set_base_lut") DoMhcSetBaseLut(params, result, error);
+            else if (m == "mhc.set_correction_grayscale") DoMhcSetGrayscale(params, result, error, true);
+            else if (m == "mhc.grayscale_live_begin") DoGrayscaleLiveBegin(params, result, error);
+            else if (m == "mhc.grayscale_set_live") DoGrayscaleSetLive(params, result, error);
+            else if (m == "mhc.grayscale_commit") DoGrayscaleCommit(params, result, error);
+            else if (m == "mhc.grayscale_cancel") DoGrayscaleCancel(params, result, error);
+            else if (m == "mhc.apply") DoMhcApply(params, result, error);
+            else if (m == "mhc.remove") DoMhcRemove(params, result, error);
+            else if (m == "runtime.set_3dlut") DoSet3dlut(params, result, error);
+            else if (m == "runtime.clear_3dlut") DoClear3dlut(params, result, error);
+            else if (m == "runtime.set_fald_params") DoSetFaldParams(params, result, error);
+            else if (m == "runtime.fald_debug") DoFaldDebug(params, result, error);
+            else if (m == "runtime.fald_dump") DoFaldDump(params, call->clientToken, result, error);
+            else if (m == "runtime.fald_temporal") DoFaldTemporal(params, result, error);
+            else if (m == "runtime.fald_starfield") DoFaldStarfield(params, result, error);
+            else if (m == "hook.set_routing") DoHookSetRouting(params, result, error);
+            else if (m == "runtime.set_grayscale_tweak") DoSetGrayscaleTweak(params, result, error);
+            else if (m == "runtime.disable_grayscale_tweak") DoDisableGrayscaleTweak(params, result, error);
+            else error = "unknown method: " + m;
+        } catch (const std::exception& e) {
+            error = std::string("exception: ") + e.what();
+        } catch (...) {
+            error = "unhandled exception";
+        }
+        call->done.store(true, std::memory_order_release);
+        if (call->doneEvent) SetEvent(call->doneEvent);
     }
-    call->done.store(true, std::memory_order_release);
-    if (call->doneEvent) SetEvent(call->doneEvent);
+    // If the user clicked Abort while this command was pumping messages, run the deferred abort now
+    // after signaling doneEvent (so ServerThreadProc unblocks before StopCalibrationIpcServer).
+    if (g_pendingAbortCalibration) {
+        g_pendingAbortCalibration = false;
+        AbortCalibrationSession();
+    }
     return 0;
 }

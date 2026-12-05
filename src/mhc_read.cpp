@@ -363,6 +363,7 @@ bool ExtractGrayscaleFromICC(const ICCProfileData& icc, GrayscaleSettings& outGr
     }
 
     int N = outGrayscale.pointCount;
+    if (N < 2) return false;
     outGrayscale.points.resize(N);
 
     if (isHDR) {
@@ -376,10 +377,11 @@ bool ExtractGrayscaleFromICC(const ICCProfileData& icc, GrayscaleSettings& outGr
         // a PQ BT.2020 .cube file and load it in the 3D LUT tab.
         return false;  // No grayscale extracted for HDR
     } else {
-        // SDR: sqrt-distribution signal points
-        // ICC TRC maps display signal -> linear light; invert it against the target power-law gamma
-        // (2.2 or 2.4) so GrayscaleSettings::points[i] holds the corrected signal for input signal (i/(N-1))^2.
-        float targetGamma = outGrayscale.use24Gamma ? 2.4f : 2.2f;
+        // SDR: sqrt-distribution signal points.
+        // GrayscaleSettings::points always represents the 2.2-domain signal calibration curve;
+        // if use24Gamma is enabled, downstream MHC/shader evaluators apply MhcGamma24Warp(t) = t^(2.4/2.2)
+        // ahead of sampling `points`. Always invert the ICC TRC against 2.2 here to avoid double-warping to 2.4.
+        constexpr float targetGamma = 2.2f;
         for (int i = 0; i < N; i++) {
             float t = (float)i / (float)(N - 1);
             float signalIn = t * t;  // Input signal level (sqrt distribution)

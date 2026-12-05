@@ -207,11 +207,16 @@ static HANDLE CreateHookObject(DwmHookObjectKind kind, const wchar_t* what, Crea
 {
     if (existed) *existed = false;
     DwmHookSd sd;
-    if (!DwmHookObjectSd(sd, kind)) {
+    if (!DwmHookObjectSd(sd, kind, DwmHookSidAdministrators())) {
         std::wcerr << L"[DWM Hook] " << what << L": security descriptor not built (" << GetLastError() << L")" << std::endl;
         return nullptr;
     }
     HANDLE h = create(sd.Attributes());
+    if (!h && GetLastError() == ERROR_INVALID_OWNER) {
+        // Unelevated test harness (split token cannot set Administrators as explicit owner): fall back to default owner.
+        if (DwmHookObjectSd(sd, kind, nullptr))
+            h = create(sd.Attributes());
+    }
     if (!h) return nullptr;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         if (existed) *existed = true;
@@ -1165,6 +1170,7 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
     impGuard.engage();
 
     bool anyFailed = false;
+    int injectedCount = 0;
     std::wstring firstError;
 
     for (DWORD pid : dwmPids) {
@@ -1177,9 +1183,10 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
             continue;
         }
 
-        // Verify process is still dwm.exe (guards against PID reuse after DWM restart)
-        if (!IsProcessDwm(hProcess)) {
-            std::wcerr << L"[DWM Hook] PID " << pid << L" is no longer dwm.exe, skipping" << std::endl;
+        // Verify process is still System32\dwm.exe (guards against PID reuse after DWM restart)
+        // before inspecting its token, so a missing Window Manager group produces an actionable error.
+        if (!IsSystem32Image(hProcess, L"dwm.exe")) {
+            std::wcerr << L"[DWM Hook] PID " << pid << L" is no longer System32\\dwm.exe, skipping" << std::endl;
             CloseHandle(hProcess);
             continue;
         }
@@ -1191,12 +1198,15 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
             const int wm = DwmTokenInWindowManagerGroup(hProcess, account);
             std::wcout << L"[DWM Hook] dwm.exe PID " << pid << L" runs as " << account << L": Window Manager group "
                        << (wm > 0 ? L"present" : wm == 0 ? L"ABSENT" : L"not readable") << std::endl;
-            if (wm == 0) {
+            if (wm <= 0) {
                 CloseHandle(hProcess);
                 anyFailed = true;
-                if (firstError.empty())
-                    firstError = L"dwm.exe (PID " + std::to_wstring(pid) + L", " + account + L") is not in the Window "
-                                 L"Manager group, the only account of it the hook folder lets read the DLL";
+                if (firstError.empty()) {
+                    firstError = (wm == 0)
+                        ? (L"dwm.exe (PID " + std::to_wstring(pid) + L", " + account + L") is not in the Window "
+                           L"Manager group, the only account of it the hook folder lets read the DLL")
+                        : (L"Could not inspect token for dwm.exe PID " + std::to_wstring(pid));
+                }
                 continue;
             }
         }
@@ -1277,62 +1287,82 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
 
         // Wait for the DLL's attach worker thread (outside LdrpLoaderLock) to finish reading luts\
         // and installing hooks before lutsGuard deletes the staging folder.
+        // The DLL signals AttachOk strictly before AttachDone on success, and leaves AttachOk
+        // unsignaled on failure (signaling AttachDone only after teardown finishes).
+        bool attachOk = false;
         if (exitCode != 0) {
-            wchar_t doneName[96];
+            wchar_t doneName[96], okName[96];
             DwmHookAttachDoneEventName(pid, doneName, _countof(doneName));
+            DwmHookAttachOkEventName(pid, okName, _countof(okName));
             HANDLE doneEvt = OpenEventW(SYNCHRONIZE | READ_CONTROL, FALSE, doneName);
-            if (doneEvt) {
-                if (DwmHookHandleOwnerTrusted(doneEvt)) {
-                    const DWORD wr = WaitForSingleObject(doneEvt, 8000);
-                    if (wr != WAIT_OBJECT_0) {
-                        std::wcerr << L"[DWM Hook] Warning: attach worker wait timed out/failed for PID " << pid
-                                   << L" (result=" << wr << L")" << std::endl;
-                    }
+            HANDLE okEvt = OpenEventW(SYNCHRONIZE | READ_CONTROL, FALSE, okName);
+            const bool doneTrusted = doneEvt && DwmHookHandleOwnerTrusted(doneEvt);
+            const bool okTrusted = okEvt && DwmHookHandleOwnerTrusted(okEvt);
+            if (doneTrusted) {
+                const DWORD wr = WaitForSingleObject(doneEvt, 8000);
+                if (wr != WAIT_OBJECT_0) {
+                    std::wcerr << L"[DWM Hook] Warning: attach worker wait timed out/failed for PID " << pid
+                               << L" (result=" << wr << L")" << std::endl;
+                } else if (okTrusted) {
+                    attachOk = (WaitForSingleObject(okEvt, 0) == WAIT_OBJECT_0);
                 }
-                CloseHandle(doneEvt);
+            } else if (okTrusted) {
+                attachOk = (WaitForSingleObject(okEvt, 0) == WAIT_OBJECT_0);
             }
+            if (okEvt) CloseHandle(okEvt);
+            if (doneEvt) CloseHandle(doneEvt);
         }
 
-        // Verify DLL loaded: try module enumeration first, fall back to exit code
-        // Module enumeration can fail under SYSTEM impersonation (CreateToolhelp32Snapshot
-        // may not work with impersonation tokens for cross-process module snapshots)
+        // Verify DLL status: require positive attachOk from the worker thread (never infer success
+        // from LoadLibraryW's exitCode alone, since DllMain returns TRUE before AttachWorkerBody runs).
         {
-            bool dllFound = false;
-            bool snapOk = false;
-            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-            if (snap != INVALID_HANDLE_VALUE) {
-                snapOk = true;
+            auto checkModuleLoaded = [&](bool& snapOkOut) -> bool {
+                snapOkOut = false;
+                HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+                if (snap == INVALID_HANDLE_VALUE) return false;
+                snapOkOut = true;
+                bool found = false;
                 MODULEENTRY32W me{};
                 me.dwSize = sizeof(me);
                 if (Module32FirstW(snap, &me)) {
                     do {
                         if (_wcsicmp(me.szModule, kDllName) == 0) {
-                            dllFound = true;
+                            found = true;
                             break;
                         }
                     } while (Module32NextW(snap, &me));
                 }
                 CloseHandle(snap);
-            }
+                return found;
+            };
 
-            if (!dllFound && !snapOk && exitCode != 0) {
-                // Module enumeration failed but LoadLibraryW returned non-NULL (low 32 bits)
-                // Trust the exit code — HMODULE truncation is theoretical, not practical
-                dllFound = true;
-                std::wcout << L"[DWM Hook] Module enumeration couldn't verify DLL in PID " << pid
-                           << L", but LoadLibraryW returned 0x" << std::hex << exitCode << std::dec << std::endl;
-            }
+            bool snapOk = false;
+            bool dllFound = checkModuleLoaded(snapOk);
+            // If attach succeeded and CreateToolhelp32Snapshot couldn't inspect dwm.exe under SYSTEM
+            // impersonation, the trusted AttachOk event owned by dwm.exe proves the DLL attached cleanly.
+            const bool verified = attachOk && (dllFound || !snapOk);
 
-            if (!dllFound) {
-                std::wcout << L"[DWM Hook] DLL not found in PID " << pid << L" after LoadLibraryW (exitCode=0x"
-                           << std::hex << exitCode << std::dec << L")" << std::endl;
+            if (!verified) {
+                // On failed attach, wait briefly for FreeLibraryAndExitThread to unmap DwmHook.dll so
+                // dllGuard can delete the staged copy cleanly.
+                if (dllFound) {
+                    for (int waitIter = 0; waitIter < 50 && dllFound; ++waitIter) {
+                        Sleep(20);
+                        dllFound = checkModuleLoaded(snapOk);
+                    }
+                }
+                std::wcout << L"[DWM Hook] Attach failed in PID " << pid << L" (exitCode=0x"
+                           << std::hex << exitCode << std::dec
+                           << L", attachOk=" << (attachOk ? 1 : 0)
+                           << L", dllFound=" << (dllFound ? 1 : 0) << L")" << std::endl;
                 anyFailed = true;
                 if (firstError.empty())
                     firstError = L"Failed to load or initialize DwmHook.dll in dwm.exe. "
                                  L"This probably means that a LUT file is malformed or that DWM got updated.";
             } else {
                 g_hookDllLoadedByUs.store(true);
-                std::wcout << L"[DWM Hook] DLL verified loaded in PID " << pid << std::endl;
+                ++injectedCount;
+                std::wcout << L"[DWM Hook] DLL verified attached in PID " << pid << std::endl;
             }
         }
 
@@ -1340,7 +1370,12 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
         CloseHandle(hProcess);
     }
 
-    // The staging folder goes when this function returns (lutsGuard: the DLL read it during DllMain).
+    // The staging folder goes when this function returns (lutsGuard: the DLL read it during AttachWorkerBody).
+
+    if (!anyFailed && injectedCount == 0) {
+        anyFailed = true;
+        firstError = L"No valid dwm.exe process was injected (PID exited or changed before injection)";
+    }
 
     if (anyFailed) {
         // dllGuard will auto-delete the staged DLL on return
@@ -2010,7 +2045,7 @@ bool RequestDwmHookFaldDump(int monIdx, bool isHDR, const std::wstring& destDir,
         bool ready = false;
         while (GetTickCount64() < deadline) {
             if (GetFileAttributesW(sentinel.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                Sleep(50);   // let fald_out finish right after fald_dump.txt
+                // hook_fald.cpp writes fald_dump.txt strictly after closing fald_out.rgba16f.
                 ready = true;
                 break;
             }

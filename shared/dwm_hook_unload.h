@@ -48,6 +48,7 @@
 #define DWM_HOOK_UNLOAD_REQUEST_EVENT_FMT L"Global\\DesktopLUT_DwmHook_Unload_%lu"       // auto-reset: the host sets it
 #define DWM_HOOK_UNLOAD_BUSY_EVENT_FMT    L"Global\\DesktopLUT_DwmHook_UnloadBusy_%lu"   // manual-reset: the DLL refused
 #define DWM_HOOK_ATTACH_DONE_EVENT_FMT    L"Global\\DesktopLUT_DwmHook_AttachDone_%lu"   // manual-reset: worker finished staging/attach
+#define DWM_HOOK_ATTACH_OK_EVENT_FMT      L"Global\\DesktopLUT_DwmHook_AttachOk_%lu"     // manual-reset: signaled before AttachDone iff attach succeeded
 
 inline void DwmHookUnloadRequestEventName(unsigned long dwmPid, wchar_t* out, size_t cch)
 {
@@ -60,6 +61,10 @@ inline void DwmHookUnloadBusyEventName(unsigned long dwmPid, wchar_t* out, size_
 inline void DwmHookAttachDoneEventName(unsigned long dwmPid, wchar_t* out, size_t cch)
 {
     swprintf_s(out, cch, DWM_HOOK_ATTACH_DONE_EVENT_FMT, dwmPid);
+}
+inline void DwmHookAttachOkEventName(unsigned long dwmPid, wchar_t* out, size_t cch)
+{
+    swprintf_s(out, cch, DWM_HOOK_ATTACH_OK_EVENT_FMT, dwmPid);
 }
 
 constexpr unsigned kDwmHookUnloadDrainMs  = 3000;   // the unload thread's wait for the threads inside (a present: milliseconds);

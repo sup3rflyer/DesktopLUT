@@ -2243,7 +2243,12 @@ static const char* FaldDumpTriggerPath() {
 
 void FaldPollDumpRequest() {
 #if defined(_DEBUG) || defined(DLUT_HOOK_TESTING)
-    if (!g_dumpDir.empty()) return;                 // one already armed
+    {
+        AcquireSRWLockExclusive(&g_dumpLock);
+        const bool alreadyArmed = !g_dumpDir.empty();
+        ReleaseSRWLockExclusive(&g_dumpLock);
+        if (alreadyArmed) return;                   // one already armed
+    }
     // Throttled hard: this is a file-system probe, and doing one per Present is precisely the
     // synchronous-IO-in-the-present-path mistake recorded in HANDOFF_HAGS_FLIPQUEUE_2026-09-06.md.
     // ~5 s between probes at 60 Hz, which is fast enough for a human arming a dump by hand.
@@ -2268,8 +2273,12 @@ void FaldPollDumpRequest() {
     if (line[0] == '\0') return;
     wchar_t dirW[MAX_PATH] = {};
     if (MultiByteToWideChar(CP_ACP, 0, line, -1, dirW, MAX_PATH) == 0) return;
-    g_dumpDir = dirW;
-    if (!g_dumpDir.empty() && g_dumpDir.back() != L'\\' && g_dumpDir.back() != L'/') g_dumpDir += L'\\';
+    std::wstring dir = dirW;
+    if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
+    AcquireSRWLockExclusive(&g_dumpLock);
+    g_dumpDir = std::move(dir);
+    g_dumpFilterPos = false;
+    ReleaseSRWLockExclusive(&g_dumpLock);
     LogF("FALD: field dump armed for the next frame -> %s", line);
 #endif
 }
@@ -2815,6 +2824,13 @@ bool FaldRun(FaldMonitor* m, ID3D11RenderTargetView* dstRTV, bool newContent, un
 
     if (!dumpDir.empty()) {
         DumpOutput(dstRTV, dumpDir + L"fald_out.rgba16f", m->width, m->height);
+        // Completion sentinel written strictly AFTER fald_out.rgba16f is closed so the host copy thread
+        // in RequestDwmHookFaldDump never reads a half-written output dump.
+        FILE* sf = nullptr;
+        if (_wfopen_s(&sf, (dumpDir + L"fald_dump.txt").c_str(), L"w") == 0 && sf) {
+            fprintf(sf, "pos=%d,%d mode=%s size=%ux%u\n", m->left, m->top, m->isHdr ? "HDR" : "SDR(ACM)", m->width, m->height);
+            fclose(sf);
+        }
         LogF("FALD: field dump written (pos %d,%d, %s)", m->left, m->top, m->isHdr ? "HDR" : "SDR(ACM)");
     }
 

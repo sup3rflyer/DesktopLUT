@@ -423,9 +423,6 @@ class MockDesktopLutServer:
                             "monitor": mon,
                             "profiles": [],
                             "active_profile": None,
-                            "sdr_profile": None,
-                            "hdr_profile": None,
-                            "hdr_active": False,
                             "note": "could not resolve display for monitor",
                         }
                     )
@@ -433,7 +430,11 @@ class MockDesktopLutServer:
                 hdr_prof = (self.state.mhc.get(f"{mon_idx}:HDR") or {}).get("profile_name")
                 hdr_active = bool(self.state.hdr.get(mon_idx, False))
                 active = hdr_prof if hdr_active else sdr_prof
-                profs = [p for p in (sdr_prof, hdr_prof) if p]
+                profs: list[dict[str, str]] = []
+                if sdr_prof:
+                    profs.append({"mode": "SDR", "profile": sdr_prof})
+                if hdr_prof:
+                    profs.append({"mode": "HDR", "profile": hdr_prof})
                 return self.ok(
                     {
                         "available": True,

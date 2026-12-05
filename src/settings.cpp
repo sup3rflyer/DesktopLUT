@@ -83,6 +83,9 @@ using settings_detail::IniReadCache;
 thread_local IniWriteCache* t_iniCache = nullptr;
 thread_local IniReadCache* t_iniReadCache = nullptr;
 std::atomic<uint64_t> g_iniWritesIssued{ 0 };
+// Serializes all INI write paths (SaveSettings, SaveSettingsDeletingSection, DeleteIniSection,
+// unbatched IniWriteString) so a concurrent delete/save can never clobber or resurrect sections.
+std::recursive_mutex g_iniWriteMutex;
 
 bool FlushWriteCache(IniWriteCache* cache) {
     if (!cache) return true;
@@ -94,6 +97,7 @@ bool FlushWriteCache(IniWriteCache* cache) {
     g_iniWritesIssued.fetch_add(1, std::memory_order_relaxed);
     if (cache->doc.SaveAtomic(cache->file)) {
         cache->dirty = false;
+        cache->failed = false;
         return true;
     }
     cache->failed = true;
@@ -145,6 +149,7 @@ BOOL IniWriteString(const wchar_t* section, const wchar_t* key, const wchar_t* v
         if (changed) cache->dirty = true;
         return TRUE;
     }
+    std::lock_guard<std::recursive_mutex> writeLock(g_iniWriteMutex);
     ini_file::IniDocument doc;
     if (!doc.LoadFromFile(file)) return FALSE;
     bool changed = false;
@@ -1219,15 +1224,19 @@ static std::vector<int> SaveMonitorSettingsPool(const std::vector<MonitorSetting
     return migratedSlots;
 }
 
-void SaveSettings() {
+namespace {
+
+bool SaveSettingsImpl(const wchar_t* deleteSection) {
     std::wstring iniPath = GetIniPath();
 
-    // One save at a time (any thread): the batch below decides "already stored" from what it read, so a save
-    // running alongside another could skip a key the other one had just changed back.
-    static std::mutex s_saveMutex;
-    std::lock_guard<std::mutex> saveLock(s_saveMutex);
-    // Only the keys whose value changed are written (each WritePrivateProfileString rewrites the whole file).
+    // One save/delete at a time (any thread): shares g_iniWriteMutex with DeleteIniSection and
+    // unbatched IniWriteString so a concurrent delete/save can never clobber or resurrect sections.
+    std::lock_guard<std::recursive_mutex> saveLock(g_iniWriteMutex);
     IniWriteBatch batch(iniPath);
+
+    if (deleteSection && *deleteSection) {
+        IniWriteString(deleteSection, nullptr, nullptr, iniPath.c_str());
+    }
 
     // Save general settings
     // DesktopGamma is now per-monitor (MHCDesktopGamma in each monitor section) — not saved globally
@@ -1293,9 +1302,13 @@ void SaveSettings() {
         parked = g_gui.parkedSettings;
     }
     std::vector<int> migratedSlots = SaveMonitorSettingsPool(live, parked, iniPath.c_str());
-    if (!migratedSlots.empty()) {
-        // The legacy claim is retired on disk: clear it on the entries that made it (by slot,
-        // since the vectors may have been re-attached meanwhile).
+    // The version is written into the same atomic batch: either the whole updated file lands in one atomic
+    // MoveFileExW, or the previous DesktopLUT.ini stays intact on disk.
+    if (!batch.AnyWriteFailed())
+        IniWriteString(L"General", L"IniVersion", std::to_wstring(kIniVersion).c_str(), iniPath.c_str());
+    const bool flushed = batch.Flush() && !batch.AnyWriteFailed();
+    if (flushed && !migratedSlots.empty()) {
+        // Only retire in-memory legacy claims AFTER Migrated=Display<slot> has committed to disk.
         std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
         for (auto* vec : { &g_gui.monitorSettings, &g_gui.parkedSettings }) {
             for (auto& ms : *vec) {
@@ -1305,13 +1318,21 @@ void SaveSettings() {
                 }
             }
         }
+    } else if (!flushed) {
+        std::wcerr << L"Warning: Failed to flush DesktopLUT.ini (err=" << GetLastError() << L")" << std::endl;
     }
-    // The version is written into the same atomic batch: either the whole updated file lands in one atomic
-    // MoveFileExW, or the previous DesktopLUT.ini stays intact on disk.
-    if (!batch.AnyWriteFailed())
-        IniWriteString(L"General", L"IniVersion", std::to_wstring(kIniVersion).c_str(), iniPath.c_str());
-    batch.Flush();
     ui::Invalidate();   // every settings change ends in a save: let the interface redraw (any thread)
+    return flushed;
+}
+
+}  // namespace
+
+void SaveSettings() {
+    (void)SaveSettingsImpl(nullptr);
+}
+
+bool SaveSettingsDeletingSection(const wchar_t* section) {
+    return SaveSettingsImpl(section);
 }
 
 bool DefaultDwmHookMode() {

@@ -9,6 +9,7 @@
 
 #include <windows.h>
 #include "doctest.h"
+#include "ini_file.h"
 #include "settings.h"
 #include "globals.h"
 #include "gui.h"
@@ -22,17 +23,17 @@ using IniMap = std::map<std::wstring, std::map<std::wstring, std::wstring>>;
 
 IniMap ReadIni(const std::wstring& path) {
     IniMap out;
-    std::vector<wchar_t> names(1 << 16);
-    GetPrivateProfileSectionNamesW(names.data(), (DWORD)names.size(), path.c_str());
-    for (const wchar_t* s = names.data(); *s; s += wcslen(s) + 1) {
-        std::vector<wchar_t> body(1 << 18);
-        GetPrivateProfileSectionW(s, body.data(), (DWORD)body.size(), path.c_str());
-        auto& sec = out[s];
-        for (const wchar_t* kv = body.data(); *kv; kv += wcslen(kv) + 1) {
-            const std::wstring line = kv;
-            const size_t eq = line.find(L'=');
-            if (eq == std::wstring::npos) continue;
-            sec[line.substr(0, eq)] = line.substr(eq + 1);
+    ini_file::IniDocument doc;
+    if (!doc.LoadFromFile(path)) return out;
+    std::wstring curSec;
+    bool curSecActive = false;
+    std::map<std::wstring, bool> seenSections;
+    for (const auto& ln : doc.lines) {
+        if (ln.kind == ini_file::IniDocument::LineKind::Section) {
+            curSecActive = seenSections.emplace(ln.normKey, true).second;
+            if (curSecActive) curSec = ln.text;
+        } else if (ln.kind == ini_file::IniDocument::LineKind::KeyValue && curSecActive) {
+            out[curSec].emplace(ln.text, ini_file::NormalizeReadValue(ln.value));
         }
     }
     return out;

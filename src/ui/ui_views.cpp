@@ -1482,6 +1482,7 @@ void DrawPipelinePage(const Snapshot& snap, ViewState& vs) {
                                                 vs.showOtherMode ? !liveHdr : liveHdr);
     const float reserve = parked ? Snap(Px(kButtonW)) : (gammaOffer != GammaOffer::None ? SdrGammaOfferWidth() : 0.0f);
     const TitleRow title = DisplayTitleRow(*sel, vs, reserve);
+    const ImVec2 afterTitleCursor = ImGui::GetCursorScreenPos();
     if (parked) {
         ImGui::SetCursorScreenPos(ImVec2(Snap(title.noteX), Snap(title.cy - Px(kControlH) * 0.5f)));
         ImGui::BeginDisabled(EditorOpen(vs) || snap.calibrating || sel->settings.slot < 0);
@@ -1500,6 +1501,7 @@ void DrawPipelinePage(const Snapshot& snap, ViewState& vs) {
         TextAt(Font::Label, kSizeLabel, pal::Alarm, title.noteX, title.cy, liveHdr ? "DISPLAY IS IN HDR" : "DISPLAY IS IN SDR");
     else if (gammaOffer != GammaOffer::None)
         DrawSdrGammaOffer(snap, *sel, gammaOffer, title, vs);
+    ImGui::SetCursorScreenPos(afterTitleCursor);
     const bool showHdr = title.showHdr;
     const Mode shown = showHdr ? Mode::HDR : (sel->mode == Mode::AcmSdr ? Mode::AcmSdr : Mode::SDR);
 

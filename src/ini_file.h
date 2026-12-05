@@ -22,9 +22,9 @@
 namespace ini_file {
 
 inline std::wstring TrimWs(const std::wstring& s) {
-    const size_t a = s.find_first_not_of(L" \t");
+    const size_t a = s.find_first_not_of(L" \t\r");
     if (a == std::wstring::npos) return {};
-    const size_t b = s.find_last_not_of(L" \t");
+    const size_t b = s.find_last_not_of(L" \t\r");
     return s.substr(a, b - a + 1);
 }
 
@@ -129,7 +129,8 @@ struct IniDocument {
             const Line& ln = lines[i];
             if (ln.kind == LineKind::Section) {
                 auto [it, inserted] = index.emplace(ln.normKey, SectionIndex{ i, {} });
-                cur = &it->second;
+                // First-section-wins (matches Win32 PrivateProfile and DLC neutral_audit.py).
+                cur = inserted ? &it->second : nullptr;
             } else if (ln.kind == LineKind::KeyValue && cur) {
                 cur->keys.emplace(ln.normKey, i);  // first occurrence wins (Win32 INI rule)
             }
@@ -141,12 +142,15 @@ struct IniDocument {
         size_t pos = 0;
         const size_t n = content.size();
         while (pos < n) {
-            size_t eol = content.find(L'\n', pos);
-            size_t end = (eol == std::wstring::npos) ? n : eol;
-            size_t lineLen = end - pos;
-            if (lineLen > 0 && content[pos + lineLen - 1] == L'\r') --lineLen;
-            std::wstring raw = content.substr(pos, lineLen);
-            pos = (eol == std::wstring::npos) ? n : (eol + 1);
+            size_t eol = pos;
+            while (eol < n && content[eol] != L'\n' && content[eol] != L'\r') ++eol;
+            std::wstring raw = content.substr(pos, eol - pos);
+            if (eol < n) {
+                if (content[eol] == L'\r' && eol + 1 < n && content[eol + 1] == L'\n') pos = eol + 2;
+                else pos = eol + 1;
+            } else {
+                pos = n;
+            }
 
             const size_t first = raw.find_first_not_of(L" \t");
             if (first == std::wstring::npos || raw[first] == L';') {
@@ -280,8 +284,18 @@ struct IniDocument {
             DeleteFileW(tmpPath.c_str());
             return false;
         }
-        if (!MoveFileExW(tmpPath.c_str(), path.c_str(),
-                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        bool moved = false;
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            if (MoveFileExW(tmpPath.c_str(), path.c_str(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                moved = true;
+                break;
+            }
+            const DWORD err = GetLastError();
+            if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) break;
+            Sleep(15u * (attempt + 1u));
+        }
+        if (!moved) {
             DeleteFileW(tmpPath.c_str());
             return false;
         }
@@ -309,8 +323,13 @@ struct IniDocument {
         if (kit == sit->second.keys.end()) return def;
         const std::wstring v = NormalizeReadValue(lines[kit->second].value);
         if (v.empty()) return def;
+        // Match Win32 GetPrivateProfileIntW: decimal by default, hex only on explicit 0x/0X prefix
+        // (never treat leading-zero decimal numbers like "090" or "0500" as octal).
+        size_t p = 0;
+        if (v[p] == L'+' || v[p] == L'-') ++p;
+        const int base = (p + 1 < v.size() && v[p] == L'0' && (v[p + 1] == L'x' || v[p + 1] == L'X')) ? 16 : 10;
         wchar_t* end = nullptr;
-        const long parsed = wcstol(v.c_str(), &end, 0);
+        const long parsed = wcstol(v.c_str(), &end, base);
         if (end == v.c_str()) return def;
         return static_cast<int>(parsed);
     }

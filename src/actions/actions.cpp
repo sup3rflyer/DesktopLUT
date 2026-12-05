@@ -834,13 +834,19 @@ Result SetDisplayLabel(int slot, int liveIndex, const std::wstring& label) {
 }
 
 Result ForgetParkedDisplay(int slot, const std::wstring& displayName, bool cleanupColorProfiles) {
-    if (slot < 0) return Fail(notify::Sev::Warning, L"Cannot forget a display without a storage slot");
+    if (slot < 0)
+        return Told(-1, L"display", Fail(notify::Sev::Warning, L"Cannot forget a display without a storage slot"));
+    if (IsCalibrationOrLiveEditActive())
+        return Told(-1, L"display", Fail(notify::Sev::Warning, L"Cannot forget a display during calibration or live edit"));
+
     std::wstring label = displayName;
+    MonitorSettings removedBackup;
     bool removed = false;
     {
         std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
         for (const MonitorSettings& ms : g_gui.monitorSettings) {
-            if (ms.slot == slot) return Fail(notify::Sev::Warning, L"Display is currently connected");
+            if (ms.slot == slot)
+                return Told(-1, L"display", Fail(notify::Sev::Warning, L"Display is currently connected"));
         }
         auto it = std::find_if(g_gui.parkedSettings.begin(), g_gui.parkedSettings.end(),
                                [slot](const MonitorSettings& ms) { return ms.slot == slot; });
@@ -850,15 +856,24 @@ Result ForgetParkedDisplay(int slot, const std::wstring& displayName, bool clean
                   : (!it->identity.friendlyName.empty() ? it->identity.friendlyName
                                                         : (L"Display " + std::to_wstring(slot)));
         }
+        removedBackup = *it;
         g_gui.parkedSettings.erase(it);
         removed = true;
     }
     if (!removed) return Done(false);
 
     const std::wstring section = std::wstring(kDisplaySectionPrefix) + std::to_wstring(slot);
-    const std::wstring iniPath = GetIniPath();
-    DeleteIniSection(section.c_str(), iniPath.c_str());
-    SaveSettings();
+    if (!SaveSettingsDeletingSection(section.c_str())) {
+        // Restore parked entry if the INI update failed so in-memory state stays consistent with disk
+        // and we never delete MHC profiles still referenced by DesktopLUT.ini.
+        std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+        bool existsNow = false;
+        for (const MonitorSettings& ms : g_gui.monitorSettings) if (ms.slot == slot) existsNow = true;
+        for (const MonitorSettings& ms : g_gui.parkedSettings) if (ms.slot == slot) existsNow = true;
+        if (!existsNow) g_gui.parkedSettings.push_back(std::move(removedBackup));
+        GuiNotifySettingsChanged(-1);
+        return Told(-1, L"display", Fail(notify::Sev::Error, L"Could not update DesktopLUT.ini — display was not forgotten"));
+    }
     if (cleanupColorProfiles) {
         std::unique_lock<std::mutex> mhcLock(g_mhcMaintenanceMutex, std::try_to_lock);
         if (mhcLock.owns_lock()) {

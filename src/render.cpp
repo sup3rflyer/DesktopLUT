@@ -382,8 +382,10 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
     // Multi-monitor: always update CB since it's shared across monitors (272-byte Map/Unmap is ~1-5μs)
     if (g_monitors.size() > 1) ctx->cbDirty = true;
 
-    // Update constant buffer only when dirty (avoids Map/Unmap overhead on static frames)
-    if (ctx->cbDirty) {
+    // Update constant buffer only when dirty (avoids Map/Unmap overhead on static frames).
+    // Atomically clear cbDirty BEFORE reading cross-thread atomics (e.g. sdrMhcPrimariesActive,
+    // hdrMhcGrayscaleActive from UpdateMhcFlagsLive) so a concurrent dirtying is never lost.
+    if (ctx->cbDirty.exchange(false)) {
     D3D11_MAPPED_SUBRESOURCE mapped;
     hr = g_context->Map(g_constantBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
     if (SUCCEEDED(hr)) {
@@ -556,13 +558,14 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
             ctx->mainCbHash = h;
         }
 
-        // Only clear dirty flag and update cached atomics AFTER successful write.
-        // If Map failed, cbDirty stays true so we retry next frame.
-        ctx->cbDirty = false;
+        // Update cached atomics after successful write (cbDirty was already cleared atomically before Map).
         ctx->lastDesktopGamma = curGamma;
         ctx->lastSdrWhiteNits = curSdrWhiteNits;
         ctx->lastTetrahedralInterp = curTetrahedral;
         ctx->lastHdrDither = curHdrDither;
+    } else {
+        // Map failed — keep cbDirty set so we retry next frame.
+        ctx->cbDirty = true;
     }
     } // end if cbDirty
 
