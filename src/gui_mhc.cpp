@@ -330,8 +330,11 @@ bool LoadSourceIcc(const std::wstring& path, ICCProfileData& icc) {
 // correction, and a profile generated from them would silently install an identity curve (T1.16) —
 // every caller keeps the installed profile instead.
 bool BuildMHC2Params(const MHCSettings& mhc, bool isHDR, int monitorIndex, MHC2ProfileParams& params) {
-    params.monitorName = (monitorIndex < (int)g_gui.monitorNames.size())
-        ? g_gui.monitorNames[monitorIndex] : L"Monitor";
+    {
+        std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+        params.monitorName = (monitorIndex >= 0 && monitorIndex < (int)g_gui.monitorNames.size())
+            ? g_gui.monitorNames[monitorIndex] : L"Monitor";
+    }
     BuildMHC2MatrixParams(mhc, isHDR, params);
 
     // Luminance metadata (lumi tag / MHC2 MaxCLL + HDR curve scaling) — one source of truth shared
@@ -683,6 +686,7 @@ bool EnsureMhcPermProfile(int monitorIndex, bool isHDR, uint8_t perm) {
     MHCSettings mhcCopy;
     {
         std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+        if (monitorIndex < 0 || monitorIndex >= (int)g_gui.monitorSettings.size()) return false;
         const auto& mhc = isHDR ? g_gui.monitorSettings[monitorIndex].hdrMHC
                                  : g_gui.monitorSettings[monitorIndex].sdrMHC;
         mhcCopy = mhc;
@@ -728,7 +732,7 @@ bool EnsureMhcPermProfile(int monitorIndex, bool isHDR, uint8_t perm) {
     // moved meanwhile, the stamp keeps the entry recognisably stale instead of silently passing for current.
     {
         std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
-        if (monitorIndex >= (int)g_gui.monitorSettings.size()) return false;
+        if (monitorIndex < 0 || monitorIndex >= (int)g_gui.monitorSettings.size()) return false;
         auto& mhc = isHDR ? g_gui.monitorSettings[monitorIndex].hdrMHC
                            : g_gui.monitorSettings[monitorIndex].sdrMHC;
         // The slot's variant for another refresh trim is kept (a switch back swaps it in, no bake).
@@ -796,6 +800,7 @@ static bool SwapMhcToPermutationLocked(int monitorIndex, bool isHDR, uint8_t new
     // Update state
     {
         std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+        if (monitorIndex < 0 || monitorIndex >= (int)g_gui.monitorSettings.size()) return false;
         auto& mhc = isHDR ? g_gui.monitorSettings[monitorIndex].hdrMHC
                            : g_gui.monitorSettings[monitorIndex].sdrMHC;
         mhc.activePerm = newPerm;
@@ -904,8 +909,12 @@ static int SettingsSlotForMonitor(int monitorIndex) {
 }
 
 static std::wstring EngageIdentityForDisplay(int monitorIndex, bool isHDR, float peakNits, const DisplayInfo& di) {
-    std::wstring monitorName = (monitorIndex >= 0 && monitorIndex < (int)g_gui.monitorNames.size())
-        ? g_gui.monitorNames[monitorIndex] : L"Monitor";
+    std::wstring monitorName = L"Monitor";
+    {
+        std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+        if (monitorIndex >= 0 && monitorIndex < (int)g_gui.monitorNames.size())
+            monitorName = g_gui.monitorNames[monitorIndex];
+    }
     MHC2ProfileParams params = BuildIdentityMHC2Params(isHDR, peakNits, monitorName + L" (identity)");
 
     std::vector<uint8_t> profileData;
@@ -1109,7 +1118,7 @@ void RecordStateBeforeFirstHdrProfile(int monitorIndex, MHCSettings& copy) {
     ApplyHdrFirstInstallRecord(copy, peak, def, defOurs);
     {
         std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
-        if (monitorIndex < (int)g_gui.monitorSettings.size())
+        if (monitorIndex >= 0 && monitorIndex < (int)g_gui.monitorSettings.size())
             ApplyHdrFirstInstallRecord(g_gui.monitorSettings[monitorIndex].hdrMHC, peak, def, defOurs);
     }
     std::wcout << L"[MHC] monitor " << monitorIndex << L": first HDR profile of ours: peak " << peak.nits
@@ -1124,6 +1133,10 @@ void RecordStateBeforeFirstHdrProfile(int monitorIndex, MHCSettings& copy) {
 // Returns true if profile was generated and installed successfully
 bool GenerateAndInstallMhcProfile(int monitorIndex, bool isHDR) {
     if (!IsMHC2ApiAvailable()) return false;
+
+    // Serialize against permutation swaps and re-bakes (lock order:
+    // g_mhcMaintenanceMutex -> g_mhcSwapMutex -> g_monitorSettingsMutex -> g_monitorsMutex).
+    std::lock_guard<std::mutex> swapLock(g_mhcSwapMutex);
 
     // Snapshot settings under lock — this runs off the GUI thread too (e.g. via
     // SwapDgForAllMonitors on the whitelist/render thread), so we must not hold a live
@@ -1237,7 +1250,24 @@ bool GenerateAndInstallMhcProfile(int monitorIndex, bool isHDR) {
 // RegenerateMhcIfActive and RebakeHdrMhcForSdrWhite. Returns false (old profile kept) on any failure.
 static bool ReplaceInstalledMhcProfile(int monitorIndex, bool isHDR, const MHCSettings& mhcCopy,
                                        const MHC2ProfileParams& params, uint8_t perm) {
-    if (!mhcCopy.previewScanoutName.empty()) {
+    // Serialize against concurrent permutation swaps and full installs so oldProfileName/oldActive
+    // reflect what is actually associated on screen and ClearPermCache cannot race a swap.
+    std::lock_guard<std::mutex> swapLock(g_mhcSwapMutex);
+
+    std::wstring oldProfileName = mhcCopy.profileName;
+    bool oldActive = mhcCopy.enabled;
+    std::wstring previewScanout = mhcCopy.previewScanoutName;
+    {
+        std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+        if (monitorIndex < 0 || monitorIndex >= (int)g_gui.monitorSettings.size()) return false;
+        const auto& live = isHDR ? g_gui.monitorSettings[monitorIndex].hdrMHC
+                                 : g_gui.monitorSettings[monitorIndex].sdrMHC;
+        oldProfileName = live.profileName;
+        oldActive = live.enabled;
+        previewScanout = live.previewScanoutName;
+    }
+
+    if (!previewScanout.empty()) {
         // A live edit's overlay applies the profile (mhc_preview.h): a re-bake under it would be applied twice.
         // The edit re-bakes when it ends.
         std::cout << "[MHC] monitor " << monitorIndex << (isHDR ? " HDR" : " SDR")
@@ -1263,8 +1293,6 @@ static bool ReplaceInstalledMhcProfile(int monitorIndex, bool isHDR, const MHCSe
     // Save old profile info for rollback if new install fails. A named-but-DISABLED old profile
     // (mhc.remove / calibration.enter swapped in the identity profile) is already out of scanout:
     // quiet removal only, and no rollback re-association (see GenerateAndInstallMhcProfile).
-    std::wstring oldProfileName = mhcCopy.profileName;
-    const bool oldActive = mhcCopy.enabled;
 
     if (!WriteMHC2Profile(profileData, tempPath)) return false;
 
@@ -1351,7 +1379,7 @@ MhcRegenResult RegenerateMhcIfActive(int monitorIndex, bool isHDR) {
     // Whatever this was asked for, the installed profile now carries the current matrix maths.
     {
         std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
-        if (monitorIndex < (int)g_gui.monitorSettings.size()) {
+        if (monitorIndex >= 0 && monitorIndex < (int)g_gui.monitorSettings.size()) {
             auto& m = isHDR ? g_gui.monitorSettings[monitorIndex].hdrMHC : g_gui.monitorSettings[monitorIndex].sdrMHC;
             m.matrixRebakePending = false;
         }
@@ -1400,11 +1428,17 @@ bool AnyMhcMatrixRebakePending() {
 
 bool RebakePendingMhcProfiles() {
     bool any = false;
-    for (int i = 0; i < (int)g_gui.monitorSettings.size(); i++) {
+    int numMonitors = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+        numMonitors = (int)g_gui.monitorSettings.size();
+    }
+    for (int i = 0; i < numMonitors; i++) {
         for (bool isHDR : { false, true }) {
-            bool pending;
+            bool pending = false;
             {
                 std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+                if (i >= (int)g_gui.monitorSettings.size()) break;
                 const auto& m = isHDR ? g_gui.monitorSettings[i].hdrMHC : g_gui.monitorSettings[i].sdrMHC;
                 // A named but switched-off profile is out of scanout (an identity stands in): a re-bake would
                 // install it and switch it on. It stays owed (saved as the old revision) until it is on again.
@@ -1419,8 +1453,10 @@ bool RebakePendingMhcProfiles() {
                        << L": re-baking the profile with the current matrix maths" << std::endl;
             if (RegenerateMhcIfActive(i, isHDR) != MhcRegenResult::Failed) {
                 std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
-                auto& m = isHDR ? g_gui.monitorSettings[i].hdrMHC : g_gui.monitorSettings[i].sdrMHC;
-                m.matrixRebakePending = false;   // also when there was nothing to regenerate
+                if (i < (int)g_gui.monitorSettings.size()) {
+                    auto& m = isHDR ? g_gui.monitorSettings[i].hdrMHC : g_gui.monitorSettings[i].sdrMHC;
+                    m.matrixRebakePending = false;   // also when there was nothing to regenerate
+                }
             }   // a failed re-bake stays pending (saved as the old revision): retried on a later start
             any = true;
         }

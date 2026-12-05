@@ -166,11 +166,11 @@ static DWORD WINAPI TopmostHelperThread(LPVOID param) {
     // The generation of the render thread that owns this helper: an abandoned render thread's helper must
     // also stop when g_running is true again (hook-only mode runs on), or that thread never finishes exiting.
     const unsigned renderGen = (unsigned)(uintptr_t)param;
+    auto lastReassert = std::chrono::steady_clock::now();
     while (true) {
         DWORD result = WaitForSingleObject(g_topmostEvent, 500);
         if (!g_running || g_renderLoopGen.load(std::memory_order_relaxed) != renderGen) break;
 
-        static auto lastReassert = std::chrono::steady_clock::now();
         auto now = std::chrono::steady_clock::now();
         bool doReassert = (result == WAIT_OBJECT_0) ||
             (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastReassert).count() >= 30000);
@@ -193,7 +193,8 @@ static DWORD WINAPI TopmostHelperThread(LPVOID param) {
                 for (auto& ctx : g_monitors) { if (ctx.hwnd) overlayHwnds.push_back(ctx.hwnd); }
             }
             int count = (int)overlayHwnds.size();
-            bool showAnalysis = g_analysisHwnd && g_analysisEnabled.load();
+            HWND analysisHwnd = g_analysisHwnd.load(std::memory_order_acquire);
+            bool showAnalysis = analysisHwnd && g_analysisEnabled.load();
             if (showAnalysis) count++;
 
             HDWP hdwp = BeginDeferWindowPos(count);
@@ -205,7 +206,7 @@ static DWORD WINAPI TopmostHelperThread(LPVOID param) {
                 }
                 // Analysis last = highest in z-order (above overlays)
                 if (hdwp && showAnalysis) {
-                    hdwp = DeferWindowPos(hdwp, g_analysisHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                    hdwp = DeferWindowPos(hdwp, analysisHwnd, HWND_TOPMOST, 0, 0, 0, 0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 }
                 if (hdwp) EndDeferWindowPos(hdwp);
@@ -398,6 +399,9 @@ void ProcessingThreadFunc(std::vector<MonitorLUTConfig> configs, unsigned render
         if (hasHDRLUT) {
             CreateLUTTexture(lutDataHDR, ctx.lutSizeHDR, &ctx.lutTextureHDR, &ctx.lutSRV_HDR);
         }
+
+        // Compute passthrough after LUT texture creation so a failed HDR CreateLUTTexture falls back cleanly.
+        ctx.usePassthrough = ctx.isHDREnabled ? (ctx.lutSRV_HDR == nullptr) : (ctx.lutSRV_SDR == nullptr);
 
         // Don't show window yet - render loop will show it after first frame is rendered
         {
@@ -594,6 +598,7 @@ bool HasActiveShaderCorrections() {
     // Static GUI check when render thread is not running.
     // MHC suppression mirrors UpdateMhcFlagsLive() and the render loop's mhcG evaluation.
     bool desktopGamma = g_userDesktopGammaMode.load();
+    std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
     for (const auto& ms : g_gui.monitorSettings) {
         bool sdrMhcP = ms.sdrMHC.enabled && ms.sdrMHC.primariesEnabled;
         bool sdrMhcG = ms.sdrMHC.enabled && (ms.sdrMHC.baseGrayscale.enabled ||
@@ -628,6 +633,7 @@ bool HasActiveShaderCorrections() {
 bool EvalNonAnalysisShaderCorrections() {
     if (MhcEditorNeedsOverlay()) return true;
     bool desktopGamma = g_userDesktopGammaMode.load();
+    std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
     for (const auto& ms : g_gui.monitorSettings) {
         bool sdrMhcP = ms.sdrMHC.enabled && ms.sdrMHC.primariesEnabled;
         bool sdrMhcG = ms.sdrMHC.enabled && (ms.sdrMHC.baseGrayscale.enabled ||
@@ -738,6 +744,9 @@ static void ReplayPendingIntent() {
     case ProcIntent::Restart: StopProcessing(); StartProcessing(); break;
     case ProcIntent::None:    break;
     }
+    if (g_procTransition == ProcTransition::Idle && g_deferredDestroyRequested.exchange(false) && g_gui.hwndMain) {
+        PostMessage(g_gui.hwndMain, WM_DEFERRED_DESTROY, 0, 0);
+    }
 }
 
 // Processing threads a Stop gave up joining (detached after its timeout) that may still be running.
@@ -782,24 +791,35 @@ static bool JoinProcessingThreadPumping(DWORD timeoutMs) {
     auto stillOurs = [&] {
         return g_gui.processingThread.joinable() && g_gui.processingThread.get_id() == waitingFor;
     };
+    bool sawQuit = false;
+    WPARAM quitCode = 0;
+    auto finish = [&](bool ok) {
+        if (sawQuit) PostQuitMessage((int)quitCode);
+        return ok;
+    };
     const DWORD start = GetTickCount();
     for (;;) {
-        if (!stillOurs()) return true;   // joined (or detached) meanwhile by its own exit path
+        if (!stillOurs()) return finish(true);   // joined (or detached) meanwhile by its own exit path
         const DWORD elapsed = GetTickCount() - start;
         if (elapsed >= timeoutMs) {
             RememberAbandonedThread((HANDLE)g_gui.processingThread.native_handle());
             g_gui.processingThread.detach();
-            return false;
+            return finish(false);
         }
         const DWORD waitMs = (std::min)((DWORD)100, timeoutMs - elapsed);
         const DWORD r = WaitForSingleObject((HANDLE)g_gui.processingThread.native_handle(), waitMs);
         if (r == WAIT_OBJECT_0) {
             g_gui.processingThread.join();
-            return true;
+            return finish(true);
         }
         if (r == WAIT_FAILED) Sleep(waitMs);   // never spin
         MSG msg;
         while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                sawQuit = true;
+                quitCode = msg.wParam;
+                break;
+            }
             TranslateMessage(&msg);
             DispatchMessage(&msg);
         }
@@ -973,8 +993,12 @@ void AnalysisOnlyThreadFunc(unsigned generation) {
 
             // Get texture from acquired frame
             ID3D11Texture2D* frameTexture = nullptr;
-            resource->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&frameTexture);
+            HRESULT qiHr = resource->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&frameTexture);
             resource->Release();
+            if (FAILED(qiHr) || !frameTexture) {
+                mon.duplication->ReleaseFrame();
+                continue;
+            }
 
             // Create or reuse SRV (same caching pattern as RenderMonitor)
             if (frameTexture != mon.lastCaptureTexture) {
@@ -1103,6 +1127,7 @@ bool MonitorNeedsProcessing(const MonitorSettings& ms) {
 }
 
 bool AnyMonitorNeedsProcessing() {
+    std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
     for (const auto& ms : g_gui.monitorSettings)
         if (MonitorNeedsProcessing(ms)) return true;
     return false;
@@ -1110,6 +1135,7 @@ bool AnyMonitorNeedsProcessing() {
 
 std::vector<DwmHookMonitorLUT> DesiredDwmHookStagingSet() {
     std::vector<DwmHookMonitorLUT> set;
+    std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
     for (size_t i = 0; i < g_gui.monitorSettings.size() && i < g_gui.monitors.size(); i++) {
         const MonitorSettings& ms = g_gui.monitorSettings[i];
         // A monitor with only a FALD panel file, or only the HDR tonemapper, and no .cube still belongs
@@ -1134,10 +1160,15 @@ std::vector<DwmHookMonitorLUT> DesiredDwmHookStagingSet() {
     return set;
 }
 
-bool AnyDesktopGammaConfigured() {
+static bool AnyDesktopGammaConfiguredLocked() {
     for (const auto& ms : g_gui.monitorSettings)
         if (ms.hdrMHC.desktopGammaEnabled) return true;
     return false;
+}
+
+bool AnyDesktopGammaConfigured() {
+    std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+    return AnyDesktopGammaConfiguredLocked();
 }
 
 std::vector<int> PipelineMonitorIndices(const std::vector<bool>& needsProcessing, bool desktopGammaConfigured,
@@ -1148,10 +1179,18 @@ std::vector<int> PipelineMonitorIndices(const std::vector<bool>& needsProcessing
     return out;
 }
 
-static std::vector<int> WantedPipelineMonitors() {
+static std::vector<int> WantedPipelineMonitorsLocked() {
     std::vector<bool> needs;
+    needs.reserve(g_gui.monitorSettings.size());
     for (const auto& ms : g_gui.monitorSettings) needs.push_back(MonitorNeedsProcessing(ms));
-    return PipelineMonitorIndices(needs, AnyDesktopGammaConfigured(), g_analysisEnabled.load());
+    const int forceMon = g_previewForceMonitor.load(std::memory_order_acquire);
+    if (forceMon >= 0 && forceMon < (int)needs.size()) needs[(size_t)forceMon] = true;
+    return PipelineMonitorIndices(needs, AnyDesktopGammaConfiguredLocked(), g_analysisEnabled.load());
+}
+
+static std::vector<int> WantedPipelineMonitors() {
+    std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+    return WantedPipelineMonitorsLocked();
 }
 
 bool LiveLayersNeeded() {
@@ -1168,7 +1207,8 @@ std::vector<MonitorLUTConfig> BuildPipelineConfigs() {
     // its hotkey (all join, as with the mode on, so turning it back on finds them); the analysis display (index 0,
     // where the overlay and the analysis-only thread measure) while analysis is on.
     std::vector<MonitorLUTConfig> configs;
-    for (int i : WantedPipelineMonitors()) {
+    std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+    for (int i : WantedPipelineMonitorsLocked()) {
         const auto& ms = g_gui.monitorSettings[(size_t)i];
         MonitorLUTConfig config;
         config.monitorIndex = (int)i;
@@ -1192,6 +1232,7 @@ void RestartLiveLayers() {
 
 bool AnyMonitorHasCorrections() {
     if (g_userDesktopGammaMode.load()) return true;   // desktop gamma is a global setting
+    std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
     for (const auto& ms : g_gui.monitorSettings) {
         if (MonitorNeedsProcessing(ms) || ms.sdrMHC.enabled || ms.hdrMHC.enabled ||
             ms.hdrColorCorrection.fald.enabled || ms.sdrColorCorrection.fald.enabled)
@@ -1256,9 +1297,12 @@ static void StartProcessingImpl() {
         // would have run (orphaned profile files, stale associations, re-assert the active ones) —
         // MHC-only configurations used to skip it entirely and read "configure at least one monitor".
         bool anyMhc = false;
-        for (const auto& ms : g_gui.monitorSettings) {
-            if ((ms.sdrMHC.enabled && !ms.sdrMHC.profileName.empty()) ||
-                (ms.hdrMHC.enabled && !ms.hdrMHC.profileName.empty())) { anyMhc = true; break; }
+        {
+            std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+            for (const auto& ms : g_gui.monitorSettings) {
+                if ((ms.sdrMHC.enabled && !ms.sdrMHC.profileName.empty()) ||
+                    (ms.hdrMHC.enabled && !ms.hdrMHC.profileName.empty())) { anyMhc = true; break; }
+            }
         }
         if (anyMhc) {
             // Startup hygiene once per process, a verify on every later start (no flicker). GUI thread: try-lock.
@@ -1271,7 +1315,10 @@ static void StartProcessingImpl() {
     }
 
     // Save current settings as active (for comparison to detect changes)
-    g_gui.activeSettings = g_gui.monitorSettings;
+    {
+        std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+        g_gui.activeSettings = g_gui.monitorSettings;
+    }
 
     FaldTrace("StartProcessing: before stale-hook check");
     if (!g_dwmHookMode.load() && IsDwmHookActive()) {
@@ -1571,6 +1618,7 @@ void RestartHungOverlayThread() {
     // Hook mode: the hook is healthy and keeps applying the LUT / tonemap — only the overlay thread is
     // stuck. A full Stop would eject the hook before the join, and a join that times out would then
     // defer the re-inject behind the stuck thread: the LUT gone for good.
+    if (g_appShuttingDown.load()) return;
     if (g_procTransition != ProcTransition::Idle || !g_gui.isRunning || !g_dwmHookMode.load()) return;
     if (!g_gui.processingThread.joinable() || g_analysisOnlyMode.load()) return;
     {
@@ -1578,15 +1626,19 @@ void RestartHungOverlayThread() {
         g_running = false;
         if (g_overlayWakeEvent) SetEvent(g_overlayWakeEvent);
         const bool joined = JoinProcessingThreadPumping(6000);
-        g_running = true;   // hook mode: the hook is still running (an abandoned loop exits via its generation)
-        if (joined) {
-            DwmHookReevaluateOverlayOnce();   // a fresh overlay thread if one is still needed
+        if (g_appShuttingDown.load() || g_pendingIntent == ProcIntent::Stop) {
+            // Shutdown or an explicit Stop arrived while pumping: do not re-arm g_running or relaunch.
         } else {
-            std::cerr << "[Render health] the overlay thread did not exit; the hook keeps running and the "
-                         "overlay restarts once that thread has exited" << std::endl;
-            g_startDeferredByAbandoned = true;
+            g_running = true;   // hook mode: the hook is still running (an abandoned loop exits via its generation)
+            if (joined) {
+                DwmHookReevaluateOverlayOnce();   // a fresh overlay thread if one is still needed
+            } else {
+                std::cerr << "[Render health] the overlay thread did not exit; the hook keeps running and the "
+                             "overlay restarts once that thread has exited" << std::endl;
+                g_startDeferredByAbandoned = true;
+            }
+            SetStatus(L"Active (DWM Hook)");
         }
-        SetStatus(L"Active (DWM Hook)");
     }
     ReplayPendingIntent();
 }
@@ -1619,13 +1671,16 @@ static void DwmHookReevaluateOverlayOnce() {
         if (!g_gui.processingThread.joinable()) {
             std::cout << "[DWM Hook] Shader overlay now needed, starting DD" << std::endl;
             std::vector<MonitorLUTConfig> configs;
-            for (size_t i = 0; i < g_gui.monitorSettings.size(); i++) {
-                const auto& ms = g_gui.monitorSettings[i];
-                MonitorLUTConfig config;
-                config.monitorIndex = (int)i;
-                config.sdrColorCorrection = ConvertColorCorrection(ms.sdrColorCorrection, false);
-                config.hdrColorCorrection = ConvertColorCorrection(ms.hdrColorCorrection, true);
-                configs.push_back(config);
+            {
+                std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+                for (size_t i = 0; i < g_gui.monitorSettings.size(); i++) {
+                    const auto& ms = g_gui.monitorSettings[i];
+                    MonitorLUTConfig config;
+                    config.monitorIndex = (int)i;
+                    config.sdrColorCorrection = ConvertColorCorrection(ms.sdrColorCorrection, false);
+                    config.hdrColorCorrection = ConvertColorCorrection(ms.hdrColorCorrection, true);
+                    configs.push_back(config);
+                }
             }
             g_running = true;
             RetireStaleAnalysisThread();  // full overlay owns g_monitors too
@@ -1654,14 +1709,19 @@ static void DwmHookReevaluateOverlayOnce() {
 }
 
 void UpdateColorCorrectionLive(int monitorIndex, bool isHDR, bool ictcpMode) {
-    if (!g_gui.isRunning || monitorIndex < 0 || monitorIndex >= (int)g_gui.monitorSettings.size()) {
+    if (!g_gui.isRunning || monitorIndex < 0) {
         return;
     }
 
-    // Convert GUI settings to runtime format
-    const auto& src = isHDR ? g_gui.monitorSettings[monitorIndex].hdrColorCorrection
-                            : g_gui.monitorSettings[monitorIndex].sdrColorCorrection;
-    ColorCorrectionData cc = ConvertColorCorrection(src, isHDR);
+    // Snapshot and convert GUI settings under lock
+    ColorCorrectionData cc;
+    {
+        std::lock_guard<std::mutex> settingsLock(g_monitorSettingsMutex);
+        if (monitorIndex >= (int)g_gui.monitorSettings.size()) return;
+        const auto& src = isHDR ? g_gui.monitorSettings[monitorIndex].hdrColorCorrection
+                                : g_gui.monitorSettings[monitorIndex].sdrColorCorrection;
+        cc = ConvertColorCorrection(src, isHDR);
+    }
 
     // Queue the update for the processing thread
     std::lock_guard<std::mutex> lock(g_colorCorrectionMutex);
@@ -1687,6 +1747,7 @@ bool SettingsChanged() {
     // Compared per DISPLAY (settings slot), not per index or by count: a display arriving or
     // leaving is not by itself a change, but a newly attached display with a configured LUT is
     // (the running pipeline was built without it).
+    std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
     for (size_t i = 0; i < g_gui.monitorSettings.size(); i++) {
         const MonitorSettings& ms = g_gui.monitorSettings[i];
         const MonitorSettings* active = nullptr;

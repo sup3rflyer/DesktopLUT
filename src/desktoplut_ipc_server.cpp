@@ -957,9 +957,11 @@ void DoEnterNeutral(const JsonValue& p, JsonValue& result, std::string& error) {
 
     std::wstring removeName;       // the active real MHC profile this enter takes out of scanout
     float identityPeak = 0.0f;
+    MonitorSettingsPin pin;
     bool snapshotRetained = false; // true = this session already held a capture of this display
     {
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+        if (mon < 0 || mon >= (int)g_gui.monitorSettings.size()) { error = "monitor index out of range"; return; }
         MonitorSettings& ms = g_gui.monitorSettings[mon];
         {
             std::lock_guard<std::mutex> ck(g_calibMutex);
@@ -1077,16 +1079,16 @@ void DoExitCalibration(const JsonValue& p, JsonValue& result, std::string& /*err
     JsonValue restoredMonitors = JArr();
     JsonValue unrestored = JArr();
     if (restore) {
-        // Lock order unchanged: calib -> settings here, settings -> calib in DoEnterNeutral, both
-        // on the GUI thread, so the two can never interleave.
-        std::lock_guard<std::mutex> ck(g_calibMutex);
-        // One MHC action per ENTERED mode of every restored display (see PlanCalibModeRestore). An op
-        // points into its capture's pendingMhc, which survives an exception part-way (the store is
-        // only cleared below, after everything ran), so a retried exit resumes instead of re-planning.
-        struct ModeOp { size_t capture; size_t mode; int monitor; size_t entry; };
+        MonitorSettingsPin pin;
+        // One MHC action per ENTERED mode of every restored display (see PlanCalibModeRestore).
+        // Plan and copy settings back under locks, then release g_calibMutex BEFORE SaveSettings,
+        // MHC installs, and ReapplyProcessing (which pumps messages and would self-deadlock on
+        // g_calibMutex via IsCalibrationOrLiveEditActive).
+        struct ModeOp { size_t capture; size_t mode; int monitor; size_t entry; CalibModeRestore mr; };
         std::vector<ModeOp> ops;
         std::vector<int> touched;
         {
+            std::lock_guard<std::mutex> ck(g_calibMutex);
             std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
             // Resolve every capture to its display's CURRENT index (the enumeration may have
             // shifted since the enter) and plan against the live settings as they are now,
@@ -1102,8 +1104,9 @@ void DoExitCalibration(const JsonValue& p, JsonValue& result, std::string& /*err
                     for (CalibModeRestore& mr : modes)
                         if (mr.action == CalibMhcRestore::IdentitySwap) mr.livePeak = MhcIdentityPeakNits(live, mr.isHdr);
                 // The captured settings go back; the live identity / slot / legacyIndex stay.
+                const size_t entryIdx = restoredMonitors.arr.size();
                 for (size_t k : ApplyCalibRestoreStep(cap, live, step, modes))
-                    ops.push_back(ModeOp{ step.capture, k, step.liveIndex, restoredMonitors.arr.size() });
+                    ops.push_back(ModeOp{ step.capture, k, step.liveIndex, entryIdx, cap.pendingMhc[k] });
                 touched.push_back(step.liveIndex);
                 JsonValue e = JObj();
                 e.set("monitor", JNum(step.liveIndex));
@@ -1129,7 +1132,6 @@ void DoExitCalibration(const JsonValue& p, JsonValue& result, std::string& /*err
             // transform in scanout, so DLC must be able to see it (restored_monitors[].mhc).
             std::vector<JsonValue> mhcResults(restoredMonitors.arr.size(), JArr());
             for (const ModeOp& op : ops) {
-                CalibModeRestore& mr = g_calib.snapshots.captures[op.capture].pendingMhc[op.mode];
                 // Reinstall the original MHC of every mode the session entered. Where there was
                 // none but the calibration left one associated (DLC's identity or an interim
                 // build), swap it for the identity profile rather than leaving it applied: it is no
@@ -1138,16 +1140,22 @@ void DoExitCalibration(const JsonValue& p, JsonValue& result, std::string& /*err
                 // 2026-09-03 / 2026-09-23).
                 bool ok = true;
                 const char* action = "none";
-                if (mr.action == CalibMhcRestore::Reinstall) {
+                if (op.mr.action == CalibMhcRestore::Reinstall) {
                     action = "reinstall";
-                    ok = GenerateAndInstallMhcProfile(op.monitor, mr.isHdr);
-                } else if (mr.action == CalibMhcRestore::IdentitySwap) {
+                    ok = GenerateAndInstallMhcProfile(op.monitor, op.mr.isHdr);
+                } else if (op.mr.action == CalibMhcRestore::IdentitySwap) {
                     action = "identity_swap";
-                    ok = !ReplaceMhcProfileWithIdentity(op.monitor, mr.isHdr, mr.livePeak, mr.liveProfileName).empty();
+                    ok = !ReplaceMhcProfileWithIdentity(op.monitor, op.mr.isHdr, op.mr.livePeak, op.mr.liveProfileName).empty();
                 }
-                mr.done = true;   // ran (a returned failure is reported, not retried)
+                {
+                    std::lock_guard<std::mutex> ck(g_calibMutex);
+                    if (op.capture < g_calib.snapshots.captures.size() &&
+                        op.mode < g_calib.snapshots.captures[op.capture].pendingMhc.size()) {
+                        g_calib.snapshots.captures[op.capture].pendingMhc[op.mode].done = true;
+                    }
+                }
                 JsonValue r = JObj();
-                r.set("mode", JStr(mr.isHdr ? "HDR" : "SDR"));
+                r.set("mode", JStr(op.mr.isHdr ? "HDR" : "SDR"));
                 r.set("action", JStr(action));
                 r.set("ok", JBool(ok));
                 if (op.entry < mhcResults.size()) mhcResults[op.entry].arr.push_back(std::move(r));
@@ -1247,8 +1255,10 @@ void DoLayersSet(const JsonValue& p, JsonValue& result, std::string& error) {
     bool refreshTrimChanged = false;
     bool switchedOn = false;       // this call switched the tone mapper or the FALD layer ON
     bool reconcileHook = false;
+    MonitorSettingsPin pin;
     {
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+        if (mon < 0 || mon >= (int)g_gui.monitorSettings.size()) { error = "monitor index out of range"; return; }
         MonitorSettings& ms = g_gui.monitorSettings[mon];
         MHCSettings& m = isHDR ? ms.hdrMHC : ms.sdrMHC;
         LayersJson(ms, isHDR, before);
@@ -1351,9 +1361,11 @@ void DoLayersSet(const JsonValue& p, JsonValue& result, std::string& error) {
     std::string profileName;
     {
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
-        const MonitorSettings& ms = g_gui.monitorSettings[mon];
-        LayersJson(ms, isHDR, after);
-        profileName = WideToUtf8((isHDR ? ms.hdrMHC : ms.sdrMHC).profileName);
+        if (mon >= 0 && mon < (int)g_gui.monitorSettings.size()) {
+            const MonitorSettings& ms = g_gui.monitorSettings[mon];
+            LayersJson(ms, isHDR, after);
+            profileName = WideToUtf8((isHDR ? ms.hdrMHC : ms.sdrMHC).profileName);
+        }
     }
     result.set("monitor_mode", JStr(MonitorModeKey(mon, isHDR)));
     result.set("before", before);
@@ -1495,6 +1507,7 @@ void DoMhcSetBaseLut(const JsonValue& p, JsonValue& result, std::string& error) 
 void DoMhcApply(const JsonValue& p, JsonValue& result, std::string& error) {
     int mon; bool isHDR;
     if (!ParseMonitorMode(p, mon, isHDR, error)) return;
+    MonitorSettingsPin pin;
     // No `enabled = true` pre-set here: GenerateAndInstallMhcProfile sets it on success, and retires a
     // named-but-disabled old profile (after mhc.remove / calibration.enter) by itself. Pre-setting it
     // opened a window in which the whitelist monitor saw enabled + the REMOVED profile's name + the
@@ -1503,6 +1516,7 @@ void DoMhcApply(const JsonValue& p, JsonValue& result, std::string& error) {
     // A pipe apply makes the whole profile live: the interface's stage bypasses for this mode go.
     {
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+        if (mon < 0 || mon >= (int)g_gui.monitorSettings.size()) { error = "monitor index out of range"; return; }
         MHCSettings& m = isHDR ? g_gui.monitorSettings[mon].hdrMHC : g_gui.monitorSettings[mon].sdrMHC;
         m.bypassPrimaries = m.bypassGrayscale = false;
     }
@@ -1516,8 +1530,10 @@ void DoMhcApply(const JsonValue& p, JsonValue& result, std::string& error) {
         // The profile's "Primaries / Gamma / Peak" metadata labels, as act::MhcInstall computes them; a pipe apply
         // used to leave them describing the previous profile (e.g. "Rec.2020 / PQ / 10000" over a DLC install).
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
-        MHCSettings& m = isHDR ? g_gui.monitorSettings[mon].hdrMHC : g_gui.monitorSettings[mon].sdrMHC;
-        ComputeMhcMetadata(m, isHDR);
+        if (mon >= 0 && mon < (int)g_gui.monitorSettings.size()) {
+            MHCSettings& m = isHDR ? g_gui.monitorSettings[mon].hdrMHC : g_gui.monitorSettings[mon].sdrMHC;
+            ComputeMhcMetadata(m, isHDR);
+        }
     }
     // Pipe handlers run on the GUI thread (WM_CALIB_CMD marshalling): the interface redraws from the settings.
     GuiNotifySettingsChanged(mon);
@@ -1527,8 +1543,10 @@ void DoMhcApply(const JsonValue& p, JsonValue& result, std::string& error) {
     m.set("applied", JBool(true));
     {
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
-        const MHCSettings& s = isHDR ? g_gui.monitorSettings[mon].hdrMHC : g_gui.monitorSettings[mon].sdrMHC;
-        m.set("profile_name", JStr(WideToUtf8(s.profileName)));
+        if (mon >= 0 && mon < (int)g_gui.monitorSettings.size()) {
+            const MHCSettings& s = isHDR ? g_gui.monitorSettings[mon].hdrMHC : g_gui.monitorSettings[mon].sdrMHC;
+            m.set("profile_name", JStr(WideToUtf8(s.profileName)));
+        }
     }
     result.set("monitor_mode", JStr(MonitorModeKey(mon, isHDR)));
     result.set("mhc", m);
@@ -1683,9 +1701,11 @@ void DoFaldDebug(const JsonValue& p, JsonValue& result, std::string& error) {
     const JsonValue* v = p.find("debug_mode");
     const JsonValue* pm = p.find("ped_mode");
     if ((!v || v->type != JsonValue::Num) && (!pm || pm->type != JsonValue::Num)) { error = "missing parameter: debug_mode (0..9) or ped_mode (0|1)"; return; }
+    MonitorSettingsPin pin;
     unsigned int mode = 0, ped = 0;
     {
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+        if (mon < 0 || mon >= (int)g_gui.monitorSettings.size()) { error = "monitor index out of range"; return; }
         FaldSettings& fs = isHDR ? g_gui.monitorSettings[mon].hdrColorCorrection.fald : g_gui.monitorSettings[mon].sdrColorCorrection.fald;
         if (v && v->type == JsonValue::Num) fs.debugMode = (unsigned int)(v->num < 0 ? 0 : (v->num > 9 ? 9 : v->num));
         if (pm && pm->type == JsonValue::Num) fs.pedMode = (pm->num >= 0.5) ? 1u : 0u;
@@ -1699,7 +1719,8 @@ void DoFaldDebug(const JsonValue& p, JsonValue& result, std::string& error) {
     std::wstring pathNow;
     {
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
-        pathNow = (isHDR ? g_gui.monitorSettings[mon].hdrColorCorrection.fald : g_gui.monitorSettings[mon].sdrColorCorrection.fald).paramsPath;
+        if (mon >= 0 && mon < (int)g_gui.monitorSettings.size())
+            pathNow = (isHDR ? g_gui.monitorSettings[mon].hdrColorCorrection.fald : g_gui.monitorSettings[mon].sdrColorCorrection.fald).paramsPath;
     }
     result.set("ped_colour_in_file", JBool(FaldPanelFileHasPedColour(pathNow)));   // false = an FLD1 file: ped_mode 1 is a no-op
 }
@@ -1892,8 +1913,10 @@ void DoSet3dlut(const JsonValue& p, JsonValue& result, std::string& error) {
             return;
         }
     }
+    MonitorSettingsPin pin;
     {
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+        if (mon < 0 || mon >= (int)g_gui.monitorSettings.size()) { error = "monitor index out of range"; return; }
         MonitorSettings& ms = g_gui.monitorSettings[mon];
         if (isHDR) ms.hdrPath = cube; else ms.sdrPath = cube;
         (isHDR ? ms.hdrLutBypass : ms.sdrLutBypass) = false;   // a pipe apply makes its cube live
@@ -2015,8 +2038,10 @@ void DoHookSetRouting(const JsonValue& p, JsonValue& result, std::string& error)
 void DoClear3dlut(const JsonValue& p, JsonValue& result, std::string& error) {
     int mon; bool isHDR;
     if (!ParseMonitorMode(p, mon, isHDR, error)) return;
+    MonitorSettingsPin pin;
     {
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+        if (mon < 0 || mon >= (int)g_gui.monitorSettings.size()) { error = "monitor index out of range"; return; }
         MonitorSettings& ms = g_gui.monitorSettings[mon];
         if (isHDR) ms.hdrPath.clear(); else ms.sdrPath.clear();
     }
@@ -2619,7 +2644,12 @@ void StopCalibrationIpcServer() {
     // server never needs this (GUI) thread to exit: a plain wait, deliberately NOT pumping — Stop runs
     // from WM_DESTROY, where dispatching queued messages would run handlers mid-teardown.
     if (g_stopEvent) SetEvent(g_stopEvent);
-    if (WaitForSingleObject(g_serverThread, 5000) == WAIT_OBJECT_0) {
+    DWORD w = WaitForSingleObject(g_serverThread, 5000);
+    if (w != WAIT_OBJECT_0) {
+        CancelSynchronousIo(g_serverThread);
+        w = WaitForSingleObject(g_serverThread, 2000);
+    }
+    if (w == WAIT_OBJECT_0) {
         CloseHandle(g_serverThread);
         g_serverThread = nullptr;
     }
@@ -2653,6 +2683,18 @@ LRESULT HandleCalibrationGuiCommand(WPARAM wParam, LPARAM /*lParam*/) {
         if (it == g_guiCalls.end()) return 0;   // stale (caller gave up) or not ours
         call = it->second;
     }
+    // Prevent re-entrant dispatch if a handler pumps messages (e.g. StopProcessing / WaitForPreviewContext)
+    // while another WM_CALIB_CMD is already queued on the GUI thread.
+    static bool g_inCalibGuiCmd = false;
+    if (g_inCalibGuiCmd) {
+        call->error = "concurrent calibration command rejected (another GUI command is already running)";
+        call->done.store(true, std::memory_order_release);
+        if (call->doneEvent) SetEvent(call->doneEvent);
+        return 0;
+    }
+    g_inCalibGuiCmd = true;
+    struct GuiCmdGuard { ~GuiCmdGuard() { g_inCalibGuiCmd = false; } } guiCmdGuard;
+
     const JsonValue& params = call->params;
     JsonValue& result = call->result;
     std::string& error = call->error;

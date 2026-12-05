@@ -419,7 +419,8 @@ Result MhcInstall(int mon, bool hdr) {
         return Told(mon, L"mhc", Fail(notify::Sev::Error, L"Failed to install MHC2 profile. Check that the GPU supports MHC2."));
     {
         std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
-        ComputeMhcMetadata(MhcOf(g_gui.monitorSettings[mon], hdr), hdr);
+        if (mon >= 0 && mon < (int)g_gui.monitorSettings.size())
+            ComputeMhcMetadata(MhcOf(g_gui.monitorSettings[mon], hdr), hdr);
     }
     SaveSettings();
     Finish(mon);
@@ -459,26 +460,28 @@ Result MhcRemove(int mon, bool hdr) {
     {
         // DeleteFileW takes no locks, so holding the settings mutex across it is safe.
         std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
-        MHCSettings& mhc = MhcOf(g_gui.monitorSettings[mon], hdr);
-        for (int k = 0; k < MHCSettings::PERM_COUNT; k++) {
-            if (!mhc.permNames[k].empty()) {
-                DeleteFileW((colorDir + mhc.permNames[k]).c_str());
-                mhc.permNames[k].clear();
-                mhc.permPaths[k].clear();
+        if (mon >= 0 && mon < (int)g_gui.monitorSettings.size()) {
+            MHCSettings& mhc = MhcOf(g_gui.monitorSettings[mon], hdr);
+            for (int k = 0; k < MHCSettings::PERM_COUNT; k++) {
+                if (!mhc.permNames[k].empty()) {
+                    DeleteFileW((colorDir + mhc.permNames[k]).c_str());
+                    mhc.permNames[k].clear();
+                    mhc.permPaths[k].clear();
+                }
+                mhc.permTrimStamp[k].clear();
             }
-            mhc.permTrimStamp[k].clear();
+            for (const auto& e : mhc.trimStash) DeleteFileW((colorDir + e.name).c_str());   // the other rates' variants
+            mhc.trimStash.clear();
+            mhc.enabled = false;
+            mhc.profilePath.clear();
+            mhc.profileName.clear();
+            mhc.activePerm = 0;
+            mhc.hasPerChannelTRC = false;
+            mhc.metaPrimaries.clear();
+            mhc.metaGamma.clear();
+            mhc.metaWhiteBalance.clear();
+            mhc.metaPeakNits = 0.0f;
         }
-        for (const auto& e : mhc.trimStash) DeleteFileW((colorDir + e.name).c_str());   // the other rates' variants
-        mhc.trimStash.clear();
-        mhc.enabled = false;
-        mhc.profilePath.clear();
-        mhc.profileName.clear();
-        mhc.activePerm = 0;
-        mhc.hasPerChannelTRC = false;
-        mhc.metaPrimaries.clear();
-        mhc.metaGamma.clear();
-        mhc.metaWhiteBalance.clear();
-        mhc.metaPeakNits = 0.0f;
     }
     UpdateMhcFlagsLive(mon);
     SaveSettings();
@@ -626,9 +629,10 @@ Result MhcSetDesktopGamma(int mon, bool on) {
     }
     // No MHC profile yet: generate an identity one to carry the desktop gamma.
     if (on && !mhcEnabled) GenerateAndInstallMhcProfile(mon, true);
-    bool haveProfile;
+    bool haveProfile = false;
     {
         std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+        if (mon < 0 || mon >= (int)g_gui.monitorSettings.size()) return Done(false);
         const MHCSettings& mhc = g_gui.monitorSettings[mon].hdrMHC;
         mhcEnabled = mhc.enabled;
         haveProfile = !mhc.profileName.empty();
@@ -697,11 +701,13 @@ Result SetSdrGamma22(int mon, bool on) {
         // told before it and the default it replaces (GenerateAndInstallMhcProfile, whatever route reaches it).
         Result r = MhcSetDesktopGamma(mon, true);
         if (!r.ok()) return r;
-        bool installed;
+        bool installed = false;
         {
             std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
-            const MHCSettings& m = g_gui.monitorSettings[mon].hdrMHC;
-            installed = m.enabled && !m.profileName.empty();
+            if (mon >= 0 && mon < (int)g_gui.monitorSettings.size()) {
+                const MHCSettings& m = g_gui.monitorSettings[mon].hdrMHC;
+                installed = m.enabled && !m.profileName.empty();
+            }
         }
         // The setting stays on (the next desktop gamma swap tries the profile again, as for the existing switch).
         if (!installed)

@@ -96,6 +96,8 @@ enum MhcReloadReason : unsigned { kMhcReloadPending = 0, kMhcReloadOverlayLoss =
 // overlay (dwm_hook_stability.h); wParam 1 = the pre-flight refused (dwmcore_scan.h): fall back at once. Posted by
 // StartProcessing, handled once its transition is over (GUI thread).
 #define WM_DWMHOOK_START_FAILED  (WM_USER + 120)
+// Exit was requested while a Start/Stop/Reevaluate transition was pumping: ReplayPendingIntent posts this once idle.
+#define WM_DEFERRED_DESTROY      (WM_USER + 121)
 // Registered message a second launch posts to the running instance's hub window: show the active interface.
 #define DESKTOPLUT_SHOW_UI_MESSAGE L"DesktopLUT.ShowUI"
 #define ID_TRAY_SHOW        2001

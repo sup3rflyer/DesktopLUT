@@ -34,6 +34,7 @@ MhcEdit g_edit;
 // Begin pumps messages (the processing start, the hook's acknowledgement): an End meanwhile (the window hidden, the
 // app exiting) cannot end what has not begun, so it asks, and Begin cancels the edit before returning. End pumps too:
 // a nested End (hidden mid-DONE) is ignored, and nothing re-publishes the preview while it runs.
+std::atomic<bool> g_editActive{ false };
 std::atomic<bool> g_beginning{ false };
 bool g_cancelRequested = false;
 bool g_ending = false;
@@ -226,6 +227,7 @@ bool BeginMhcEdit(int mon, bool hdr, MhcEditStart& out) {
     if (e.previewing) g_mhcEditDialogOpen.store(true);
     e.active = true;
     g_edit = std::move(e);
+    g_editActive.store(true, std::memory_order_release);
     g_beginning = false;
     if (g_cancelRequested) {   // the window was hidden or the app is exiting while this pumped
         g_cancelRequested = false;
@@ -310,6 +312,7 @@ void EndMhcEdit(bool keep, const MHCSettings* work) {
     UpdateMhcFlagsLive(mon);
     StopPreviewProcessing(g_edit);
     if (installed) SaveSettings();
+    g_editActive.store(false, std::memory_order_release);
     g_edit = MhcEdit{};   // releases the pin: a deferred display re-attach may run now
     g_ending = false;
     // Desktop gamma waited for the edit: catch up with the SDR white level (debounced re-check).
@@ -317,7 +320,7 @@ void EndMhcEdit(bool keep, const MHCSettings* work) {
     GuiNotifySettingsChanged(mon);
 }
 
-bool MhcEditActive() { return g_edit.active || g_beginning.load(); }
+bool MhcEditActive() { return g_editActive.load(std::memory_order_acquire) || g_beginning.load(std::memory_order_acquire); }
 int MhcEditMonitor() { return g_edit.active ? g_edit.mon : -1; }
 bool MhcEditHdr() { return g_edit.hdr; }
 bool MhcEditPreviewing() { return g_edit.active && g_edit.previewing && MhcPreviewApplied(g_edit.preview); }

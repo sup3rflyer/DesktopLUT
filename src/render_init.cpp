@@ -412,6 +412,12 @@ bool ResizeSwapChain(MonitorContext* ctx, int width, int height) {
     if (ctx->bufferTexture) { ctx->bufferTexture->Release(); ctx->bufferTexture = nullptr; }
     ctx->bufferReady = false;
 
+    // Unbind OM render targets and flush so D3D11 holds no deferred ref on the back buffer before ResizeBuffers.
+    if (g_context) {
+        g_context->OMSetRenderTargets(0, nullptr, nullptr);
+        g_context->Flush();
+    }
+
     UINT flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     if (g_tearingSupported) flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     HRESULT hr = ctx->swapchain->ResizeBuffers(2, width, height,

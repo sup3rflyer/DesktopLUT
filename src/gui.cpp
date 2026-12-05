@@ -85,6 +85,7 @@ PreviewModeGate EvaluatePreviewModeGate(bool requestedHDR, bool ctxHDR,
 static bool WaitForPreviewContext(int monIdx, bool isHDR, DWORD timeoutMs) {
     const ULONGLONG until = GetTickCount64() + timeoutMs;
     for (;;) {
+        if (g_appShuttingDown.load()) return false;
         if (g_renderLoopStarted.load()) {
             std::lock_guard<std::mutex> lk(g_monitorsMutex);
             for (const auto& ctx : g_monitors)
@@ -96,6 +97,10 @@ static bool WaitForPreviewContext(int monIdx, bool isHDR, DWORD timeoutMs) {
         if (!g_gui.processingThread.joinable() || GetTickCount64() >= until) return false;
         MSG pumpMsg;
         while (PeekMessage(&pumpMsg, nullptr, 0, 0, PM_REMOVE)) {
+            if (pumpMsg.message == WM_QUIT) {
+                PostQuitMessage((int)pumpMsg.wParam);
+                return false;
+            }
             TranslateMessage(&pumpMsg);
             DispatchMessage(&pumpMsg);
         }
@@ -193,12 +198,10 @@ void EnsureProcessingForPreview(int monIdx, bool isHDR,
 
     // Case 3: Not running at all — start processing
     if (!g_gui.isRunning) {
-        auto& cc = isHDR ? g_gui.monitorSettings[monIdx].hdrColorCorrection
-                         : g_gui.monitorSettings[monIdx].sdrColorCorrection;
-        bool origPrimEnabled = cc.primariesEnabled;
-        cc.primariesEnabled = true;  // Ensure this monitor is included in processing
+        // Force this monitor into WantedPipelineMonitors without mutating g_gui.monitorSettings.
+        g_previewForceMonitor.store(monIdx, std::memory_order_release);
         StartProcessing();
-        cc.primariesEnabled = origPrimEnabled;  // Restore (processing thread has its own copy)
+        g_previewForceMonitor.store(-1, std::memory_order_release);
         if (g_gui.isRunning) {
             startedForPreview = true;
             // The thread just started: its contexts do not exist yet. Checking once, right away, failed
@@ -1673,9 +1676,22 @@ static void InitHub(HWND hwnd) {
     SetTimer(hwnd, SDR_WHITE_CHECK_TIMER_ID, SDR_WHITE_CHECK_DEBOUNCE_MS, nullptr);
 }
 
+// Never DestroyWindow directly inside a Start/Stop/Reevaluate transition pump (that would run
+// WM_DESTROY -> StopProcessing recursively under the outer transition). Mark shutting down and
+// defer DestroyWindow until ReplayPendingIntent finishes the outer transition.
+static void RequestHubDestroy(HWND hwnd) {
+    g_appShuttingDown.store(true);
+    if (IsProcessingTransitionActive()) {
+        g_deferredDestroyRequested.store(true);
+        return;
+    }
+    DestroyWindow(hwnd);
+}
+
 LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (g_appShuttingDown.load(std::memory_order_relaxed) && IgnoredDuringShutdown(msg)) {
         if (msg == WM_TIMER) KillTimer(hwnd, wParam);
+        else if (msg == WM_SHOW_OSD && lParam) free(reinterpret_cast<wchar_t*>(lParam));
         return DefWindowProc(hwnd, msg, wParam, lParam);
     }
     if (WM_SHOW_ACTIVE_UI && msg == WM_SHOW_ACTIVE_UI) {
@@ -1685,7 +1701,7 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     // `DesktopLUT.exe /uninstall` asks a running instance to exit (it holds the hook and the profiles), and the
     // interface's EXIT after a remove-everything comes here too: the ordered teardown, as the tray's Exit.
     if (const UINT exitMsg = uninst::ExitForUninstallMessage(); exitMsg && msg == exitMsg) {
-        if (!uninst::UninstallInProgress()) DestroyWindow(hwnd);   // never under a running remove-everything
+        if (!uninst::UninstallInProgress()) RequestHubDestroy(hwnd);   // never under a running remove-everything
         return 0;
     }
     // Re-add tray icon when explorer restarts or finishes initializing
@@ -1697,6 +1713,11 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     switch (msg) {
+    case WM_DEFERRED_DESTROY:
+        if (IsProcessingTransitionActive()) g_deferredDestroyRequested.store(true);
+        else DestroyWindow(hwnd);
+        return 0;
+
     case WM_CREATE:
         InitHub(hwnd);
         return 0;
@@ -1724,7 +1745,7 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_TRAY_EXIT:
             // WM_DESTROY runs the ordered teardown (pipe, live edits, processing, timers). A Stop here
             // ran before it — pumping, with the pipe armed and nothing yet marked as shutting down.
-            DestroyWindow(hwnd);
+            RequestHubDestroy(hwnd);
             return 0;
         }
         break;

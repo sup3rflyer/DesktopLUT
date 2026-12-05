@@ -762,6 +762,10 @@ bool AttemptDeviceRecovery() {
             return false;
         }
 
+        // Derive passthrough from the actual recreated LUT SRVs (never bind NULL SRV on partial LUT failure)
+        ctx.usePassthrough = ctx.isHDREnabled ? (ctx.lutSRV_HDR == nullptr) : (ctx.lutSRV_SDR == nullptr);
+        ctx.wasHDREnabled = ctx.isHDREnabled;
+
         ctx.enabled = true;
         ctx.consecutiveFailures = 0;
         std::cout << "Monitor " << ctx.index << " recovered" << std::endl;

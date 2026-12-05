@@ -664,8 +664,12 @@ static void GammaWhitelistThreadFunc() {
     dropWatches();
 }
 
+static std::mutex g_gammaWhitelistLifecycleMutex;
+
 void StartGammaWhitelistThread() {
+    std::lock_guard<std::mutex> life(g_gammaWhitelistLifecycleMutex);
     if (g_gammaWhitelistThreadRunning.load()) return;  // Already running
+    if (g_gammaWhitelistThread.joinable()) g_gammaWhitelistThread.join();
 
     if (!g_whitelistStopEvent) g_whitelistStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!g_whitelistStopEvent) {
@@ -678,13 +682,20 @@ void StartGammaWhitelistThread() {
 }
 
 void StopGammaWhitelistThread() {
-    if (!g_gammaWhitelistThreadRunning.load()) return;  // Not running
-
-    g_gammaWhitelistThreadRunning.store(false);
-    if (g_whitelistStopEvent) SetEvent(g_whitelistStopEvent);
-    if (g_gammaWhitelistThread.joinable()) {
-        g_gammaWhitelistThread.join();
+    std::thread toJoin;
+    bool wasRunning = false;
+    {
+        std::lock_guard<std::mutex> life(g_gammaWhitelistLifecycleMutex);
+        wasRunning = g_gammaWhitelistThreadRunning.exchange(false);
+        if (g_whitelistStopEvent) SetEvent(g_whitelistStopEvent);
+        if (g_gammaWhitelistThread.joinable()) {
+            toJoin = std::move(g_gammaWhitelistThread);
+        }
     }
+    if (toJoin.joinable()) {
+        toJoin.join();
+    }
+    if (!wasRunning) return;
 
     // If a whitelisted app had forced desktop gamma off, restore the user's preference
     // before clearing state (thread is now joined, so no concurrent swap). MHC profiles

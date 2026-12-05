@@ -272,7 +272,7 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
         if ((int)texDesc.Width != ctx->width || (int)texDesc.Height != ctx->height) {
             ctx->width = texDesc.Width;
             ctx->height = texDesc.Height;
-            if (!ResizeSwapChain(ctx, ctx->width, ctx->height)) {
+            if (!ResizeSwapChain(ctx, ctx->width, ctx->height) && !RecreateSwapchain(ctx)) {
                 frameTexture->Release();
                 ctx->duplication->ReleaseFrame();
                 g_forceReinit = true;

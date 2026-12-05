@@ -33,6 +33,7 @@ GsEdit g_edit;
 // exiting) asks, and Begin cancels the edit before returning. End pumps too: a nested End is ignored, and nothing
 // writes or re-publishes the curve while it runs (a key press could otherwise undo a CANCEL).
 std::atomic<bool> g_beginning{ false };
+std::atomic<bool> g_editActive{ false };   // cross-thread mirror of g_edit.active (read by IsCalibrationOrLiveEditActive)
 bool g_cancelRequested = false;
 bool g_ending = false;
 
@@ -107,6 +108,7 @@ bool BeginGsEdit(int mon, bool hdr, bool base) {
     g_mhcEditDialogOpen.store(true);
     e.active = true;
     g_edit = std::move(e);
+    g_editActive.store(true, std::memory_order_release);
     g_beginning = false;
     if (g_cancelRequested) {   // the window was hidden or the app is exiting while this pumped
         g_cancelRequested = false;
@@ -153,6 +155,7 @@ void EndGsEdit(bool keep) {
     UpdateMhcFlagsLive(mon);
     StopPreviewProcessing(g_edit);
     SaveSettings();
+    g_editActive.store(false, std::memory_order_release);
     g_edit = GsEdit{};   // releases the pin: a deferred display re-attach may run now
     g_ending = false;
     // Desktop gamma waited for the live edit: catch up with the SDR white level (debounced re-check).
@@ -160,7 +163,7 @@ void EndGsEdit(bool keep) {
     GuiNotifySettingsChanged(mon);
 }
 
-bool GsEditActive() { return g_edit.active || g_beginning.load(); }
+bool GsEditActive() { return g_editActive.load(std::memory_order_acquire) || g_beginning.load(std::memory_order_acquire); }
 int GsEditMonitor() { return g_edit.active ? g_edit.mon : -1; }
 bool GsEditHdr() { return g_edit.hdr; }
 bool GsEditPreviewing() { return g_edit.active && MhcPreviewApplied(g_edit.preview); }

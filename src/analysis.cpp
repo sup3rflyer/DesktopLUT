@@ -348,8 +348,9 @@ bool CreateAnalysisOverlay(HINSTANCE hInstance) {
     // Validate with IsWindow: if the thread that owned the window has since exited, USER
     // destroyed the window and g_analysisHwnd is now a stale handle — recreate it rather than
     // return success on a dead handle (which would leave the analysis display permanently blank).
-    if (g_analysisHwnd && IsWindow(g_analysisHwnd)) return true;
-    g_analysisHwnd = nullptr;
+    HWND existing = g_analysisHwnd.load(std::memory_order_acquire);
+    if (existing && IsWindow(existing)) return true;
+    g_analysisHwnd.store(nullptr, std::memory_order_release);
 
     // Register window class
     WNDCLASSEX wc = { sizeof(WNDCLASSEX) };
@@ -375,24 +376,25 @@ bool CreateAnalysisOverlay(HINSTANCE hInstance) {
             CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
     }
 
-    g_analysisHwnd = CreateWindowEx(
+    HWND hwnd = CreateWindowEx(
         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
         g_analysisClassName, L"",
         WS_POPUP,
         x, y, width, height,
         nullptr, nullptr, hInstance, nullptr);
 
-    if (!g_analysisHwnd) {
+    if (!hwnd) {
         std::cerr << "Failed to create analysis overlay window" << std::endl;
         return false;
     }
 
     // Set window opacity (90% opaque)
-    SetLayeredWindowAttributes(g_analysisHwnd, 0, 230, LWA_ALPHA);
+    SetLayeredWindowAttributes(hwnd, 0, 230, LWA_ALPHA);
 
     // Exclude from capture
-    SetWindowDisplayAffinity(g_analysisHwnd, WDA_EXCLUDEFROMCAPTURE);
+    SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
 
+    g_analysisHwnd.store(hwnd, std::memory_order_release);
     std::cout << "Analysis overlay created" << std::endl;
     return true;
 }
@@ -401,12 +403,13 @@ void DestroyAnalysisOverlay() {
     // Only the thread that owns the window destroys it. The GUI thread creates it at startup and owns it for the session
     // (the analysis switch and hotkey show and hide it there); a render thread's teardown calling this used to clear the
     // handle and delete the font under a window DestroyWindow refuses to destroy from another thread.
-    if (g_analysisHwnd && IsWindow(g_analysisHwnd) &&
-        GetWindowThreadProcessId(g_analysisHwnd, nullptr) != GetCurrentThreadId())
+    HWND hwnd = g_analysisHwnd.load(std::memory_order_acquire);
+    if (hwnd && IsWindow(hwnd) &&
+        GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId())
         return;
-    if (g_analysisHwnd) {
-        DestroyWindow(g_analysisHwnd);
-        g_analysisHwnd = nullptr;
+    if (hwnd) {
+        g_analysisHwnd.store(nullptr, std::memory_order_release);
+        DestroyWindow(hwnd);
     }
     if (g_analysisFont) {
         DeleteObject(g_analysisFont);
@@ -415,7 +418,8 @@ void DestroyAnalysisOverlay() {
 }
 
 void ShowAnalysisOverlay() {
-    if (g_analysisHwnd) {
+    HWND hwnd = g_analysisHwnd.load(std::memory_order_acquire);
+    if (hwnd) {
         // Reset session tracking and pacer stats when overlay is opened.
         // Benign race: render thread may overwrite with a new max, but worst case
         // is session tracking restarts cleanly next cycle (cosmetic display data only).
@@ -437,18 +441,18 @@ void ShowAnalysisOverlay() {
         wchar_t* textCopy = (wchar_t*)malloc((wcslen(initialText) + 1) * sizeof(wchar_t));
         if (textCopy) {
             wcscpy_s(textCopy, wcslen(initialText) + 1, initialText);
-            wchar_t* oldText = (wchar_t*)GetProp(g_analysisHwnd, L"AnalysisText");
+            wchar_t* oldText = (wchar_t*)GetProp(hwnd, L"AnalysisText");
             if (oldText) free(oldText);
-            SetProp(g_analysisHwnd, L"AnalysisText", textCopy);
+            SetProp(hwnd, L"AnalysisText", textCopy);
         }
 
         // Show window and force to top of z-order
-        SetWindowPos(g_analysisHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
 
         // Force immediate repaint
-        InvalidateRect(g_analysisHwnd, nullptr, TRUE);
-        UpdateWindow(g_analysisHwnd);
+        InvalidateRect(hwnd, nullptr, TRUE);
+        UpdateWindow(hwnd);
 
         g_analysisEnabled.store(true);
         std::cout << "Analysis overlay shown" << std::endl;
@@ -458,8 +462,9 @@ void ShowAnalysisOverlay() {
 void HideAnalysisOverlay() {
     // Off whether or not a window is there (a switch-off must never leave the flag on, which keeps the engine running).
     g_analysisEnabled.store(false);
-    if (g_analysisHwnd) {
-        ShowWindow(g_analysisHwnd, SW_HIDE);
+    HWND hwnd = g_analysisHwnd.load(std::memory_order_acquire);
+    if (hwnd) {
+        ShowWindow(hwnd, SW_HIDE);
         std::cout << "Analysis overlay hidden" << std::endl;
     }
 }
@@ -631,7 +636,8 @@ static void ComputeFrameTimingStats(MonitorContext* ctx) {
 // with DO_NOT_WAIT on a later call once the GPU has finished it. Never stalls the render loop.
 void UpdateAnalysisDisplay(MonitorContext* ctx) {
     ConsumeAnalysisMeasureReset(ctx);
-    if (!g_analysisHwnd) return;  // Caller already gates on g_analysisEnabled
+    HWND analysisHwnd = g_analysisHwnd.load(std::memory_order_acquire);
+    if (!analysisHwnd) return;  // Caller already gates on g_analysisEnabled
     if (!ctx->analysisBuffer || !ctx->analysisStagingBuffer) return;
     if (ctx->analysisFrameCounter == 0) return;   // nothing measured yet
 
@@ -731,5 +737,6 @@ void UpdateAnalysisDisplay(MonitorContext* ctx) {
     g_analysisDataReady.store(true, std::memory_order_release);
 
     // Post message to trigger UI update on window's thread
-    PostMessage(g_analysisHwnd, WM_UPDATE_ANALYSIS, 0, 0);
+    HWND postHwnd = g_analysisHwnd.load(std::memory_order_acquire);
+    if (postHwnd) PostMessage(postHwnd, WM_UPDATE_ANALYSIS, 0, 0);
 }

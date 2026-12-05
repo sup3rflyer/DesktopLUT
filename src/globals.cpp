@@ -89,6 +89,8 @@ std::atomic<bool> g_framePacerLogEnabled{ false }; // Log frame pacer stats to C
 std::atomic<int> g_frameBufferIdleMs{ 3000 };  // Idle timeout before buffer engages (default: 3s)
 std::atomic<bool> g_dwmHookMode{ false };      // DWM hook mode (set by LoadSettings; a first run's default: DefaultDwmHookMode)
 std::atomic<bool> g_appShuttingDown{ false };
+std::atomic<bool> g_deferredDestroyRequested{ false };
+std::atomic<int> g_previewForceMonitor{ -1 };
 std::atomic<bool> g_sessionEnding{ false };
 std::atomic<bool> g_calibrationControlEnabled{ false };  // DLC calibration IPC server arm (default: off — normal DesktopLUT exposes nothing)
 int g_dwmHookWatchdogRetries = 0;              // Consecutive re-injection failures (GUI thread only)
@@ -158,7 +160,7 @@ std::atomic<bool> g_hasPendingColorCorrections{ false };
 
 std::atomic<HWND> g_mainHwnd{ nullptr };
 HWND g_osdHwnd = nullptr;
-HWND g_analysisHwnd = nullptr;
+std::atomic<HWND> g_analysisHwnd{ nullptr };
 std::atomic<bool> g_analysisEnabled{ false };
 std::atomic<bool> g_resetPacerStats{ false };
 

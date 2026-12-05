@@ -19,57 +19,97 @@
 namespace {
 
 constexpr size_t kMaxDumpsKept = 5;
+constexpr size_t kMaxPruneNames = 64;
 std::atomic<bool> g_dumpWritten{ false };   // one dump per process: the first failure is the cause
+wchar_t g_dumpDir[MAX_PATH] = {};           // pre-computed at install time (no heap allocs in crash handler)
 
-std::wstring DumpDirectory() {
+struct DumpRequest {
+    EXCEPTION_POINTERS* ep = nullptr;
+    DWORD threadId = 0;
+};
+DumpRequest g_dumpReq = {};
+
+void InitDumpDirectory() {
     wchar_t exePath[MAX_PATH] = {};
-    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) return L"";
-    std::wstring dir(exePath);
-    size_t slash = dir.find_last_of(L"\\/");
-    dir = (slash != std::wstring::npos) ? dir.substr(0, slash + 1) : L"";
-    return dir + L"crashdumps\\";
+    const DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return;
+    wchar_t* lastSlash = nullptr;
+    for (wchar_t* p = exePath; *p; ++p) {
+        if (*p == L'\\' || *p == L'/') lastSlash = p;
+    }
+    if (lastSlash) *(lastSlash + 1) = L'\0';
+    else exePath[0] = L'\0';
+    if (wcslen(exePath) + wcslen(L"crashdumps\\") + 1 <= MAX_PATH) {
+        swprintf_s(g_dumpDir, L"%scrashdumps\\", exePath);
+    }
+}
+
+bool IsPlainDirectoryOrMissing(const wchar_t* dir) {
+    const DWORD attrs = GetFileAttributesW(dir);
+    if (attrs == INVALID_FILE_ATTRIBUTES) return true;
+    return (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
 }
 
 // Keep the newest kMaxDumpsKept - 1 existing dumps, so the one about to be written makes
 // kMaxDumpsKept. Names sort chronologically (DesktopLUT_YYYYMMDD_HHMMSS_pid.dmp).
-void PruneOldDumps(const std::wstring& dir) {
-    std::vector<std::wstring> names;
-    WIN32_FIND_DATAW fd;
-    HANDLE f = FindFirstFileW((dir + L"DesktopLUT_*.dmp").c_str(), &fd);
+// Stack-only: zero heap allocations during crash handling.
+void PruneOldDumps(const wchar_t* dir) {
+    wchar_t pattern[MAX_PATH] = {};
+    if (swprintf_s(pattern, L"%sDesktopLUT_*.dmp", dir) <= 0) return;
+
+    wchar_t names[kMaxPruneNames][64] = {};
+    size_t count = 0;
+    WIN32_FIND_DATAW fd{};
+    HANDLE f = FindFirstFileW(pattern, &fd);
     if (f == INVALID_HANDLE_VALUE) return;
     do {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(fd.cFileName);
+        if (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        if (count < kMaxPruneNames && wcslen(fd.cFileName) < 64) {
+            wcscpy_s(names[count], fd.cFileName);
+            count++;
+        }
     } while (FindNextFileW(f, &fd));
     FindClose(f);
-    std::sort(names.begin(), names.end());
-    while (names.size() >= kMaxDumpsKept) {
-        DeleteFileW((dir + names.front()).c_str());
-        names.erase(names.begin());
+
+    // Simple insertion sort (lexicographical == chronological)
+    for (size_t i = 1; i < count; ++i) {
+        wchar_t key[64];
+        wcscpy_s(key, names[i]);
+        size_t j = i;
+        while (j > 0 && wcscmp(names[j - 1], key) > 0) {
+            wcscpy_s(names[j], names[j - 1]);
+            --j;
+        }
+        wcscpy_s(names[j], key);
+    }
+    const size_t removeCount = (count >= kMaxDumpsKept) ? (count - (kMaxDumpsKept - 1)) : 0;
+    for (size_t i = 0; i < removeCount; ++i) {
+        wchar_t full[MAX_PATH] = {};
+        if (swprintf_s(full, L"%s%s", dir, names[i]) > 0) DeleteFileW(full);
     }
 }
 
-struct DumpRequest {
-    EXCEPTION_POINTERS* ep;
-    DWORD threadId;
-};
-
 DWORD WINAPI WriteDumpThread(LPVOID param) {
     const DumpRequest* req = static_cast<const DumpRequest*>(param);
-    const std::wstring dir = DumpDirectory();
-    if (dir.empty()) return 1;
-    CreateDirectoryW(dir.c_str(), nullptr);
-    PruneOldDumps(dir);
+    if (g_dumpDir[0] == L'\0') return 1;
+    if (!IsPlainDirectoryOrMissing(g_dumpDir)) return 1;
+    CreateDirectoryW(g_dumpDir, nullptr);
+    if (!IsPlainDirectoryOrMissing(g_dumpDir)) return 1;
+    PruneOldDumps(g_dumpDir);
 
     SYSTEMTIME st = {};
     GetLocalTime(&st);
-    wchar_t name[96];
-    swprintf_s(name, L"DesktopLUT_%04u%02u%02u_%02u%02u%02u_%lu.dmp",
-               (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
-               (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond, GetCurrentProcessId());
-    const std::wstring path = dir + name;
+    wchar_t path[MAX_PATH] = {};
+    if (swprintf_s(path, L"%sDesktopLUT_%04u%02u%02u_%02u%02u%02u_%lu.dmp",
+                   g_dumpDir,
+                   (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
+                   (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond,
+                   GetCurrentProcessId()) <= 0) {
+        return 1;
+    }
 
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file == INVALID_HANDLE_VALUE) return 1;
 
     MINIDUMP_EXCEPTION_INFORMATION mei = {};
@@ -83,7 +123,7 @@ DWORD WINAPI WriteDumpThread(LPVOID param) {
     BOOL ok = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file, type,
                                 req->ep ? &mei : nullptr, nullptr, nullptr);
     CloseHandle(file);
-    if (!ok) DeleteFileW(path.c_str());
+    if (!ok) DeleteFileW(path);
     return ok ? 0 : 1;
 }
 
@@ -91,8 +131,9 @@ DWORD WINAPI WriteDumpThread(LPVOID param) {
 // MiniDumpWriteDump on, and the dump then also shows the faulting thread in its true state.
 void WriteDump(EXCEPTION_POINTERS* ep) {
     if (g_dumpWritten.exchange(true)) return;
-    DumpRequest req{ ep, GetCurrentThreadId() };
-    HANDLE t = CreateThread(nullptr, 256 * 1024, WriteDumpThread, &req, 0, nullptr);
+    g_dumpReq.ep = ep;
+    g_dumpReq.threadId = GetCurrentThreadId();
+    HANDLE t = CreateThread(nullptr, 256 * 1024, WriteDumpThread, &g_dumpReq, 0, nullptr);
     if (t) {
         WaitForSingleObject(t, 60000);
         CloseHandle(t);
@@ -138,6 +179,7 @@ void AbortSignalHandler(int) {
 }  // namespace
 
 void InstallCrashHandler() {
+    InitDumpDirectory();
     SetUnhandledExceptionFilter(UnhandledExceptionHandler);
     std::set_terminate(TerminateHandler);
     signal(SIGABRT, AbortSignalHandler);

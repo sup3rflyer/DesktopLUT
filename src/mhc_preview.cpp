@@ -62,6 +62,10 @@ template <typename Done> bool PumpUntil(Done done, DWORD timeoutMs) {
         if (GetTickCount64() >= until) return false;
         MSG msg;
         while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                PostQuitMessage((int)msg.wParam);
+                return false;
+            }
             TranslateMessage(&msg);
             DispatchMessage(&msg);
         }

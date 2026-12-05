@@ -103,6 +103,10 @@ extern std::atomic<bool> g_calibrationControlEnabled;  // Arm the opt-in DLC cal
 // ejects the hook: from here on timers, display/power/session events and StartProcessing are ignored, so
 // nothing restarts or re-arms mid-teardown. Set once, never cleared.
 extern std::atomic<bool> g_appShuttingDown;
+// Exit requested while a processing transition was active; ReplayPendingIntent posts WM_DEFERRED_DESTROY when idle.
+extern std::atomic<bool> g_deferredDestroyRequested;
+// Temporary live-preview force-include for StartProcessing (GUI thread, -1 = none): avoids mutating primariesEnabled.
+extern std::atomic<int> g_previewForceMonitor;
 // WM_ENDSESSION(TRUE): this session's dwm.exe ends with the session, so the teardown leaves the hook in it
 // (no seconds-long remote FreeLibrary inside the end-session budget). Other sessions' copies are still ejected.
 extern std::atomic<bool> g_sessionEnding;
@@ -186,7 +190,7 @@ extern std::atomic<bool> g_hasPendingColorCorrections;  // Fast check to avoid m
 
 extern std::atomic<HWND> g_mainHwnd;     // First monitor's overlay window (for hotkey registration)
 extern HWND g_osdHwnd;      // On-screen display window
-extern HWND g_analysisHwnd; // Analysis overlay window
+extern std::atomic<HWND> g_analysisHwnd; // Analysis overlay window
 // Set when the analysis readout is (re)enabled: the analysis thread drops the measurement it still holds
 // (taken before it was off, maybe in the other HDR mode) and waits for a fresh frame.
 extern std::atomic<bool> g_analysisMeasureReset;
