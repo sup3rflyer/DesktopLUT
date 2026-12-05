@@ -41,7 +41,7 @@ HdrDither=1
 ; 1 = inject DLL into dwm.exe for 3D LUT + tonemapping (overlay-free, including analysis). Absent = 1 on
 ; Windows 11, 0 on Windows 10 (DefaultDwmHookMode).
 DwmHookMode=1
-; 1 = the calibration pipe for DLC is armed (Settings > Calibration > DLC CONTROL). Absent = 0.
+; Calibration pipe arming is per-session (Settings > Calibration > DLC CONTROL) and never persisted as 1.
 CalibrationControl=0
 ; Auto-disable desktop gamma when these apps run
 GammaWhitelist=mpv.exe,mpvnet.exe

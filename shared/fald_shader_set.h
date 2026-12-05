@@ -7,6 +7,7 @@
 // The blobs themselves (shared/fald_bytecode.h, GENERATED, ~220 KB) are held by ONE translation unit, shared/fald_core2.cpp
 // — the D3D source all three binaries already build — and reached through FaldShaderBytecode.
 #pragma once
+#include <cstdint>
 #include <string>
 
 #include "fald_shader.h"
@@ -30,6 +31,7 @@ enum FaldShaderId : unsigned int {
 struct FaldShaderBlobRef { const unsigned char* data; unsigned int size; };
 FaldShaderBlobRef FaldShaderBytecode(unsigned int id);
 const char* FaldBytecodeCompiler();
+uint64_t FaldBytecodeSourceHash();
 
 inline const char* FaldShaderName(unsigned int id) {
     static const char* const names[FALD_SH_COUNT] = {

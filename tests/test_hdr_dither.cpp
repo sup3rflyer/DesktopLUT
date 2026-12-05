@@ -218,7 +218,6 @@ TEST_CASE("HDR dither: TPDF maps a uniform u onto [-1, 1], symmetric and monoton
 TEST_CASE("HDR dither: the shared HLSL on WARP matches the CPU port") {
     DitherGpu gpu;
     if (!gpu.Init()) {
-        if (gpu.deviceUnavailable) { MESSAGE("skipping GPU dither test: " << gpu.error); return; }
         FAIL("dither GPU harness init failed: " << gpu.error);
     }
     std::vector<float> packed;
@@ -503,7 +502,6 @@ TEST_CASE("HDR dither: the real hook PS on WARP - off is the pre-change shader b
                 input[((size_t)y * HookPsGpu::W + x) * 4 + c] = c < 3 ? blocks[x / 64][c] : 1.0f;
     HookPsGpu gpu;
     if (!gpu.Init(input)) {
-        if (gpu.unavailable) { MESSAGE("skipping hook PS render test: " << gpu.error); return; }
         FAIL("hook PS harness init failed: " << gpu.error);
     }
     ID3D11PixelShader* psNew = gpu.Pixel(std::string(g_shaders, sizeof g_shaders));

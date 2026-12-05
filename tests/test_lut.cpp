@@ -1,5 +1,6 @@
 #include "doctest.h"
 #include "lut.h"
+#include <windows.h>
 #include <cmath>
 #include <fstream>
 
@@ -10,18 +11,32 @@ struct TempFile {
     const wchar_t* c_str() const { return path.c_str(); }
 };
 
-// Helper to find fixture files (try multiple paths since CWD may vary)
+// Helper to find fixture files (try CWD and exe-relative ancestor paths)
 static std::wstring FindFixture(const wchar_t* name) {
+    std::wstring rel = std::wstring(L"tests/fixtures/") + name;
     std::wstring paths[] = {
-        std::wstring(L"tests/fixtures/") + name,
-        std::wstring(L"../../tests/fixtures/") + name,
-        std::wstring(L"../tests/fixtures/") + name,
+        rel,
+        std::wstring(L"../") + rel,
+        std::wstring(L"../../") + rel,
+        std::wstring(L"../../../") + rel,
     };
     for (auto& p : paths) {
         std::ifstream f(p);
         if (f.good()) return p;
     }
-    return L"tests/fixtures/" + std::wstring(name);
+    wchar_t exe[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exe, MAX_PATH) > 0) {
+        std::wstring dir(exe);
+        for (int up = 0; up < 6; ++up) {
+            size_t slash = dir.find_last_of(L"\\/");
+            if (slash == std::wstring::npos) break;
+            dir.resize(slash);
+            std::wstring cand = dir + L"\\" + rel;
+            std::ifstream f(cand);
+            if (f.good()) return cand;
+        }
+    }
+    return rel;
 }
 
 // ============================================================================
@@ -32,11 +47,7 @@ TEST_CASE("LUT: valid 17^3 identity cube") {
     std::wstring path = FindFixture(L"identity_17.cube");
     std::vector<float> data;
     int lutSize = 0;
-    bool ok = LoadLUT(path, data, lutSize);
-    if (!ok) {
-        WARN("identity_17.cube not found, skipping");
-        return;
-    }
+    REQUIRE_MESSAGE(LoadLUT(path, data, lutSize), "identity_17.cube fixture missing or unreadable");
     CHECK(lutSize == 17);
     CHECK(data.size() == 17 * 17 * 17 * 4);
 }
@@ -45,8 +56,7 @@ TEST_CASE("LUT: identity diagonal values") {
     std::wstring path = FindFixture(L"identity_17.cube");
     std::vector<float> data;
     int lutSize = 0;
-    bool ok = LoadLUT(path, data, lutSize);
-    if (!ok) return;
+    REQUIRE(LoadLUT(path, data, lutSize));
 
     // For R=G=B=i, data should be i/16 for each channel
     for (int i = 0; i < 17; i++) {
@@ -63,8 +73,7 @@ TEST_CASE("LUT: alpha channel is always 1.0") {
     std::wstring path = FindFixture(L"identity_17.cube");
     std::vector<float> data;
     int lutSize = 0;
-    bool ok = LoadLUT(path, data, lutSize);
-    if (!ok) return;
+    REQUIRE(LoadLUT(path, data, lutSize));
 
     for (size_t i = 3; i < data.size(); i += 4) {
         CHECK(data[i] == 1.0f);
@@ -75,8 +84,7 @@ TEST_CASE("LUT: identity corners (0,0,0) and (1,1,1)") {
     std::wstring path = FindFixture(L"identity_17.cube");
     std::vector<float> data;
     int lutSize = 0;
-    bool ok = LoadLUT(path, data, lutSize);
-    if (!ok) return;
+    REQUIRE(LoadLUT(path, data, lutSize));
 
     // (0,0,0) = index 0 → black
     CHECK(data[0] == doctest::Approx(0.0f).epsilon(0.001));
@@ -94,8 +102,7 @@ TEST_CASE("LUT: identity primary corners") {
     std::wstring path = FindFixture(L"identity_17.cube");
     std::vector<float> data;
     int lutSize = 0;
-    bool ok = LoadLUT(path, data, lutSize);
-    if (!ok) return;
+    REQUIRE(LoadLUT(path, data, lutSize));
 
     // Pure red = R=16, G=0, B=0 → index = 16
     int redIdx = 16 * 4;

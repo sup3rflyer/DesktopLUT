@@ -904,23 +904,33 @@ TEST_CASE("ICC: HDR profile generation") {
     CHECK(icc.hasTRC);
 }
 
+static std::wstring FindRepoFileMhc(const wchar_t* relPath) {
+    if (GetFileAttributesW(relPath) != INVALID_FILE_ATTRIBUTES) return relPath;
+    wchar_t exe[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exe, MAX_PATH) > 0) {
+        std::wstring dir(exe);
+        for (int up = 0; up < 6; ++up) {
+            size_t slash = dir.find_last_of(L"\\/");
+            if (slash == std::wstring::npos) break;
+            dir.resize(slash);
+            std::wstring cand = dir + L"\\" + relPath;
+            if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
+        }
+    }
+    return relPath;
+}
+
 TEST_CASE("ICC: read SwapRedGreen.icm") {
     ICCProfileData icc;
-    bool ok = ReadICCProfile(L"profiles/test/SwapRedGreen.icm", icc);
-    if (!ok) {
-        WARN("SwapRedGreen.icm not found, skipping");
-        return;
-    }
+    REQUIRE_MESSAGE(ReadICCProfile(FindRepoFileMhc(L"profiles\\test\\SwapRedGreen.icm"), icc),
+                    "SwapRedGreen.icm fixture missing or unreadable");
     CHECK(icc.hasPrimaries);
 }
 
 TEST_CASE("ICC: read SurfacesRGB.icm") {
     ICCProfileData icc;
-    bool ok = ReadICCProfile(L"profiles/test/SurfacesRGB.icm", icc);
-    if (!ok) {
-        WARN("SurfacesRGB.icm not found, skipping");
-        return;
-    }
+    REQUIRE_MESSAGE(ReadICCProfile(FindRepoFileMhc(L"profiles\\test\\SurfacesRGB.icm"), icc),
+                    "SurfacesRGB.icm fixture missing or unreadable");
     CHECK(icc.hasPrimaries);
     // Primaries should be close to sRGB
     CHECK(icc.primaries.Rx == doctest::Approx(0.64f).epsilon(0.02));
@@ -1157,25 +1167,10 @@ TEST_CASE("ExtractGrayscaleFromCube: invalid path returns false") {
 }
 
 TEST_CASE("ExtractGrayscaleFromCube: identity cube extracts near-identity") {
-    // Try multiple paths for the fixture
-    std::wstring paths[] = {
-        L"tests/fixtures/identity_17.cube",
-        L"../../tests/fixtures/identity_17.cube",
-        L"../tests/fixtures/identity_17.cube",
-    };
     GrayscaleSettings gs;
     gs.pointCount = 20;
-    bool found = false;
-    for (auto& p : paths) {
-        if (ExtractGrayscaleFromCube(p, gs)) {
-            found = true;
-            break;
-        }
-    }
-    if (!found) {
-        WARN("identity_17.cube not found, skipping");
-        return;
-    }
+    REQUIRE_MESSAGE(ExtractGrayscaleFromCube(FindRepoFileMhc(L"tests\\fixtures\\identity_17.cube"), gs),
+                    "identity_17.cube fixture missing or unreadable");
     CHECK(gs.enabled);
     REQUIRE(gs.points.size() == 20);
     // Identity cube: neutral axis R=G=B should produce near-identity grayscale
@@ -1586,15 +1581,8 @@ TEST_CASE("ICC: isLUTBased true when A2B0 tag present") {
 
 TEST_CASE("1D cube: valid identity file") {
     std::vector<float> r, g, b;
-    bool ok = Load1DCubeLUT(L"tests/fixtures/test_1d.cube", r, g, b);
-    if (!ok) {
-        // Try from test exe directory
-        ok = Load1DCubeLUT(L"../../tests/fixtures/test_1d.cube", r, g, b);
-    }
-    if (!ok) {
-        WARN("test_1d.cube not found, skipping");
-        return;
-    }
+    REQUIRE_MESSAGE(Load1DCubeLUT(FindRepoFileMhc(L"tests\\fixtures\\test_1d.cube"), r, g, b),
+                    "test_1d.cube fixture missing or unreadable");
     CHECK(r.size() == 16);
     CHECK(g.size() == 16);
     CHECK(b.size() == 16);

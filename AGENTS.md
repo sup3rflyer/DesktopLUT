@@ -323,8 +323,9 @@ pre-corrects each pixel. A per-panel file, fitted with DLC, carries every panel-
 
 ## 10. The calibration pipe (DLC's contract)
 
-- Named pipe `\\.\pipe\DesktopLUT.Calibration`, off by default. Armed by Settings → CALIBRATION → DLC CONTROL, the tray,
-  `DesktopLUT_Calibration.flag` next to the exe, or `DESKTOPLUT_CALIBRATION=1`.
+- Named pipe `\\.\pipe\DesktopLUT.Calibration`, off by default (per-session only; not persisted as armed across restarts).
+  Armed by Settings → CALIBRATION → DLC CONTROL, the tray, `DesktopLUT_Calibration.flag` next to the exe, or (Debug builds
+  only) `DESKTOPLUT_CALIBRATION=1`.
 - Security: protected DACL (current user + SYSTEM), remote clients rejected, each client's token checked (same user,
   Medium integrity or higher, no AppContainer, not restricted), requests size-capped, every handler fault-contained.
   Keep all of it. The pipe is a remote control for an elevated process.

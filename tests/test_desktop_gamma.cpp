@@ -672,8 +672,7 @@ struct DgGpu {
 #define DG_GPU_OR_SKIP(gpu)                                                       \
     DgGpu gpu;                                                                     \
     if (!gpu.Init()) {                                                             \
-        if (gpu.deviceUnavailable) { MESSAGE("skipped: " << gpu.error); return; }  \
-        FAIL(gpu.error);                                                           \
+        FAIL("WARP D3D11 init failed: " << gpu.error);                             \
     }
 
 // Windows' HDR composite of codes lo..max-1 of a `max`-code SDR signal at SDR white W, through the shader: worst

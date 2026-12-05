@@ -263,6 +263,13 @@ FaldShaderBlobRef FaldShaderBytecode(unsigned int id) {
     return r;
 }
 const char* FaldBytecodeCompiler() { return FALD_BYTECODE_COMPILER; }
+uint64_t FaldBytecodeSourceHash() {
+#ifdef FALD_BYTECODE_SOURCE_HASH
+    return FALD_BYTECODE_SOURCE_HASH;
+#else
+    return 0ull;
+#endif
+}
 bool FaldCore2ShadersReady() { for (auto* c : g_cs) if (!c) return false; return true; }
 
 // ---------------------------------------------------------------------------------------------------------------------

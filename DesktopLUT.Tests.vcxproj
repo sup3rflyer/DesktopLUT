@@ -135,6 +135,7 @@
     <ClCompile Include="src\dlc\dlc_scan.cpp" />
     <ClCompile Include="src\dlc\dlc_setup.cpp" />
     <ClCompile Include="src\shell_open.cpp" />
+    <ClCompile Include="src\crash_handler.cpp" />
     <ClCompile Include="src\dlc\dlc_live.cpp" />
     <ClCompile Include="src\ui\ui_model.cpp" />
     <ClCompile Include="src\ui\ui_gscurve.cpp" />
@@ -217,6 +218,7 @@
     <ClCompile Include="tests\test_dlc.cpp" />
     <ClCompile Include="tests\test_dlc_live.cpp" />
     <ClCompile Include="tests\test_dlc_workers.cpp" />
+    <ClCompile Include="tests\test_audit_coverage.cpp" />
     <ClCompile Include="dwm_hook\hook_lut.cpp">
       <!-- the DLL's own parser, compiled as the DLL builds it (test_lut_canonical.cpp round trip). DLUT_HOOK_TESTING: the
            hook sources in this exe log to %TEMP%, never to the real hook's log (hook_log.h; the same in every hook TU) -->
@@ -273,6 +275,11 @@
     <ClInclude Include="src\whitelist.h" />
     <ClInclude Include="src\whitelist_logic.h" />
     <ClInclude Include="src\framepacer.h" />
+    <ClInclude Include="src\crash_handler.h" />
+    <ClInclude Include="src\ipc_validate.h" />
+    <ClInclude Include="src\shell_open.h" />
+    <ClInclude Include="src\dwm_hook_stability.h" />
+    <ClInclude Include="shared\fald_shader_set.h" />
     <ClInclude Include="tests\doctest.h" />
     <ClInclude Include="tests\fixtures\edid_samples.h" />
   </ItemGroup>

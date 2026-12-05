@@ -159,9 +159,26 @@ std::string FaldBcCompilerVersion() {
     snprintf(v, sizeof(v), "%u.%u.%u.%u", HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS), HIWORD(fi->dwFileVersionLS), LOWORD(fi->dwFileVersionLS));
     return v;
 }
+uint64_t FaldSourceFnv1a64() {
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](const void* data, size_t n) {
+        const auto* p = static_cast<const unsigned char*>(data);
+        for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+    };
+    for (unsigned int id = 0; id < FALD_SH_COUNT; id++) {
+        const char* name = FaldShaderName(id);
+        const char* target = FaldShaderTarget(id);
+        const std::string src = FaldShaderSource(id);
+        mix(name, std::strlen(name) + 1);
+        mix(target, std::strlen(target) + 1);
+        mix(src.data(), src.size() + 1);
+    }
+    return h;
+}
 }  // namespace
 
 TEST_CASE("FALD: the shipped shader bytecode is D3DCompile of the current source") {
+    const uint64_t sourceHash = FaldSourceFnv1a64();
     std::vector<std::vector<unsigned char>> made;
     for (unsigned int id = 0; id < FALD_SH_COUNT; id++) {
         const std::string src = FaldShaderSource(id);
@@ -189,6 +206,8 @@ TEST_CASE("FALD: the shipped shader bytecode is D3DCompile of the current source
             if (GetFileAttributesA((dir + "\\shared\\fald_shader_set.h").c_str()) != INVALID_FILE_ATTRIBUTES) file = dir + "\\shared\\fald_bytecode.h";
         }
         REQUIRE_MESSAGE(!file.empty(), "shared/fald_shader_set.h not found above " << exe);
+        char hashBuf[32];
+        snprintf(hashBuf, sizeof(hashBuf), "0x%016llXULL", (unsigned long long)sourceHash);
         std::string text =
             "// GENERATED - do not edit. The FALD layer's shaders as bytecode: D3DCompile of every shader of shared/fald_shader_set.h\n"
             "// (FaldShaderSource: shared/fald_shader.h's passes and the always-on core's kernels of shared/fald_core2.cpp; entry\n"
@@ -198,7 +217,8 @@ TEST_CASE("FALD: the shipped shader bytecode is D3DCompile of the current source
             "// source\") fails when this file and the shader text disagree. After ANY edit of that text regenerate and rebuild:\n"
             "//   DLUT_FALD_BYTECODE_WRITE=1 bin/Test/DesktopLUT.Tests.exe -tc=\"FALD: the shipped shader bytecode*\"\n"
             "#pragma once\n\n"
-            "#define FALD_BYTECODE_COMPILER \"" + compiler + "\"   // the d3dcompiler_47.dll that made it (file version)\n";
+            "#define FALD_BYTECODE_COMPILER \"" + compiler + "\"   // the d3dcompiler_47.dll that made it (file version)\n"
+            "#define FALD_BYTECODE_SOURCE_HASH " + std::string(hashBuf) + "   // FNV-1a 64-bit of canonical HLSL source (compiler-independent)\n";
         for (size_t k = 0; k < made.size(); k++) {
             text += "\n// " + std::string(FaldShaderName((unsigned int)k)) + " (" + FaldShaderTarget((unsigned int)k) + ")\n";
             text += "static const unsigned char g_faldBc" + std::to_string(k) + "[" + std::to_string(made[k].size()) + "] = {";
@@ -220,6 +240,10 @@ TEST_CASE("FALD: the shipped shader bytecode is D3DCompile of the current source
         MESSAGE("wrote " << file << " (compiler " << compiler << "): rebuild the DLL, the exe and this exe");
         return;
     }
+
+    // Unconditional source-hash check: catches HLSL edits even on machines with a different d3dcompiler_47.dll.
+    CHECK_MESSAGE(FaldBytecodeSourceHash() == sourceHash,
+                  "shared/fald_bytecode.h HLSL source hash mismatch: regenerate shared/fald_bytecode.h and rebuild");
 
     bool allEqual = true;
     for (unsigned int id = 0; id < FALD_SH_COUNT; id++) {

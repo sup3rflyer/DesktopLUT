@@ -178,6 +178,10 @@ void AbortSignalHandler(int) {
 
 }  // namespace
 
+void PruneOldCrashDumps(const wchar_t* dir) {
+    if (dir && *dir) PruneOldDumps(dir);
+}
+
 void InstallCrashHandler() {
     InitDumpDirectory();
     SetUnhandledExceptionFilter(UnhandledExceptionHandler);

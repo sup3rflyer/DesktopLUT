@@ -1,12 +1,13 @@
 // Quick symbol resolver for DWM hook repair.
 // Resolves function RVAs from dwmcore.pdb using DbgHelp.
 // Build: cl /EHsc resolve_symbols.cpp /link dbghelp.lib
-// Run:   resolve_symbols.exe
+// Run:   resolve_symbols.exe [dwmcore_dll_path] [symbol_cache_path]
 
 #include <windows.h>
 #include <dbghelp.h>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 #pragma comment(lib, "dbghelp.lib")
 
@@ -27,9 +28,16 @@ static BOOL CALLBACK EnumCallback(PSYMBOL_INFO si, ULONG, PVOID ctx) {
     return TRUE;
 }
 
-int main() {
-    const char* dllPath = "C:\\Windows\\System32\\dwmcore.dll";
-    const char* symPath = "C:\\Windows\\Temp\\DesktopLUT_symbols";
+int main(int argc, char** argv) {
+    char sysDir[MAX_PATH] = {};
+    GetSystemDirectoryA(sysDir, MAX_PATH);
+    std::string defaultDll = std::string(sysDir) + "\\dwmcore.dll";
+    char tempDir[MAX_PATH] = {};
+    GetTempPathA(MAX_PATH, tempDir);
+    std::string defaultSym = std::string(tempDir) + "DesktopLUT_symbols";
+
+    const char* dllPath = (argc > 1 && argv[1][0]) ? argv[1] : defaultDll.c_str();
+    const char* symPath = (argc > 2 && argv[2][0]) ? argv[2] : defaultSym.c_str();
 
     HANDLE hProc = (HANDLE)0xBEEF;
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_LOAD_LINES | SYMOPT_DEBUG);

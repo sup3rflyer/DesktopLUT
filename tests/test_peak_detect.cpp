@@ -279,10 +279,6 @@ struct PeakGpuHarness {
 
 #define PEAK_GPU_INIT_OR_SKIP(gpu, ...)                                          \
     if (!(gpu).Init(__VA_ARGS__)) {                                              \
-        if ((gpu).deviceUnavailable) {                                           \
-            MESSAGE("skipping GPU peak-detect test: " << (gpu).error);          \
-            return;                                                              \
-        }                                                                        \
         FAIL("peak-detect GPU harness init failed: " << (gpu).error);           \
     }
 

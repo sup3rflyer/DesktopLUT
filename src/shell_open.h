@@ -8,6 +8,9 @@
 
 #include <string>
 
+// True when `url` is a clean http:// or https:// web URL (non-empty host, no control chars/whitespace).
+bool IsWebUrl(const std::wstring& url);
+
 // Opens `url` (http / https only) in the user's default browser, never elevated. When this process is not elevated it
 // opens the link directly. Returns false (nothing opened) when the desktop shell cannot be reached: the caller offers
 // the link another way (the clipboard). Call on a thread with COM initialized (the GUI thread).

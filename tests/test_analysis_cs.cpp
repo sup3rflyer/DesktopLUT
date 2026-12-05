@@ -137,7 +137,7 @@ float F(const std::vector<uint32_t>& out, unsigned slot) {
 TEST_CASE("Analysis CS: MaxCLL basis is max(R,G,B) of the BT.2020 signal, Peak Y stays luminance") {
     // A 1000-nit pure red (scRGB 12.5) and a 200-nit pure blue (2.5); everything else black.
     const AnalysisRun run = RunAnalysis({ { 10, 10, 12.5f, 0.0f, 0.0f }, { 50, 30, 0.0f, 0.0f, 2.5f } }, true);
-    if (run.deviceUnavailable) { MESSAGE("skipped: " << run.error); return; }
+    REQUIRE_MESSAGE(!run.deviceUnavailable, "WARP D3D11 device unavailable: " << run.error);
     REQUIRE_MESSAGE(run.error.empty(), run.error);
     REQUIRE(run.out.size() == kAnalysisOutputUints);
 
@@ -160,7 +160,7 @@ TEST_CASE("Analysis CS: negative (out-of-709) components do not lower or raise t
     // A wide-gamut green: negative red and blue in scRGB, inside BT.2020: max = its BT.2020 green,
     // 0.0691 * -0.25 + 0.9195 * 5 + 0.0114 * -0.1 = 4.5791 -> 366.3 nits.
     const AnalysisRun run = RunAnalysis({ { 0, 0, -0.25f, 5.0f, -0.1f } }, true);
-    if (run.deviceUnavailable) { MESSAGE("skipped: " << run.error); return; }
+    REQUIRE_MESSAGE(!run.deviceUnavailable, "WARP D3D11 device unavailable: " << run.error);
     REQUIRE_MESSAGE(run.error.empty(), run.error);
     CHECK(F(run.out, analysis_slot::PeakRgb) == doctest::Approx(366.33).epsilon(0.001));
     CHECK(F(run.out, analysis_slot::SumRgb) == doctest::Approx(366.33).epsilon(0.001));

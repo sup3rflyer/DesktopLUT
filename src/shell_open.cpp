@@ -14,10 +14,6 @@ template <class T> void SafeRelease(T*& p) {
     if (p) { p->Release(); p = nullptr; }
 }
 
-bool IsWebUrl(const std::wstring& url) {
-    return _wcsnicmp(url.c_str(), L"https://", 8) == 0 || _wcsnicmp(url.c_str(), L"http://", 7) == 0;
-}
-
 // The desktop shell's ShellExecute: the desktop window's folder view → its Shell.Application → ShellExecute. The
 // process it starts is explorer's child, with the signed-in user's (unelevated) token.
 bool DesktopShellExecute(const std::wstring& file) {
@@ -75,6 +71,18 @@ bool DesktopShellExecute(const std::wstring& file) {
 }
 
 }  // namespace
+
+bool IsWebUrl(const std::wstring& url) {
+    size_t hostStart = 0;
+    if (_wcsnicmp(url.c_str(), L"https://", 8) == 0) hostStart = 8;
+    else if (_wcsnicmp(url.c_str(), L"http://", 7) == 0) hostStart = 7;
+    else return false;
+    if (url.size() <= hostStart) return false;
+    for (wchar_t ch : url) {
+        if (ch <= 0x20 || ch == 0x7F) return false;
+    }
+    return url[hostStart] != L'/' && url[hostStart] != L'\\' && url[hostStart] != L'?';
+}
 
 bool ProcessIsElevated() {
     HANDLE token = nullptr;

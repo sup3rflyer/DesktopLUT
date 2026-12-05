@@ -8,3 +8,6 @@
 
 // Install once, early in wWinMain (process-wide handlers).
 void InstallCrashHandler();
+
+// Keep the newest dumps in `dir` (deleting older DesktopLUT_*.dmp files; stack-only).
+void PruneOldCrashDumps(const wchar_t* dir);

@@ -6,8 +6,8 @@ and converts it to a C++ byte array for embedding in DesktopLUT.
 Usage:
     python generate_blue_noise.py > blue_noise_data.h
 
-Or to update main.cpp directly:
-    python generate_blue_noise.py --update ../src/main.cpp
+Or to update src/types.h directly:
+    python generate_blue_noise.py --update ../src/types.h
 """
 
 import urllib.request
@@ -52,7 +52,7 @@ def format_cpp_array(pixels, name="g_blueNoiseData"):
     lines.append(f"// 64x64 blue noise texture data (single channel, 8-bit)")
     lines.append(f"// Source: momentsingraphics.de (Christoph Peters) - CC0 Public Domain")
     lines.append(f"// Downloaded from free-blue-noise-textures repository")
-    lines.append(f"static const unsigned char {name}[64 * 64] = {{")
+    lines.append(f"inline const unsigned char {name}[64 * 64] = {{")
 
     # Format 16 values per line for readability
     for row in range(64):
@@ -69,13 +69,13 @@ def format_cpp_array(pixels, name="g_blueNoiseData"):
     lines.append("};")
     return "\n".join(lines)
 
-def update_main_cpp(filepath, new_array_code):
-    """Replace the existing blue noise array in main.cpp."""
+def update_target_header(filepath, new_array_code):
+    """Replace the existing blue noise array in the target header (e.g. src/types.h)."""
     with open(filepath, 'r', encoding='utf-8') as f:
         content = f.read()
 
-    # Pattern to match the existing array declaration
-    pattern = r'// 64x64 blue noise texture data.*?static const unsigned char g_blueNoiseData\[64 \* 64\] = \{[^}]+\};'
+    # Pattern to match the existing array declaration (static or inline)
+    pattern = r'// 64x64 blue noise texture data.*?(?:static|inline) const unsigned char g_blueNoiseData\[64 \* 64\] = \{[^}]+\};'
 
     match = re.search(pattern, content, re.DOTALL)
     if not match:
@@ -91,7 +91,7 @@ def update_main_cpp(filepath, new_array_code):
 
 def main():
     parser = argparse.ArgumentParser(description="Generate blue noise C++ array from momentsingraphics.de")
-    parser.add_argument('--update', metavar='FILE', help='Update main.cpp file in place')
+    parser.add_argument('--update', metavar='FILE', help='Update target header (e.g. ../src/types.h) in place')
     args = parser.parse_args()
 
     # Download and decode
@@ -107,7 +107,7 @@ def main():
     cpp_code = format_cpp_array(pixels)
 
     if args.update:
-        update_main_cpp(args.update, cpp_code)
+        update_target_header(args.update, cpp_code)
     else:
         print(cpp_code)
 

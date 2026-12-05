@@ -1314,6 +1314,30 @@ std::string CompilerVersion() {
     snprintf(v, sizeof(v), "%u.%u.%u.%u", HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS), HIWORD(fi->dwFileVersionLS), LOWORD(fi->dwFileVersionLS));
     return v;
 }
+uint64_t HookSourceFnv1a64(const void* itemsPtr, size_t count,
+                           const char* (*getArray)(const void*, size_t),
+                           const char* (*getSrc)(const void*, size_t),
+                           size_t (*getLen)(const void*, size_t),
+                           const char* (*getEntry)(const void*, size_t),
+                           const char* (*getTarget)(const void*, size_t)) {
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](const void* data, size_t n) {
+        const auto* p = static_cast<const unsigned char*>(data);
+        for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+    };
+    for (size_t i = 0; i < count; ++i) {
+        const char* arr = getArray(itemsPtr, i);
+        const char* ent = getEntry(itemsPtr, i);
+        const char* tgt = getTarget(itemsPtr, i);
+        mix(arr, std::strlen(arr) + 1);
+        mix(ent, std::strlen(ent) + 1);
+        mix(tgt, std::strlen(tgt) + 1);
+        mix(getSrc(itemsPtr, i), getLen(itemsPtr, i));
+        unsigned char sep = 0xFF;
+        mix(&sep, 1);
+    }
+    return h;
+}
 }  // namespace
 
 TEST_CASE("hook: the shipped shader bytecode is D3DCompile of the current source") {
@@ -1334,6 +1358,13 @@ TEST_CASE("hook: the shipped shader bytecode is D3DCompile of the current source
         made.emplace_back(b, b + blob->GetBufferSize());
         blob->Release();
     }
+    const uint64_t sourceHash = HookSourceFnv1a64(
+        items, sizeof(items) / sizeof(items[0]),
+        [](const void* p, size_t i) { return static_cast<const Item*>(p)[i].array; },
+        [](const void* p, size_t i) { return static_cast<const Item*>(p)[i].src; },
+        [](const void* p, size_t i) { return static_cast<const Item*>(p)[i].len; },
+        [](const void* p, size_t i) { return static_cast<const Item*>(p)[i].entry; },
+        [](const void* p, size_t i) { return static_cast<const Item*>(p)[i].target; });
     const std::string compiler = CompilerVersion();
 
     if (!perf::Env("DLUT_HOOK_BYTECODE_WRITE").empty()) {
@@ -1347,6 +1378,8 @@ TEST_CASE("hook: the shipped shader bytecode is D3DCompile of the current source
             if (GetFileAttributesA((dir + "\\dwm_hook\\hook_shader.h").c_str()) != INVALID_FILE_ATTRIBUTES) file = dir + "\\dwm_hook\\hook_shader_bytecode.h";
         }
         REQUIRE_MESSAGE(!file.empty(), "dwm_hook/hook_shader.h not found above " << exe);
+        char hashBuf[32];
+        snprintf(hashBuf, sizeof(hashBuf), "0x%016llXULL", (unsigned long long)sourceHash);
         std::string text =
             "// GENERATED - do not edit. The DWM hook's own shaders as bytecode: D3DCompile of dwm_hook/hook_shader.h (VS, PS) and\n"
             "// shared/peak_detect.h (the two peak-detection passes), entry points / targets / flags as hook_render.cpp compiled them\n"
@@ -1355,7 +1388,8 @@ TEST_CASE("hook: the shipped shader bytecode is D3DCompile of the current source
             "// file and the shader text disagree. After ANY edit of that text regenerate and rebuild:\n"
             "//   DLUT_HOOK_BYTECODE_WRITE=1 bin/Test/DesktopLUT.Tests.exe -tc=\"hook: the shipped shader bytecode*\"\n"
             "#pragma once\n\n"
-            "#define HOOK_BYTECODE_COMPILER \"" + compiler + "\"   // the d3dcompiler_47.dll that made it (file version)\n";
+            "#define HOOK_BYTECODE_COMPILER \"" + compiler + "\"   // the d3dcompiler_47.dll that made it (file version)\n"
+            "#define HOOK_BYTECODE_SOURCE_HASH " + std::string(hashBuf) + "   // FNV-1a 64-bit of canonical HLSL source (compiler-independent)\n";
         for (size_t k = 0; k < made.size(); k++) {
             text += std::string("\nstatic const unsigned char ") + items[k].array + "[" + std::to_string(made[k].size()) + "] = {";
             char b[8];
@@ -1370,6 +1404,14 @@ TEST_CASE("hook: the shipped shader bytecode is D3DCompile of the current source
         MESSAGE("wrote " << file << " (compiler " << compiler << "): rebuild the DLL and this exe");
         return;
     }
+
+    // Unconditional source-hash check: catches HLSL edits even on machines with a different d3dcompiler_47.dll.
+#ifdef HOOK_BYTECODE_SOURCE_HASH
+    CHECK_MESSAGE(HOOK_BYTECODE_SOURCE_HASH == sourceHash,
+                  "dwm_hook/hook_shader_bytecode.h HLSL source hash mismatch: regenerate dwm_hook/hook_shader_bytecode.h and rebuild");
+#else
+    FAIL_CHECK("dwm_hook/hook_shader_bytecode.h is missing HOOK_BYTECODE_SOURCE_HASH: regenerate it and rebuild");
+#endif
 
     bool allEqual = true;
     for (size_t k = 0; k < made.size(); k++)

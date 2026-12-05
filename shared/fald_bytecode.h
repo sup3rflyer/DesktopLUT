@@ -8,6 +8,7 @@
 #pragma once
 
 #define FALD_BYTECODE_COMPILER "6.2.26100.9168"   // the d3dcompiler_47.dll that made it (file version)
+#define FALD_BYTECODE_SOURCE_HASH 0xD051CBE095628018ULL   // FNV-1a 64-bit of canonical HLSL source (compiler-independent)
 
 // FaldStatCS (cs_5_0)
 static const unsigned char g_faldBc0[22180] = {
