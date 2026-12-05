@@ -152,6 +152,16 @@ TEST_CASE("gs editor: balance is centred on gray and keeps the point's light out
         // Black has nothing to balance.
         gs.points[0] = 0.0f;
         CHECK_FALSE(SetGsBalancePercent(gs, 0, hdr, GsChannel::R, 1.0f, 1612.0f));
+        // Top point (SDR 100% white / HDR 10,000-nit peak): balance works in both directions.
+        const int top = gs.pointCount - 1;
+        const float topPeak = hdr ? 10000.0f : 0.0f;
+        const float yTop = GsPointLuminance(gs, top, hdr, topPeak);
+        REQUIRE(SetGsBalancePercent(gs, top, hdr, GsChannel::R, -2.0f, topPeak));
+        CHECK(GsBalancePercent(gs, top, hdr, GsChannel::R) == doctest::Approx(-2.0f).epsilon(1e-3));
+        CHECK(GsPointLuminance(gs, top, hdr, topPeak) == doctest::Approx(yTop).epsilon(1e-5));
+        REQUIRE(SetGsBalancePercent(gs, top, hdr, GsChannel::B, 2.0f, topPeak));
+        CHECK(GsBalancePercent(gs, top, hdr, GsChannel::B) == doctest::Approx(2.0f).epsilon(1e-3));
+        CHECK(GsPointLuminance(gs, top, hdr, topPeak) == doctest::Approx(yTop).epsilon(1e-5));
     }
 }
 

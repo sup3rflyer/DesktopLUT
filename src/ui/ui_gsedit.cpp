@@ -661,7 +661,7 @@ void DrawGsEditor(const Snapshot& snap, ViewState& vs, ImVec2 sizePx) {
         if (ed.patch != PatchSize::Off && hmon && previewing) {
             PatchLevel level;
             level.hdr = hdr;
-            level.value = GsPatchValue(ed.selected >= 0 ? ed.selected : 0, n, hdr, curve.pqPeak, ed.codeCap);
+            level.value = GsPatchValue(ed.selected >= 0 ? ed.selected : 0, ed.work.pointCount, hdr, curve.pqPeak, ed.codeCap);
             ShowPatch(hmon, ed.patch, level);
         } else {
             HidePatch();

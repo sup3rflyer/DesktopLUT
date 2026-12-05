@@ -150,7 +150,9 @@ void ParsePractical(const JsonValue& pr, Practical& out) {
     if (const JsonValue* hues = Arr(&pr, "hues")) {
         for (const JsonValue& h : hues->arr) {
             if (h.type != JsonValue::Obj) continue;
-            out.hues.push_back({ Int(&h, "sector", 0), Str(&h, "name"), Int(&h, "n", 0), F(Num(&h, "w")),
+            int sec = Int(&h, "sector", 0);
+            sec = ((sec % 12) + 12) % 12;
+            out.hues.push_back({ sec, Str(&h, "name"), Int(&h, "n", 0), F(Num(&h, "w")),
                                  F(Num(&h, "de")), F(Num(&h, "C")), F(Num(&h, "H")) });
         }
     }

@@ -685,7 +685,7 @@ bool NumberInput(const char* id, float* v, const char* fmt, float widthDip, floa
     // scalar edits apply on deactivation): a difference under half a shown step is that rounding, not an
     // edit, and must not overwrite the stored precision (the classic CommitNumericEdit rule).
     const float halfStep = 0.5f * std::pow(10.0f, (float)-FormatDecimals(fmt));
-    if (commit && std::fabs(*draft - *v) >= halfStep) {
+    if (commit && std::isfinite(*draft) && std::fabs(*draft - *v) >= halfStep) {
         *v = *draft;
         return true;
     }

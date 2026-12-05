@@ -11,6 +11,8 @@
 namespace ui {
 
 ImU32 SpectralTint(float x, float y, float alpha) {
+    const int aByte = (int)std::lround(std::clamp(std::isfinite(alpha) ? alpha : 0.0f, 0.0f, 1.0f) * 255.0f);
+    if (!std::isfinite(x) || !std::isfinite(y) || y <= 1e-6f) return IM_COL32(128, 128, 128, aByte);
     const float X = x / y, Y = 1.0f, Z = (1.0f - x - y) / y;
     float c[3] = { 3.2406f * X - 1.5372f * Y - 0.4986f * Z, -0.9689f * X + 1.8758f * Y + 0.0415f * Z,
                    0.0557f * X - 0.2040f * Y + 1.0570f * Z };
@@ -22,14 +24,15 @@ ImU32 SpectralTint(float x, float y, float alpha) {
         const float e = l <= 0.0031308f ? l * 12.92f : 1.055f * std::pow(l, 1.0f / 2.4f) - 0.055f;
         out[i] = (int)std::lround(std::clamp(e, 0.0f, 1.0f) * 255.0f);
     }
-    return IM_COL32(out[0], out[1], out[2], (int)std::lround(alpha * 255.0f));
+    return IM_COL32(out[0], out[1], out[2], aByte);
 }
 
 void DashedLine(ImDrawList* dl, ImVec2 a, ImVec2 b, ImU32 col, float dash, float gap, float thick) {
     const float dx = b.x - a.x, dy = b.y - a.y, len = std::sqrt(dx * dx + dy * dy);
-    if (len < 1.0f) return;
+    if (!std::isfinite(len) || len < 1.0f || !(dash + gap > 1e-4f)) return;
     const float ux = dx / len, uy = dy / len;
-    for (float t = 0.0f; t < len; t += dash + gap) {
+    int guard = 0;
+    for (float t = 0.0f; t < len && guard++ < 4096; t += dash + gap) {
         const float e = std::min(t + dash, len);
         dl->AddLine(ImVec2(a.x + ux * t, a.y + uy * t), ImVec2(a.x + ux * e, a.y + uy * e), col, thick);
     }
@@ -76,6 +79,7 @@ ImU32 Fade(ImU32 c, float f) {
 // A hue sector's colour (the intended colour's hue, sRGB-named sectors of 30°).
 // `muted`: softer, for lines that share a plot (colour by level).
 ImU32 HueCol(int sector, float alpha, bool muted = false) {
+    sector = ((sector % 12) + 12) % 12;
     float r, g, b;
     const float sat = muted ? (Shape().lightPlots ? 0.70f : 0.50f) : 0.78f;
     const float val = muted ? (Shape().lightPlots ? 0.62f : 0.90f) : (Shape().lightPlots ? 0.78f : 0.95f);
@@ -206,7 +210,10 @@ void TickY(const Plot& p, float v, const char* label, bool axis = false) {
 }
 
 void DecadeTicks(const Plot& p) {
-    for (float v = p.x0; v <= p.x1 * 1.001f; v *= 10.0f) TickX(p, v, Decade(v).c_str(), v == p.x0);
+    if (p.x0 > 0.0f) {
+        int guard = 0;
+        for (float v = p.x0; v <= p.x1 * 1.001f && guard++ < 32; v *= 10.0f) TickX(p, v, Decade(v).c_str(), v == p.x0);
+    }
 }
 
 // A decade range covering lo..hi.
@@ -498,9 +505,14 @@ void DrawToneCurve(const dlc::LiveCharts& c, ImVec2 a, ImVec2 b, const ChartCont
         p.dl->AddRectFilled(ImVec2(p.l, Snap(p.Y(y1))), ImVec2(p.r + 1, Snap(p.Y(y0))), Fade(pal::Data, 0.03f + 0.15f * br.share / maxShare));
     }
     for (int i = 0; i <= 4; i++) TickX(p, (float)i * 0.25f, Fmt("%.0f", i * 25.0f).c_str(), i == 0);
-    if (logAxis) for (float v = p.y0; v <= p.y1 * 1.001f; v *= 10.0f) TickY(p, v, Decade(v).c_str(), v == p.y0);
-    else {
-        for (float v = 0.0f; v <= p.y1 * 1.001f; v += yStep) {
+    if (logAxis) {
+        if (p.y0 > 0.0f) {
+            int guard = 0;
+            for (float v = p.y0; v <= p.y1 * 1.001f && guard++ < 32; v *= 10.0f) TickY(p, v, Decade(v).c_str(), v == p.y0);
+        }
+    } else if (yStep > 0.0f) {
+        int guard = 0;
+        for (float v = 0.0f; v <= p.y1 * 1.001f && guard++ < 64; v += yStep) {
             const std::string t = v >= 1000.0f ? Fmt("%gk", v / 1000.0f) : Fmt("%g", v);
             TickY(p, v, t.c_str(), v == 0.0f);
         }
@@ -803,9 +815,12 @@ void DrawColours(const dlc::LiveCharts& c, ImVec2 a, ImVec2 b, const ChartContex
         dl->AddRect(ImVec2(px, py), ImVec2(pr + 1, pb + 1), Col(pal::PlotGrid));
         dl->AddRectFilled(ImVec2(px + 1, Snap(Y(1.0f))), ImVec2(pr, Snap(Y(-1.0f)) + 1), Col(pal::PlotBand));
         dl->AddRectFilled(ImVec2(px + 1, Snap(Y(0.0f))), ImVec2(pr, Snap(Y(0.0f)) + 1), Col(pal::PlotAxis));
-        for (float v = x0 * 10.0f; v < x1 * 0.999f; v *= 10.0f) {   // decades, faint
-            const float x = Snap(X(v));
-            dl->AddRectFilled(ImVec2(x, py + 1), ImVec2(x + 1, pb), Fade(pal::PlotGrid, 0.6f));
+        if (x0 > 0.0f) {
+            int guard = 0;
+            for (float v = x0 * 10.0f; v < x1 * 0.999f && guard++ < 32; v *= 10.0f) {   // decades, faint
+                const float x = Snap(X(v));
+                dl->AddRectFilled(ImVec2(x, py + 1), ImVec2(x + 1, pb), Fade(pal::PlotGrid, 0.6f));
+            }
         }
         const float alpha = f.thin ? 0.35f : 0.95f;
         const bool show[2] = { On(ctx, DlcChart::Colours, kClLum), On(ctx, DlcChart::Colours, kClSat) };
@@ -1161,7 +1176,7 @@ void DrawHues(const dlc::LiveCharts& c, ImVec2 a, ImVec2 b, const ChartContext& 
     const float rw = MeasureInk(Font::Label, 10.0f, ringNote).advance;
     DrawText(dl, Font::Label, 10.0f, Snap(b.x - Px(12) - rw), Snap(a.y + Px(12)), pal::InkFaint, ringNote);
     if (hot) {
-        const int s = hot->sector;
+        const int s = ((hot->sector % 12) + 12) % 12;
         std::string tip = hot->name + (Finite(hot->w) ? Fmt("  \xC2\xB7  %.0f %% of content", hot->w * 100.0f) : std::string()) +
                           "\n\xCE\x94" "E " + Num(hot->de) + "\n" + Lean(hot->C, "more saturated", "less saturated", "saturation exact");
         if (std::fabs(hot->H) >= 0.05f) tip += std::string("  \xC2\xB7  toward ") + kHueNames[hot->H > 0 ? (s + 1) % 12 : (s + 11) % 12] + Fmt(" %.2f", std::fabs(hot->H));
@@ -1595,7 +1610,10 @@ void DrawConvergence(const dlc::LiveCharts& c, ImVec2 a, ImVec2 b, const ChartCo
         TickX(p, v, t, i == 0);
     }
     const float ys = p.y1 > 10 ? 5.0f : (p.y1 > 4 ? 2.0f : 1.0f);
-    for (float v = 0.0f; v <= p.y1 + 0.001f; v += ys) TickY(p, v, Fmt("%.0f", v).c_str(), v == 0.0f);
+    if (ys > 0.0f) {
+        int guard = 0;
+        for (float v = 0.0f; v <= p.y1 + 0.001f && guard++ < 64; v += ys) TickY(p, v, Fmt("%.0f", v).c_str(), v == 0.0f);
+    }
     std::vector<ImVec2> avg, mx;
     for (const auto& q : pts) {
         avg.push_back(p.P(q.elapsedS, q.avg));
@@ -1765,6 +1783,7 @@ void DrawPeakByWindow(const dlc::DipPeakByWindow& p, ImVec2 a, ImVec2 b, double 
     if (std::isfinite(refNits) && refNits > 0.0) top = std::max(top, (float)refNits);
     LogRange(lo, 100.0f, pl.x0, pl.x1);
     pl.x1 = 100.0f;
+    if (!(pl.x0 > 0.0f) || pl.x0 >= pl.x1) pl.x0 = 10.0f;   // 100%-only curve: keep log axis non-degenerate
     pl.y0 = 0.0f;
     pl.y1 = PeakScaleTop(std::max(top, 1.0f));
     Clip(pl);
@@ -1904,7 +1923,10 @@ void DrawRefreshProbe(const dlc::RefreshProbeChart& c, ImVec2 a, ImVec2 b, const
     pl.y1 = kScale;
     Clip(pl);
     const float step = pl.x1 - pl.x0 > 60.0f ? 20.0f : pl.x1 - pl.x0 > 30.0f ? 10.0f : 5.0f;
-    for (float v = std::ceil(pl.x0 / step) * step; v <= pl.x1 + 0.01f; v += step) TickX(pl, v, Fmt("%.0f", v).c_str());
+    if (step > 0.0f) {
+        int guard = 0;
+        for (float v = std::ceil(pl.x0 / step) * step; v <= pl.x1 + 0.01f && guard++ < 64; v += step) TickX(pl, v, Fmt("%.0f", v).c_str());
+    }
     for (float v : { -5.0f, -2.5f, 0.0f, 2.5f, 5.0f })
         TickY(pl, v, v == 0.0f ? "0" : Fmt("%+.1f", v).c_str(), v == 0.0f);
     if (std::isfinite(c.referenceHz)) {

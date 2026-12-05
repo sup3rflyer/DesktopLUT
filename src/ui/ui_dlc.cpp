@@ -1818,9 +1818,10 @@ void DrawDlcPage(const Snapshot& snap, ViewState& vs) {
         EndPanel();
     }
     ImGui::EndChild();
-    if (vs.dlc.dirty) {   // the viewer changed a chart pick or option: keep it for next time
+    if (vs.dlc.dirty) {   // the viewer changed a chart pick or option: keep it for next time (deferred out of frame)
         vs.dlc.dirty = false;
-        act::SetUiDlcCharts(EncodeDlcCharts(vs.dlc));
+        std::wstring encoded = EncodeDlcCharts(vs.dlc);
+        Post([encoded = std::move(encoded)]() { act::SetUiDlcCharts(encoded); });
     }
 }
 

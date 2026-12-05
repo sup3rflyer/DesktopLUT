@@ -261,6 +261,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_UI_INVALIDATE:
         g_invalidatePending.store(false);
+        if (!g_inFrame && (!IsWindowVisible(hwnd) || IsIconic(hwnd))) {
+            // Drain posted commands even while hidden/minimized (e.g. CloseGsEditor / CloseMhcEditor from Hide()).
+            DrainCommands();
+            return 0;
+        }
         RenderFrame();
         return 0;
     case WM_PAINT: {
@@ -471,7 +476,8 @@ void Hide() {
     CloseGsEditor(g_view, true);   // an open grayscale edit ends, keeping its edits (as the classic editor's X did)
     CloseMhcEditor(g_view);        // an open profile edit is cancelled (as the classic editor's X did)
     // A field being typed in commits (one last frame ends the edit) instead of being dropped.
-    if (g_imguiReady && IsWindowVisible(g_hwnd) && !IsIconic(g_hwnd) && ImGui::GetCurrentContext() &&
+    // Never re-enter RenderFrame while an action command is already running (g_busy).
+    if (!g_busy && g_imguiReady && IsWindowVisible(g_hwnd) && !IsIconic(g_hwnd) && ImGui::GetCurrentContext() &&
         ImGui::IsAnyItemActive()) {
         g_deactivateNextFrame = true;
         RenderFrame();
@@ -483,6 +489,7 @@ void Hide() {
     dlc::SetLiveWatchActive(false);
     KillTimer(g_hwnd, kModeTimer);
     SetTimer(g_hwnd, kReleaseTimer, kReleaseMs, nullptr);
+    if (!g_busy && !g_inFrame) DrainCommands();
 }
 
 bool IsVisible() { return g_hwnd && IsWindowVisible(g_hwnd); }

@@ -220,8 +220,8 @@ std::vector<Stage> BuildPixelPath(const MonitorSettings& ms, Mode shown, Mode li
     }
 
     // The overlay shader tweak (pipe / INI only) — shown so a live correction is
-    // never invisible.
-    if (ShaderTweakActive(cc)) path.push_back({ StageId::ShaderTweak, Light::Configured, true, false });
+    // never invisible; follows Suspend and overlay engine health like other live layers.
+    if (ShaderTweakActive(cc)) path.push_back(stage(StageId::ShaderTweak, liveLayer(true, true, false, !rt.running)));
 
     path.push_back({ StageId::Scanout, Light::NotApplicable, false, false });
 

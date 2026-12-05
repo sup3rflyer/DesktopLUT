@@ -143,9 +143,14 @@ void GsLumaWeights(bool hdr, float w[3]) {
 namespace {
 
 // Light from a point-unit signal value: SDR the 2.2 power law, HDR PQ at the bake's peak.
+// Kept strictly monotonic above 1.0 so RGB balance faders at SDR 100% white (or 10k-nit HDR peak)
+// still solve luminance conservation smoothly instead of clamping flat at 1.0.
 float LightOf(float v, bool hdr, float pqPeak) {
     v = (std::max)(v, 0.0f);
-    return hdr ? PqEOTF((std::min)(v * pqPeak, 1.0f)) : std::pow((std::min)(v, 1.0f), 2.2f);
+    if (!hdr) return std::pow(v, 2.2f);
+    const float u = v * pqPeak;
+    if (u <= 1.0f) return PqEOTF(u);
+    return 1.0f + 23.0f * (u - 1.0f);
 }
 
 float PqPeakOf(float nits) { return PqOETF(Clamp(nits, 1.0f, 10000.0f) / 10000.0f); }

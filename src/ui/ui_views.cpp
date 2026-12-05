@@ -188,7 +188,9 @@ void DrawHeader(const Snapshot& snap, ViewState& vs, bool busy) {
         x += TabWidth(kTabs[i].label) + (sheet ? Px(2) : 0.0f);
     }
     // The selected tab last: a property-sheet tab overlaps its neighbours.
+    // Disabled while an action runs or a live editor is open so navigation cannot strand a live edit/patch.
     const Page shownPage = vs.page;
+    ImGui::BeginDisabled(busy);
     for (int pass = 0; pass < 2; pass++) {
         for (int i = 0; i < kTabCount; i++) {
             const PageTab& tab = kTabs[i];
@@ -203,6 +205,7 @@ void DrawHeader(const Snapshot& snap, ViewState& vs, bool busy) {
             }
         }
     }
+    ImGui::EndDisabled();
 
     // Live layers: on = 3D LUT, tone mapping and FALD run; off = suspended (MHC stays on).
     const bool live = !snap.suspended;
@@ -315,9 +318,12 @@ void DrawFooter(const Snapshot& snap, ViewState& vs, bool busy) {
         const float sw = stamp.empty() ? 0.0f : MeasureInk(Font::Mono, 12.0f, stamp.c_str()).advance;
         const float tw = sw + MeasureInk(Font::Mono, 12.0f, text.c_str()).advance;
         ImGui::SetCursorScreenPos(ImVec2(x, p.y));
+        const bool lockNav = EditorOpen(vs);
+        ImGui::BeginDisabled(lockNav);
         ImGui::InvisibleButton("##footer_status", ImVec2(std::max(tw, 1.0f), h));
-        const bool hot = ImGui::IsItemHovered();
-        if (ImGui::IsItemClicked()) vs.page = Page::Events;
+        const bool hot = !lockNav && ImGui::IsItemHovered();
+        if (!lockNav && ImGui::IsItemClicked()) vs.page = Page::Events;
+        ImGui::EndDisabled();
         if (hot) ImGui::SetTooltip(warn ? "Events. Opening them marks this warning seen." : "Events");
         if (!stamp.empty()) DrawText(dl, Font::Mono, 12.0f, x, cy, hot ? pal::Ink : pal::InkDim, stamp.c_str());
         DrawText(dl, Font::Mono, 12.0f, x + sw, cy, warn ? pal::Alarm : (hot ? pal::InkDim : pal::InkFaint), text.c_str());
@@ -949,10 +955,10 @@ void InspectPrimaries(const DisplayRow& r, const Stage& /*st*/, bool hdr, ViewSt
             mhc.sourceFilePath);
     EndRow(row);
 
-    const DisplayPrimaries& p = mhc.customPrimaries;
     const bool preset = mhc.primariesPreset >= 0 && mhc.primariesPreset < g_numPresetPrimaries &&
                         g_presetPrimaries[mhc.primariesPreset].name &&
                         std::wstring(g_presetPrimaries[mhc.primariesPreset].name) != L"Custom";
+    const DisplayPrimaries& p = preset ? g_presetPrimaries[mhc.primariesPreset] : mhc.customPrimaries;
     row = BeginRow("PRIMARIES");
     RowText(row, !mhc.primariesEnabled ? std::string("OFF")
                  : preset ? Utf8(g_presetPrimaries[mhc.primariesPreset].name) : std::string("custom"));
@@ -1051,7 +1057,9 @@ void InspectGrayscale(const DisplayRow& r, const Stage& /*st*/, bool hdr, ViewSt
                        : !inMode ? (hdr ? "Display is in SDR." : "Display is in HDR.") : nullptr;
 
     RowCtx row = BeginRow("BASE");
-    if (!mhc.sourceFilePath.empty()) {
+    // HDR ICC profiles supply primaries/luminance only (grayscale comes from a 1D cube or manual curve).
+    const bool importedGrayscale = !mhc.sourceFilePath.empty() && (mhc.sourceIs1DCube || (!hdr && mhc.hasPerChannelTRC));
+    if (importedGrayscale) {
         // An imported file supplies the base (the curve's points are then unused by the bake).
         RowTip(row, "From the imported file (Primaries \xE2\x80\xBA EDIT\xE2\x80\xA6 chooses it).");
         RowText(row, mhc.sourceIs1DCube ? "1D cube" : "ICC curves");
@@ -2057,8 +2065,11 @@ void DrawEventsPage(const Snapshot& snap, ViewState& vs) {
         for (const DisplayRow& d : snap.live) if (d.liveIndex == lv.display) current = Utf8(d.name);
         if (BeginDropdown("##log_disp", current.c_str(), 170)) {
             if (DropdownItem("ALL DISPLAYS", lv.display < 0)) lv.display = -1;
-            for (const DisplayRow& d : snap.live)
+            for (const DisplayRow& d : snap.live) {
+                ImGui::PushID(d.liveIndex);
                 if (DropdownItem(Utf8(d.name).c_str(), lv.display == d.liveIndex)) lv.display = d.liveIndex;
+                ImGui::PopID();
+            }
             EndDropdown();
         }
         next();
@@ -2535,6 +2546,7 @@ void DrawRoot(const Snapshot& snap, ViewState& vs, bool busy) {
     else if (vs.page == Page::Settings) DrawSettingsPage(snap, vs);
     else if (vs.page == Page::Dlc) DrawDlcPage(snap, vs);
     else DrawPipelinePage(snap, vs);
+    if (!vs.gsEdit.open || vs.page != Page::Pipeline) HidePatch();
     ImGui::EndDisabled();
     ImGui::PopStyleVar();
     DrawFooter(snap, vs, busy);
