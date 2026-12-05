@@ -82,9 +82,10 @@ std::string WideToUtf8(const std::wstring& w) {
 
 std::wstring Utf8ToWide(const std::string& s) {
     if (s.empty()) return {};
-    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), (int)s.size(), nullptr, 0);
+    if (len <= 0) return {};
     std::wstring out(len, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), out.data(), len);
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), (int)s.size(), out.data(), len) <= 0) return {};
     return out;
 }
 
@@ -135,6 +136,10 @@ struct CalibState {
     // first capture of a display wins for the whole session; only calibration.exit drops them.
     // See calib_snapshot.h (fable audit Phase 9 T2 + the 2026-09-27 stale-snapshot bug).
     CalibSnapshotStore snapshots;
+    // Global flags captured on first enter of a session so exit(restore_snapshot=true) puts them back.
+    bool hasGlobalSnapshot = false;
+    bool savedUserStopped = false;
+    bool savedUserDesktopGamma = false;
 };
 std::mutex g_calibMutex;
 CalibState g_calib;
@@ -187,7 +192,7 @@ uint64_t g_nextGuiCallId = 1;                                    // under g_guiC
 // ---- shared helpers --------------------------------------------------------
 bool ParseMonitorMode(const JsonValue& p, int& mon, bool& isHDR, std::string& error) {
     if (!p.has("monitor")) { error = "missing parameter: monitor"; return false; }
-    mon = p.getInt("monitor", -1);
+    if (!p.tryGetInt("monitor", mon)) { error = "invalid parameter: monitor (expected integer)"; return false; }
     std::string mode = p.getStr("mode");
     if (mode != "SDR" && mode != "HDR") { error = "mode must be SDR or HDR"; return false; }
     isHDR = (mode == "HDR");
@@ -740,17 +745,54 @@ void HandleCalibStatus(JsonValue& result) {
 }
 
 void HandleQueryProfiles(const JsonValue& p, JsonValue& result) {
-    // v1: DLC performs the authoritative Windows ICC audit via Argyll; here we
-    // only echo the request and report the active device default if cheap.
-    result.set("available", JBool(false));
-    result.set("profiles", JArr());
-    result.set("active_profile", JsonValue());
-    if (p.has("monitor")) result.set("monitor", JNum(p.getInt("monitor", 0)));
-    result.set("note", JStr("use Argyll dispwin for authoritative VCGT/profile state"));
+    int mon = 0;
+    bool hasMon = p.has("monitor");
+    if (hasMon && !p.tryGetInt("monitor", mon)) {
+        result.set("available", JBool(false));
+        result.set("profiles", JArr());
+        result.set("active_profile", JsonValue());
+        result.set("monitor", JsonValue());
+        result.set("note", JStr("invalid monitor parameter"));
+        return;
+    }
+    result.set("monitor", hasMon ? JNum((double)mon) : JsonValue());
+    DisplayInfo di;
+    if (!GetDisplayInfoForMonitor(mon, di)) {
+        result.set("available", JBool(false));
+        result.set("profiles", JArr());
+        result.set("active_profile", JsonValue());
+        result.set("note", JStr("could not resolve display for monitor"));
+        return;
+    }
+    bool hdrActive = false;
+    GetDisplayHdrState(di, hdrActive);
+    const std::wstring sdrDef = QueryDisplayDefaultProfile(di.adapterId, di.sourceId, false);
+    const std::wstring hdrDef = QueryDisplayDefaultProfile(di.adapterId, di.sourceId, true);
+    const std::wstring& active = hdrActive ? hdrDef : sdrDef;
+    JsonValue profiles = JArr();
+    if (!sdrDef.empty()) {
+        JsonValue e = JObj();
+        e.set("mode", JStr("SDR"));
+        e.set("profile", JStr(WideToUtf8(sdrDef)));
+        profiles.arr.push_back(std::move(e));
+    }
+    if (!hdrDef.empty()) {
+        JsonValue e = JObj();
+        e.set("mode", JStr("HDR"));
+        e.set("profile", JStr(WideToUtf8(hdrDef)));
+        profiles.arr.push_back(std::move(e));
+    }
+    result.set("available", JBool(true));
+    result.set("profiles", std::move(profiles));
+    result.set("active_profile", active.empty() ? JsonValue() : JStr(WideToUtf8(active)));
+    result.set("sdr_profile", sdrDef.empty() ? JsonValue() : JStr(WideToUtf8(sdrDef)));
+    result.set("hdr_profile", hdrDef.empty() ? JsonValue() : JStr(WideToUtf8(hdrDef)));
+    result.set("hdr_active", JBool(hdrActive));
 }
 
 void HandleQueryGammaRamp(const JsonValue& p, JsonValue& result) {
-    int mon = p.has("monitor") ? p.getInt("monitor", 0) : 0;
+    int mon = 0;
+    if (p.has("monitor") && !p.tryGetInt("monitor", mon)) mon = -1;
     result.set("monitor", JNum(mon));
     HMONITOR hmon = nullptr;
     {
@@ -902,8 +944,16 @@ void HandleQueryMonitors(const JsonValue& /*p*/, JsonValue& result) {
 // runs off the GUI thread; DesktopLUT's own mode-switch MHC reapply fires
 // independently off the WM_DISPLAYCHANGE the flip generates.
 void HandleSetHdr(const JsonValue& p, JsonValue& result, std::string& error) {
+    if (t_clientPipe)
+        std::cerr << "[Calibration IPC] windows.set_hdr from "
+                  << ipc_client::PipeClientDescription(t_clientPipe) << std::endl;
+    if (g_mhcEditDialogOpen.load() || MhcPreviewActive() || act::GsEditActive() || act::MhcEditActive()) {
+        error = "an MHC or grayscale editor is open in the DesktopLUT interface — close it first";
+        return;
+    }
     if (!p.has("monitor")) { error = "missing parameter: monitor"; return; }
-    int mon = p.getInt("monitor", -1);
+    int mon = -1;
+    if (!p.tryGetInt("monitor", mon)) { error = "invalid parameter: monitor (expected integer)"; return; }
     {
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
         if (mon < 0 || mon >= (int)g_gui.monitorSettings.size()) {
@@ -924,12 +974,19 @@ void HandleSetHdr(const JsonValue& p, JsonValue& result, std::string& error) {
     }
     result.set("was_active", JBool(current));
 
-    // Target: explicit `enable` (accept bool or 0/1 number), else toggle.
+    // Target: explicit `enable` (strict bool, or integer 0/1); absent or null means toggle.
     const JsonValue* en = p.find("enable");
     bool target;
-    if (en && en->type == JsonValue::Bool) target = en->b;
-    else if (en && en->type == JsonValue::Num) target = (en->num != 0.0);
-    else target = !current;  // toggle
+    if (!en || en->type == JsonValue::Null) {
+        target = !current;  // toggle
+    } else if (en->type == JsonValue::Bool) {
+        target = en->b;
+    } else if (en->type == JsonValue::Num && (en->num == 0.0 || en->num == 1.0)) {
+        target = (en->num == 1.0);
+    } else {
+        error = "invalid parameter: enable (expected boolean)";
+        return;
+    }
 
     if (target && !di.isHdrCapable) { error = "monitor does not support HDR"; return; }
 
@@ -973,6 +1030,11 @@ void DoEnterNeutral(const JsonValue& p, JsonValue& result, std::string& error) {
             // hand back the slate. The store is deliberately NOT cleared on a "fresh" enter (only
             // exit clears it), so a thrown enter cannot lose a valid capture (calib_snapshot.h).
             snapshotRetained = g_calib.snapshots.Enter(g_gui.monitorSettings, mon, isHDR, GetTickCount64());
+            if (!g_calib.hasGlobalSnapshot) {
+                g_calib.hasGlobalSnapshot = true;
+                g_calib.savedUserStopped = g_userStopped;
+                g_calib.savedUserDesktopGamma = g_userDesktopGammaMode.load();
+            }
         }
         MHCSettings& mhc = isHDR ? ms.hdrMHC : ms.sdrMHC;
         if (mhc.enabled && !mhc.profileName.empty()) {
@@ -1041,6 +1103,7 @@ void DoEnterNeutral(const JsonValue& p, JsonValue& result, std::string& error) {
     FaldTrace("EnterNeutral: ReapplyProcessing");
     ReapplyProcessing();
     FaldTrace("EnterNeutral: ReapplyProcessing done");
+    GuiNotifySettingsChanged(mon);
     // NOTE: dummy-ICC association is deferred to live bring-up; neutrality here comes from the
     // identity-MHC swap above (when an MHC was active) + cleared layers, plus DLC's own `dispwin -c`.
 
@@ -1164,7 +1227,29 @@ void DoExitCalibration(const JsonValue& p, JsonValue& result, std::string& /*err
             for (size_t k = 0; k < mhcResults.size(); ++k)
                 restoredMonitors.arr[k].set("mhc", std::move(mhcResults[k]));
             for (int mon : touched) UpdateMhcFlagsLive(mon);
-            ReapplyProcessing();
+            bool restoreGlobal = false, savedStopped = false, savedDg = false;
+            {
+                std::lock_guard<std::mutex> ck(g_calibMutex);
+                if (g_calib.hasGlobalSnapshot) {
+                    restoreGlobal = true;
+                    savedStopped = g_calib.savedUserStopped;
+                    savedDg = g_calib.savedUserDesktopGamma;
+                }
+            }
+            if (restoreGlobal) {
+                g_userDesktopGammaMode.store(savedDg);
+                if (!g_gammaWhitelistActive.load()) g_desktopGammaMode.store(savedDg);
+                if (savedStopped) {
+                    g_userStopped = true;
+                    if (g_gui.isRunning) StopProcessing();
+                } else {
+                    g_userStopped = false;
+                    ReapplyProcessing();
+                }
+            } else {
+                ReapplyProcessing();
+            }
+            GuiNotifySettingsChanged(-1);
             restored = true;
         }
     }
@@ -1172,6 +1257,7 @@ void DoExitCalibration(const JsonValue& p, JsonValue& result, std::string& /*err
         std::lock_guard<std::mutex> ck(g_calibMutex);
         g_calib.active = false;
         g_calib.correctionsReset = false;
+        g_calib.hasGlobalSnapshot = false;
         // The session is over either way. On the apply path (restore_snapshot=false) the
         // calibrated state is what the user now has, so the pre-session captures must not survive
         // into a later exit(restore) — the 2026-09-27 bug: `hasSnapshot` was never cleared, so a
@@ -1181,8 +1267,10 @@ void DoExitCalibration(const JsonValue& p, JsonValue& result, std::string& /*err
     }
     // Desktop gamma waited for the session: catch up with the SDR white level now (debounced re-check).
     if (g_gui.hwndMain) SetTimer(g_gui.hwndMain, SDR_WHITE_CHECK_TIMER_ID, SDR_WHITE_CHECK_DEBOUNCE_MS, nullptr);
-    // ...and the Windows tone map (it held for the session, and the restore may have re-installed profiles).
+    // ...and the Windows tone map + refresh trim (both held for the session; restore may have re-installed profiles).
     RequestWindowsToneMap(true);
+    RequestRefreshTrim();
+    if (!restored) GuiNotifySettingsChanged(-1);
     result.set("active", JBool(false));
     result.set("restored", JBool(restored));
     // Which displays went back (at their CURRENT index), and any the session captured but could
@@ -1223,24 +1311,26 @@ void DoLayersSet(const JsonValue& p, JsonValue& result, std::string& error) {
     FaldTrace("LayersSet: begin");
     int mon; bool isHDR;
     if (!ParseMonitorMode(p, mon, isHDR, error)) return;
-    auto want = [&](const char* name, bool& has, bool& val) {
+    auto want = [&](const char* name, bool& has, bool& val) -> bool {
         const JsonValue* v = p.find(name);
-        has = (v && v->type == JsonValue::Bool);
-        if (has) val = v->b;
+        if (!v || v->type == JsonValue::Null) { has = false; return true; }
+        if (v->type != JsonValue::Bool) {
+            error = std::string("invalid parameter: ") + name + " (expected boolean)";
+            return false;
+        }
+        has = true;
+        val = v->b;
+        return true;
     };
     bool hasWb = false, wb = false, hasGs = false, gs = false, hasDg = false, dg = false,
          hasTm = false, tm = false, hasFd = false, fd = false;
     bool hasBl = false, bl = false, hasBp = false, bp = false, hasBg = false, bg = false;
     bool hasRt = false, rt = false;
-    want("refresh_trim", hasRt, rt);
-    want("bypass_3dlut", hasBl, bl);
-    want("bypass_primaries", hasBp, bp);
-    want("bypass_grayscale", hasBg, bg);
-    want("white_balance", hasWb, wb);
-    want("grayscale", hasGs, gs);
-    want("desktop_gamma", hasDg, dg);
-    want("tonemap", hasTm, tm);
-    want("fald", hasFd, fd);
+    if (!want("refresh_trim", hasRt, rt) || !want("bypass_3dlut", hasBl, bl) ||
+        !want("bypass_primaries", hasBp, bp) || !want("bypass_grayscale", hasBg, bg) ||
+        !want("white_balance", hasWb, wb) || !want("grayscale", hasGs, gs) ||
+        !want("desktop_gamma", hasDg, dg) || !want("tonemap", hasTm, tm) ||
+        !want("fald", hasFd, fd)) return;
     if (!isHDR && (hasDg || hasTm || hasRt)) {
         // HDR-only layers; asking to change them in SDR is a client error, asking
         // for them OFF is a harmless no-op (a "disable everything" client). fald is per mode.
@@ -1251,17 +1341,19 @@ void DoLayersSet(const JsonValue& p, JsonValue& result, std::string& error) {
         hasDg = hasTm = hasRt = false;
     }
     JsonValue before = JObj(), after = JObj();
-    bool mhcChanged = false, tmChanged = false, dgChanged = false, mhcEnabled = false, profileNamed = false;
+    bool mhcChanged = false, tmChanged = false, dgChanged = false, profileNamed = false;
     bool lutBypassChanged = false;
     bool refreshTrimChanged = false;
     bool switchedOn = false;       // this call switched the tone mapper or the FALD layer ON
     bool reconcileHook = false;
+    MHCSettings prevMhc;           // saved for rollback if RegenerateMhcIfActive fails
     MonitorSettingsPin pin;
     {
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
         if (mon < 0 || mon >= (int)g_gui.monitorSettings.size()) { error = "monitor index out of range"; return; }
         MonitorSettings& ms = g_gui.monitorSettings[mon];
         MHCSettings& m = isHDR ? ms.hdrMHC : ms.sdrMHC;
+        prevMhc = m;
         LayersJson(ms, isHDR, before);
         if (hasWb && m.whiteBalanceEnabled != wb) { m.whiteBalanceEnabled = wb; mhcChanged = true; }
         if (hasGs && m.correctionGrayscale.enabled != gs) {
@@ -1289,7 +1381,6 @@ void DoLayersSet(const JsonValue& p, JsonValue& result, std::string& error) {
         bool& lutBypass = isHDR ? ms.hdrLutBypass : ms.sdrLutBypass;
         if (hasBl && lutBypass != bl) { lutBypass = bl; lutBypassChanged = true; }
         if (hasRt && m.refreshTrimEnabled != rt) { m.refreshTrimEnabled = rt; refreshTrimChanged = true; }
-        mhcEnabled = m.enabled;
         profileNamed = !m.profileName.empty();
     }
     FaldTrace("LayersSet: settings updated");
@@ -1298,14 +1389,36 @@ void DoLayersSet(const JsonValue& p, JsonValue& result, std::string& error) {
         // Without g_monitorSettingsMutex held (RegenerateMhcIfActive snapshots under it).
         const MhcRegenResult regen = RegenerateMhcIfActive(mon, isHDR);
         regenerated = (regen == MhcRegenResult::Installed);
-        if (regen == MhcRegenResult::Failed)
+        if (regen == MhcRegenResult::Failed) {
+            // Roll back the MHC flags we modified so settings match the profile still on screen.
+            {
+                std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+                if (mon >= 0 && mon < (int)g_gui.monitorSettings.size()) {
+                    MHCSettings& m = isHDR ? g_gui.monitorSettings[mon].hdrMHC : g_gui.monitorSettings[mon].sdrMHC;
+                    m.whiteBalanceEnabled = prevMhc.whiteBalanceEnabled;
+                    m.correctionGrayscale.enabled = prevMhc.correctionGrayscale.enabled;
+                    m.desktopGammaEnabled = prevMhc.desktopGammaEnabled;
+                    m.bypassPrimaries = prevMhc.bypassPrimaries;
+                    m.bypassGrayscale = prevMhc.bypassGrayscale;
+                }
+            }
             error = "the MHC profile could not be rebuilt (imported source file unreadable or install failed); "
-                    "the previous profile stays on screen although the settings changed";
+                    "the previous profile and MHC layer flags stay intact";
+            return;
+        }
     }
     if (dgChanged) {
-        bool dgActive = dg && mhcEnabled;
-        g_userDesktopGammaMode.store(dgActive);
-        if (!g_gammaWhitelistActive.load()) g_desktopGammaMode.store(dgActive);
+        // Compute global desktop-gamma state across ALL monitors so turning DG off on one monitor
+        // does not clobber another monitor that still has desktopGammaEnabled.
+        bool anyDg = false;
+        {
+            std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+            for (const auto& s : g_gui.monitorSettings) {
+                if (s.hdrMHC.enabled && s.hdrMHC.desktopGammaEnabled) { anyDg = true; break; }
+            }
+        }
+        g_userDesktopGammaMode.store(anyDg);
+        if (!g_gammaWhitelistActive.load()) g_desktopGammaMode.store(anyDg);
     }
     if (tmChanged) {
         FaldTrace(g_gui.isRunning ? "LayersSet: tm/fald changed, running -> UpdateColorCorrectionLive" : "LayersSet: tm/fald changed, not running");
@@ -1392,7 +1505,28 @@ void DoLayersSet(const JsonValue& p, JsonValue& result, std::string& error) {
 void DoDisableAll(const JsonValue& /*p*/, JsonValue& result, std::string& /*error*/) {
     CleanupActiveGsLive();  // revert any in-flight grayscale live preview first
     {
+        std::lock_guard<std::mutex> ck(g_calibMutex);
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+        // If called inside a calibration session, snapshot any non-entered display before wiping
+        // its runtime LUT/shader corrections so calibration.exit(restore_snapshot=true) restores it too.
+        if (g_calib.active) {
+            const uint64_t nowMs = GetTickCount64();
+            for (int i = 0; i < (int)g_gui.monitorSettings.size(); ++i) {
+                const std::vector<CalibResolution> res =
+                    ResolveCalibCaptures(g_calib.snapshots.Keys(), CalibLiveMonitorsFrom(g_gui.monitorSettings));
+                bool already = false;
+                for (const auto& r : res) if (r.liveIndex == i) { already = true; break; }
+                if (!already) {
+                    CalibCapture cap;
+                    cap.key.identity = g_gui.monitorSettings[(size_t)i].identity;
+                    cap.key.slot = g_gui.monitorSettings[(size_t)i].slot;
+                    cap.key.indexAtCapture = i;
+                    cap.settings = g_gui.monitorSettings[(size_t)i];
+                    cap.capturedAtMs = nowMs;
+                    g_calib.snapshots.captures.push_back(std::move(cap));
+                }
+            }
+        }
         for (auto& s : g_gui.monitorSettings) {
             s.sdrPath.clear();
             s.hdrPath.clear();
@@ -1408,6 +1542,7 @@ void DoDisableAll(const JsonValue& /*p*/, JsonValue& result, std::string& /*erro
     SaveSettings();
     ReapplyProcessing();
     RequestWindowsToneMap(false);   // tone mapping went off everywhere: Auto reports the panel's peak
+    GuiNotifySettingsChanged(-1);
     result.set("corrections_enabled", JBool(false));
 }
 
@@ -1416,16 +1551,40 @@ void DoMhcSetPrimaries(const JsonValue& p, JsonValue& result, std::string& error
     if (!ParseMonitorMode(p, mon, isHDR, error)) return;
     const JsonValue* prim = p.find("primaries");
     if (!prim || prim->type != JsonValue::Obj) { error = "missing parameter: primaries"; return; }
+    auto getCoord = [&](const char* k, double& out) -> bool {
+        const JsonValue* v = prim->find(k);
+        if (!v || v->type != JsonValue::Num || !std::isfinite(v->num)) {
+            error = std::string("missing or invalid primaries.") + k;
+            return false;
+        }
+        out = v->num;
+        return true;
+    };
+    double rx, ry, gx, gy, bx, by;
+    if (!getCoord("rx", rx) || !getCoord("ry", ry) || !getCoord("gx", gx) ||
+        !getCoord("gy", gy) || !getCoord("bx", bx) || !getCoord("by", by)) return;
+    auto validXY = [](double x, double y) {
+        return x > 0.0 && x < 1.0 && y > 0.001 && y < 1.0 && (x + y) <= 1.0 + 1e-6;
+    };
+    if (!validXY(rx, ry) || !validXY(gx, gy) || !validXY(bx, by)) {
+        error = "primaries chromaticity coordinates out of valid CIE xy bounds";
+        return;
+    }
+    const double area2 = std::fabs((rx - bx) * (gy - by) - (gx - bx) * (ry - by));
+    if (area2 < 1e-5) {
+        error = "primaries are collinear / degenerate";
+        return;
+    }
     {
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
         MHCSettings& m = isHDR ? g_gui.monitorSettings[mon].hdrMHC : g_gui.monitorSettings[mon].sdrMHC;
         // Measured DISPLAY primaries; the MHC matrix maps the standard source to these.
-        m.customPrimaries.Rx = (float)prim->getNum("rx", m.customPrimaries.Rx);
-        m.customPrimaries.Ry = (float)prim->getNum("ry", m.customPrimaries.Ry);
-        m.customPrimaries.Gx = (float)prim->getNum("gx", m.customPrimaries.Gx);
-        m.customPrimaries.Gy = (float)prim->getNum("gy", m.customPrimaries.Gy);
-        m.customPrimaries.Bx = (float)prim->getNum("bx", m.customPrimaries.Bx);
-        m.customPrimaries.By = (float)prim->getNum("by", m.customPrimaries.By);
+        m.customPrimaries.Rx = (float)rx;
+        m.customPrimaries.Ry = (float)ry;
+        m.customPrimaries.Gx = (float)gx;
+        m.customPrimaries.Gy = (float)gy;
+        m.customPrimaries.Bx = (float)bx;
+        m.customPrimaries.By = (float)by;
         m.primariesEnabled = true;
         // BuildMHC2Params resolves the display primaries through primariesPreset and only
         // reads customPrimaries for the "Custom" slot. Leaving the preset where the GUI last
@@ -1441,13 +1600,26 @@ void DoMhcSetPrimaries(const JsonValue& p, JsonValue& result, std::string& error
 void DoMhcSetWhite(const JsonValue& p, JsonValue& result, std::string& error) {
     int mon; bool isHDR;
     if (!ParseMonitorMode(p, mon, isHDR, error)) return;
-    double x = p.getNum("x", 0.3127);
-    double y = p.getNum("y", 0.3290);
+    const JsonValue* xv = p.find("x");
+    const JsonValue* yv = p.find("y");
+    if (!xv || xv->type != JsonValue::Num || !std::isfinite(xv->num) ||
+        !yv || yv->type != JsonValue::Num || !std::isfinite(yv->num)) {
+        error = "missing or invalid parameters: x, y";
+        return;
+    }
+    const double x = xv->num, y = yv->num;
+    if (!(x > 0.0 && x < 1.0 && y > 0.001 && y < 1.0 && (x + y) <= 1.0 + 1e-6)) {
+        error = "white point chromaticity coordinates out of valid CIE xy bounds";
+        return;
+    }
     {
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
         MHCSettings& m = isHDR ? g_gui.monitorSettings[mon].hdrMHC : g_gui.monitorSettings[mon].sdrMHC;
         m.customPrimaries.Wx = (float)x;
         m.customPrimaries.Wy = (float)y;
+        // Ensure white point changes are actually read by BuildMHC2Params (Custom preset + primariesEnabled).
+        m.primariesEnabled = true;
+        m.primariesPreset = g_numPresetPrimaries - 1;
     }
     result.set("monitor_mode", JStr(MonitorModeKey(mon, isHDR)));
     result.set("mhc", JObj());
@@ -1461,6 +1633,12 @@ void DoMhcSetGrayscale(const JsonValue& p, JsonValue& result, std::string& error
         MHCSettings& m = isHDR ? g_gui.monitorSettings[mon].hdrMHC : g_gui.monitorSettings[mon].sdrMHC;
         GrayscaleSettings& slot = correction ? m.correctionGrayscale : m.baseGrayscale;
         if (!ApplyGrayscalePayload(slot, p, isHDR, error)) return;
+        if (!correction) {
+            // Manual base grayscale supersedes any previously imported 1D cube / ICC TRC file.
+            m.sourceFilePath.clear();
+            m.sourceIs1DCube = false;
+            m.hasPerChannelTRC = false;
+        }
         result.set("point_count", JNum(slot.pointCount));   // what was stored
     }
     result.set("monitor_mode", JStr(MonitorModeKey(mon, isHDR)));
@@ -1488,7 +1666,14 @@ void DoMhcSetBaseLut(const JsonValue& p, JsonValue& result, std::string& error) 
         error = "cube_path is not a valid 1D .cube LUT";
         return;
     }
-    double peakNits = p.getNum("peak_nits", 0.0);
+    double peakNits = 0.0;
+    if (const JsonValue* pv = p.find("peak_nits"); pv && pv->type != JsonValue::Null) {
+        if (pv->type != JsonValue::Num || !std::isfinite(pv->num) || pv->num < 0.0 || pv->num > 10000.0) {
+            error = "invalid parameter: peak_nits (expected 0..10000)";
+            return;
+        }
+        peakNits = pv->num;
+    }
     {
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
         MHCSettings& m = isHDR ? g_gui.monitorSettings[mon].hdrMHC : g_gui.monitorSettings[mon].sdrMHC;
@@ -1573,6 +1758,7 @@ void DoMhcRemove(const JsonValue& p, JsonValue& result, std::string& error) {
         identityName = ReplaceMhcProfileWithIdentity(mon, isHDR, identityPeak, oldName);
     UpdateMhcFlagsLive(mon);
     SaveSettings();
+    GuiNotifySettingsChanged(mon);
     result.set("monitor_mode", JStr(MonitorModeKey(mon, isHDR)));
     result.set("removed", JBool(true));
     result.set("identity_profile", JStr(WideToUtf8(identityName)));
@@ -1613,12 +1799,21 @@ void DoVerifyMhc(const JsonValue& p, JsonValue& result, std::string& error) {
         store.set("own", JBool(!v.foreign));
         store.set("shared", JBool(!v.sharedWith.empty()));
         store.set("yields", JBool(v.yields));
-        // The live monitors sharing it, by DesktopLUT monitor index.
+        // The live monitors sharing it, by DesktopLUT monitor index (queried once).
+        int monCount = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+            monCount = (int)g_gui.monitors.size();
+        }
+        std::vector<int> slotOfMonitor((size_t)monCount, -1);
+        for (int m = 0; m < monCount; m++) {
+            DisplayInfo dm;
+            if (GetDisplayInfoForMonitor(m, dm)) slotOfMonitor[(size_t)m] = stores.Find(dm.adapterId, dm.sourceId);
+        }
         JsonValue with = JArr();
         for (int j : v.sharedWith) {
-            DisplayInfo dm;
-            for (int m = 0; m < 16 && GetDisplayInfoForMonitor(m, dm); m++) {   // EnumDisplayMonitors order, fresh
-                if (stores.Find(dm.adapterId, dm.sourceId) == j) {
+            for (int m = 0; m < monCount; m++) {
+                if (slotOfMonitor[(size_t)m] == j) {
                     with.arr.push_back(JNum(m));
                     break;
                 }
@@ -1701,18 +1896,27 @@ void DoFaldDebug(const JsonValue& p, JsonValue& result, std::string& error) {
     if (!ParseMonitorMode(p, mon, isHDR, error)) return;
     const JsonValue* v = p.find("debug_mode");
     const JsonValue* pm = p.find("ped_mode");
-    if ((!v || v->type != JsonValue::Num) && (!pm || pm->type != JsonValue::Num)) { error = "missing parameter: debug_mode (0..9) or ped_mode (0|1)"; return; }
+    int dbgVal = 0, pedVal = 0;
+    const bool hasDbg = v && v->type != JsonValue::Null;
+    const bool hasPed = pm && pm->type != JsonValue::Null;
+    if (!hasDbg && !hasPed) { error = "missing parameter: debug_mode (0..9) or ped_mode (0|1)"; return; }
+    if (hasDbg && (!p.tryGetInt("debug_mode", dbgVal) || dbgVal < 0 || dbgVal > 9)) {
+        error = "debug_mode must be an integer 0..9"; return;
+    }
+    if (hasPed && (!p.tryGetInt("ped_mode", pedVal) || (pedVal != 0 && pedVal != 1))) {
+        error = "ped_mode must be 0 or 1"; return;
+    }
     MonitorSettingsPin pin;
     unsigned int mode = 0, ped = 0;
     {
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
         if (mon < 0 || mon >= (int)g_gui.monitorSettings.size()) { error = "monitor index out of range"; return; }
         FaldSettings& fs = isHDR ? g_gui.monitorSettings[mon].hdrColorCorrection.fald : g_gui.monitorSettings[mon].sdrColorCorrection.fald;
-        if (v && v->type == JsonValue::Num) fs.debugMode = (unsigned int)(v->num < 0 ? 0 : (v->num > 9 ? 9 : v->num));
-        if (pm && pm->type == JsonValue::Num) fs.pedMode = (pm->num >= 0.5) ? 1u : 0u;
+        if (hasDbg) fs.debugMode = (unsigned int)dbgVal;
+        if (hasPed) fs.pedMode = (unsigned int)pedVal;
         mode = fs.debugMode; ped = fs.pedMode;
     }
-    if (pm && pm->type == JsonValue::Num) SaveSettings();   // ped_mode is a persisted setting, the debug view is not
+    if (hasPed) SaveSettings();   // ped_mode is a persisted setting, the debug view is not
     FaldPropagate(mon, isHDR);
     result.set("monitor_mode", JStr(MonitorModeKey(mon, isHDR)));
     result.set("debug_mode", JNum((double)mode));
@@ -1741,6 +1945,11 @@ void DoFaldTemporal(const JsonValue& p, JsonValue& result, std::string& error) {
     for (const char* gone : { "tau_rise_ms", "tau_fall_ms", "delay_frames" })
         if (p.find(gone)) { error = std::string(gone) + " was removed with temporal modes 1 / 2 (only 0 off and 3 panel clock remain)"; return; }
     auto isNum = [](const JsonValue* v) { return v && v->type == JsonValue::Num; };
+    if ((tm && tm->type != JsonValue::Null && tm->type != JsonValue::Num) ||
+        (cl && cl->type != JsonValue::Null && cl->type != JsonValue::Num) ||
+        (pa && pa->type != JsonValue::Null && pa->type != JsonValue::Num)) {
+        error = "temporal_mode, closure, and parity must be numbers"; return;
+    }
     if (!isNum(tm) && !isNum(cl) && !isNum(pa)) { error = "missing parameter: temporal_mode (0|3), closure (0.05..1) or parity (-1|0|1)"; return; }
     if (isNum(tm) && !(tm->num == 0 || tm->num == 3)) { error = "temporal_mode must be 0 (off) or 3 (panel clock)"; return; }
     if (isNum(cl) && !(cl->num >= FALD_CLOCK_CLOSURE_MIN && cl->num <= FALD_CLOCK_CLOSURE_MAX)) { error = "closure must be 0.05..1"; return; }
@@ -1797,7 +2006,8 @@ void DoFaldStarfield(const JsonValue& p, JsonValue& result, std::string& error) 
     bool any = (en != nullptr);
     for (size_t i = 0; i < nKeys; i++) {
         const JsonValue* v = p.find(keys[i].name);
-        if (!v || v->type != JsonValue::Num) continue;
+        if (!v || v->type == JsonValue::Null) continue;
+        if (v->type != JsonValue::Num || !std::isfinite(v->num)) { error = keys[i].text; return; }
         if (!(v->num >= keys[i].lo && v->num <= keys[i].hi) || (keys[i].integer && v->num != (double)(long long)v->num)) {
             error = keys[i].text; return;
         }
@@ -1956,9 +2166,8 @@ void DoHookSetRouting(const JsonValue& p, JsonValue& result, std::string& error)
         if (!DwmHookHasTwinMonitors()) { error = "no indistinguishable twin monitors - nothing to identify"; return; }
         RunDwmHookBeaconBlocking(g_gui.hwndMain, "hook.set_routing identify");
     } else if (action == "swap") {
-        const JsonValue* mv = p.find("monitor");
-        if (!mv || mv->type != JsonValue::Num) { error = "missing parameter: monitor"; return; }
-        int mon = (int)std::llround(mv->num);
+        int mon = -1;
+        if (!p.tryGetInt("monitor", mon)) { error = "missing or invalid parameter: monitor"; return; }
         int left = 0, top = 0;
         {
             std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
@@ -1986,12 +2195,10 @@ void DoHookSetRouting(const JsonValue& p, JsonValue& result, std::string& error)
             std::string ctx = item.getStr("ctx");
             if (ctx.size() > 2 && ctx[0] == '0' && (ctx[1] == 'x' || ctx[1] == 'X')) ctx = ctx.substr(2);
             for (auto& ch : ctx) ch = (char)tolower((unsigned char)ch);
-            const JsonValue* lv = item.find("left");
-            const JsonValue* tv = item.find("top");
-            if (ctx.empty() || !lv || !tv || lv->type != JsonValue::Num || tv->type != JsonValue::Num) {
+            int left = 0, top = 0;
+            if (ctx.empty() || !item.tryGetInt("left", left) || !item.tryGetInt("top", top)) {
                 error = "each entry needs ctx, left, top"; return;
             }
-            int left = (int)std::llround(lv->num), top = (int)std::llround(tv->num);
             bool onTopology = false;
             for (const auto& m : r.monitors)
                 if (m.left == left && m.top == top) { onTopology = true; break; }
@@ -2012,28 +2219,17 @@ void DoHookSetRouting(const JsonValue& p, JsonValue& result, std::string& error)
         error = "unknown action (swap|confirm|clear|assign|identify)";
         return;
     }
+    size_t written = 0;
     if (reinject) {
-        // Eject + re-inject: the DLL reloads the (rewritten / deleted) routing file at attach
-        // and rewrites it as it re-resolves each context. Wait (bounded) for the DLL's OWN
-        // rewrite — every entry the host wrote resolved and none left as a fresh roll — so the
-        // state we report is the new assignment, not the file we just wrote.
-        size_t written = ReadDwmHookRouting().entries.size();
+        // Eject + re-inject on the GUI thread; the bounded 3s settlement poll runs on the pipe
+        // worker thread in Dispatch() so we never Sleep() on the GUI message loop.
+        written = ReadDwmHookRouting().entries.size();
         ReapplyProcessing();
         reinject = g_gui.isRunning.load();   // nothing to re-inject when no correction is active
-        for (int i = 0; reinject && i < 60; ++i) {
-            Sleep(50);
-            DwmHookRouting now = ReadDwmHookRouting();
-            if (!now.present) continue;
-            bool settled = (action == "clear") ? !now.entries.empty() : now.entries.size() >= written;
-            for (const auto& e : now.entries) {
-                if (e.method == "order" && action != "clear") settled = false;
-                if (e.method == "provisional") settled = false;   // a replacement guess still being resolved
-            }
-            if (settled) break;
-        }
     }
     result.set("hook", BuildHookStateJson());
     result.set("reinjected", JBool(reinject));
+    if (reinject) result.set("_settle_written", JNum((double)written));
 }
 
 void DoClear3dlut(const JsonValue& p, JsonValue& result, std::string& error) {
@@ -2073,6 +2269,7 @@ void DoSetGrayscaleTweak(const JsonValue& p, JsonValue& result, std::string& err
     }
     SaveSettings();
     ReapplyProcessing();
+    GuiNotifySettingsChanged(mon);
     JsonValue rt = JObj();
     rt.set("grayscale_tweak", JBool(true));  // enabled
     result.set("monitor_mode", JStr(MonitorModeKey(mon, isHDR)));
@@ -2090,6 +2287,7 @@ void DoDisableGrayscaleTweak(const JsonValue& p, JsonValue& result, std::string&
     }
     SaveSettings();
     ReapplyProcessing();
+    GuiNotifySettingsChanged(mon);
     result.set("monitor_mode", JStr(MonitorModeKey(mon, isHDR)));
     result.set("runtime", JObj());
 }
@@ -2301,6 +2499,32 @@ std::string Dispatch(const std::string& request) {
                 if (call->done.load(std::memory_order_acquire)) {
                     result = std::move(call->result);
                     error = call->error;
+                    // For hook.set_routing after re-injection, poll the file-based routing settle
+                    // off the GUI thread (up to 3s, abortable on g_stopEvent).
+                    if (error.empty() && method == "hook.set_routing") {
+                        const JsonValue* sw = result.find("_settle_written");
+                        if (sw && sw->type == JsonValue::Num) {
+                            const size_t written = (size_t)(std::max)(0.0, sw->num);
+                            const std::string action = params.getStr("action");
+                            for (int i = 0; i < 60; ++i) {
+                                if (g_stopEvent && WaitForSingleObject(g_stopEvent, 50) == WAIT_OBJECT_0) break;
+                                if (!g_stopEvent) Sleep(50);
+                                DwmHookRouting now = ReadDwmHookRouting();
+                                if (!now.present) continue;
+                                bool settled = (action == "clear") ? !now.entries.empty() : now.entries.size() >= written;
+                                for (const auto& e : now.entries) {
+                                    if (e.method == "order" && action != "clear") settled = false;
+                                    if (e.method == "provisional") settled = false;
+                                }
+                                if (settled) break;
+                            }
+                            // Rebuild response without internal _settle_written marker
+                            JsonValue clean = JObj();
+                            clean.set("hook", BuildHookStateJson());
+                            clean.set("reinjected", JBool(true));
+                            result = std::move(clean);
+                        }
+                    }
                 } else if (!posted) {
                     error = "GUI thread did not accept the command";
                 } else if (w == WAIT_OBJECT_0 + 1) {

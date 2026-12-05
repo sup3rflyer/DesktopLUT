@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -64,9 +65,19 @@ struct JsonValue {
         const JsonValue* v = find(key);
         return (v && v->type == Num) ? v->num : def;
     }
+    bool tryGetInt(const std::string& key, int& out) const {
+        const JsonValue* v = find(key);
+        if (!v || v->type != Num || !std::isfinite(v->num)) return false;
+        if (std::floor(v->num) != v->num) return false;
+        if (v->num < (double)INT_MIN || v->num > (double)INT_MAX) return false;
+        out = (int)v->num;
+        return true;
+    }
     int getInt(const std::string& key, int def = 0) const {
         const JsonValue* v = find(key);
-        return (v && v->type == Num) ? (int)std::llround(v->num) : def;
+        if (!v || v->type != Num || !std::isfinite(v->num)) return def;
+        if (v->num < (double)INT_MIN || v->num > (double)INT_MAX) return def;
+        return (int)std::llround(v->num);
     }
     void set(const std::string& key, JsonValue v) { members.emplace_back(key, std::move(v)); }
 };
@@ -174,11 +185,15 @@ struct JsonParser {
                     case 'f': out += '\f'; break;
                     case 'u': {
                         unsigned cp = hex4();
-                        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < s.size() && s[i] == '\\' && s[i + 1] == 'u') {
+                        if (cp == 0 && !opt.allowNonFinite) err("embedded NUL not allowed");
+                        if (cp >= 0xDC00 && cp <= 0xDFFF) err("unpaired low surrogate");
+                        if (cp >= 0xD800 && cp <= 0xDBFF) {
+                            if (i + 1 >= s.size() || s[i] != '\\' || s[i + 1] != 'u')
+                                err("unpaired high surrogate");
                             i += 2;
                             unsigned lo = hex4();
-                            if (lo >= 0xDC00 && lo <= 0xDFFF)
-                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            if (lo < 0xDC00 || lo > 0xDFFF) err("invalid low surrogate");
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                         }
                         AppendUtf8(out, cp);
                         break;
@@ -186,6 +201,7 @@ struct JsonParser {
                     default: err("bad escape");
                 }
             } else {
+                if ((unsigned char)c < 0x20) err("unescaped control character in string");
                 out += c;
             }
         }

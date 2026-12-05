@@ -121,3 +121,29 @@ TEST_CASE("IPC JSON: serialization round-trips and never emits inf/nan") {
     CHECK(s == wantNulls);
     CHECK(Parses(s));
 }
+
+TEST_CASE("IPC JSON: rejects control chars, embedded NUL, bad surrogates, and int overflow") {
+    // Raw control chars (0x00..0x1F) and \u0000 in strict pipe mode
+    CHECK_FALSE(Parses(std::string("\"a\nb\"")));
+    CHECK_FALSE(Parses(std::string("\"a\tb\"")));
+    CHECK_FALSE(Parses(std::string("\"a") + '\0' + "b\""));
+    CHECK_FALSE(Parses("\"file.txt\\u0000.cube\""));
+    // Unpaired or mismatched UTF-16 surrogates
+    CHECK_FALSE(Parses("\"\\ud800\""));
+    CHECK_FALSE(Parses("\"\\udc00\""));
+    CHECK_FALSE(Parses("\"\\ud800\\u0041\""));
+    CHECK_FALSE(Parses("\"\\ud800abc\""));
+    // Strict tryGetInt: rejects 2^32 wrap, fractional values, non-numbers
+    JsonValue v;
+    REQUIRE(Parses(R"({"ok":3,"neg":-1,"wrap":4294967296,"frac":0.5,"str":"0","big":1e30})", &v));
+    int out = -99;
+    CHECK(v.tryGetInt("ok", out));
+    CHECK(out == 3);
+    CHECK(v.tryGetInt("neg", out));
+    CHECK(out == -1);
+    CHECK_FALSE(v.tryGetInt("wrap", out));
+    CHECK_FALSE(v.tryGetInt("frac", out));
+    CHECK_FALSE(v.tryGetInt("str", out));
+    CHECK_FALSE(v.tryGetInt("big", out));
+    CHECK_FALSE(v.tryGetInt("missing", out));
+}
