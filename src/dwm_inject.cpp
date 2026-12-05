@@ -259,16 +259,40 @@ struct SystemImpersonationGuard {
 // it: the folder and every file in it are made by the host as ITSELF (the impersonation is dropped for that part of
 // InjectDwmHook), so the token is used only while dwm.exe is opened and its threads are created. Not removed on a
 // guess: replacing it needs the on-target check the audit names (hardware test plan, sec-staging report).
+static bool IsSystem32Image(HANDLE hProcess, const wchar_t* exeName)
+{
+    wchar_t sysDir[MAX_PATH]{};
+    const UINT sysLen = GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (sysLen == 0 || sysLen >= MAX_PATH) return false;
+    std::wstring expected = std::wstring(sysDir, sysLen) + L"\\" + exeName;
+
+    wchar_t name[MAX_PATH * 2]{};
+    DWORD size = _countof(name);
+    if (!QueryFullProcessImageNameW(hProcess, 0, name, &size)) return false;
+    return _wcsicmp(name, expected.c_str()) == 0;
+}
+
 static std::wstring ElevateToSystem()
 {
-    // Find lsass.exe PID
+    // Find real %SystemRoot%\System32\lsass.exe in Session 0 (never trust a decoy lsass.exe).
     auto pids = FindProcessesByName(L"lsass.exe");
     if (pids.empty())
         return L"Failed to find lsass.exe process";
 
-    HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pids[0]);
+    HANDLE hProcess = nullptr;
+    for (DWORD pid : pids) {
+        DWORD sessionId = (DWORD)-1;
+        if (!ProcessIdToSessionId(pid, &sessionId) || sessionId != 0) continue;
+        HANDLE cand = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!cand) continue;
+        if (IsSystem32Image(cand, L"lsass.exe")) {
+            hProcess = cand;
+            break;
+        }
+        CloseHandle(cand);
+    }
     if (!hProcess)
-        return L"Failed to open lsass.exe: " + GetLastErrorString();
+        return L"Failed to open System32\\lsass.exe: " + GetLastErrorString();
 
     HANDLE hToken = nullptr;
     if (!OpenProcessToken(hProcess, TOKEN_DUPLICATE | TOKEN_IMPERSONATE | TOKEN_QUERY, &hToken)) {
@@ -365,19 +389,6 @@ static bool IsTransientFileError(DWORD error)
     return error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION || error == ERROR_ACCESS_DENIED;
 }
 
-// Verify an opened process handle is still dwm.exe (guards against PID reuse).
-static bool IsProcessDwm(HANDLE hProcess)
-{
-    wchar_t name[MAX_PATH]{};
-    DWORD size = MAX_PATH;
-    if (QueryFullProcessImageNameW(hProcess, 0, name, &size)) {
-        const wchar_t* slash = wcsrchr(name, L'\\');
-        const wchar_t* filename = slash ? slash + 1 : name;
-        return _wcsicmp(filename, L"dwm.exe") == 0;
-    }
-    return false;
-}
-
 // Does dwm.exe's token carry the Window Manager group (S-1-5-90-0), enabled? 1 = yes, 0 = no, -1 = unreadable.
 // `account` = its user SID as text (for the log). The hook folder grants that group; this turns a LoadLibraryW that
 // could only fail into a plain reason.
@@ -414,6 +425,15 @@ static int DwmTokenInWindowManagerGroup(HANDLE hProcess, std::wstring& account)
     }
     CloseHandle(tok);
     return result;
+}
+
+// Verify an opened process handle is the real %SystemRoot%\System32\dwm.exe running in the Window Manager
+// group (guards against PID reuse and unprivileged decoy processes named dwm.exe).
+static bool IsProcessDwm(HANDLE hProcess)
+{
+    if (!IsSystem32Image(hProcess, L"dwm.exe")) return false;
+    std::wstring account;
+    return DwmTokenInWindowManagerGroup(hProcess, account) == 1;
 }
 
 // Cached DXGI monitor info — refreshed on InjectDwmHook and InvalidateDxgiMonitorCache.
@@ -750,8 +770,19 @@ static DwmHookEject EjectDwmHookFrom(HANDLE hProcess, DWORD pid, HMODULE dllBase
     };
 
     DwmHookEjectWait wait;
-    HANDLE request = OpenEventW(EVENT_MODIFY_STATE, FALSE, requestName);
-    DWORD openError = request ? ERROR_SUCCESS : GetLastError();
+    auto openTrustedUnloadEvent = [](const wchar_t* name, DWORD access, DWORD& errOut) -> HANDLE {
+        HANDLE h = OpenEventW(access | READ_CONTROL, FALSE, name);
+        if (!h) { errOut = GetLastError(); return nullptr; }
+        if (!DwmHookHandleOwnerTrusted(h)) {
+            CloseHandle(h);
+            errOut = ERROR_ACCESS_DENIED;
+            return nullptr;
+        }
+        errOut = ERROR_SUCCESS;
+        return h;
+    };
+    DWORD openError = ERROR_SUCCESS;
+    HANDLE request = openTrustedUnloadEvent(requestName, EVENT_MODIFY_STATE, openError);
     if (!request) {
         // The module is there and its request event is not. That is an older DLL (or one without hooks) only if it
         // stays that way: a DLL in the last moment of its own unload has closed the event and is about to be gone,
@@ -761,14 +792,14 @@ static DwmHookEject EjectDwmHookFrom(HANDLE hProcess, DWORD pid, HMODULE dllBase
             Sleep(kDwmHookUnloadPollMs);
             if (DwmHookEjectPoll(wait, moduleNow(), false) == DwmHookEjectStep::Unloaded)
                 return report(DwmHookEject::Unloaded);
-            request = OpenEventW(EVENT_MODIFY_STATE, FALSE, requestName);
-            if (!request) openError = GetLastError();
+            request = openTrustedUnloadEvent(requestName, EVENT_MODIFY_STATE, openError);
         }
     }
 
     DwmHookEject result = DwmHookEject::Unknown;
     if (request) {
-        HANDLE busy = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, busyName);
+        DWORD busyErr = ERROR_SUCCESS;
+        HANDLE busy = openTrustedUnloadEvent(busyName, EVENT_MODIFY_STATE | SYNCHRONIZE, busyErr);
         if (busy) ResetEvent(busy);   // a refusal of an earlier request is not this one's answer
         SetEvent(request);
         CloseHandle(request);

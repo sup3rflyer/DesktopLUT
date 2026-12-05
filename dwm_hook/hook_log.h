@@ -88,29 +88,32 @@ inline void log_to_file(const char* log_buf)
 {
 	unsigned suppressedLines = 0;
 	if (!log_rate_allow(suppressedLines)) return;
-	FILE* pFile = fopen(GetLogFilePath(), "a");
-	if (pFile == NULL)
-	{
-		return;
-	}
-	fseek(pFile, 0, SEEK_END);
-	long size = ftell(pFile);
-	if (size > MAX_LOG_FILE_SIZE)
-	{
-		if (_chsize(_fileno(pFile), 0) == -1)
-		{
+	static SRWLOCK fileLock = SRWLOCK_INIT;
+	AcquireSRWLockExclusive(&fileLock);
+	const char* path = GetLogFilePath();
+	if (path && path[0] != '\0') {
+		FILE* pFile = fopen(path, "a");
+		if (pFile != NULL) {
+			fseek(pFile, 0, SEEK_END);
+			long size = ftell(pFile);
+			if (size > MAX_LOG_FILE_SIZE) {
+				if (_chsize(_fileno(pFile), 0) == -1) {
+					fclose(pFile);
+					ReleaseSRWLockExclusive(&fileLock);
+					return;
+				}
+			}
+			fseek(pFile, 0, SEEK_END);
+			if (suppressedLines) fprintf(pFile, "(log rate limit: %u lines suppressed)\n", suppressedLines);
+			fprintf(pFile, "%s\n", log_buf);
 			fclose(pFile);
-			return;
 		}
 	}
-	fseek(pFile, 0, SEEK_END);
-	if (suppressedLines) fprintf(pFile, "(log rate limit: %u lines suppressed)\n", suppressedLines);
-	fprintf(pFile, "%s\n", log_buf);
-	fclose(pFile);
+	ReleaseSRWLockExclusive(&fileLock);
 }
 
-// Logging macros
-#define __LOG_ONLY_ONCE(x, y) if (static bool first_log_##y = true) { log_to_file(x); first_log_##y = false; }
+// Logging macros (include trailing ';' because callers omit it)
+#define __LOG_ONLY_ONCE(x, y) do { static bool first_log_##y = true; if (first_log_##y) { first_log_##y = false; log_to_file(x); } } while (0);
 #define _LOG_ONLY_ONCE(x, y) __LOG_ONLY_ONCE(x, y)
 #define LOG_ONLY_ONCE(x) _LOG_ONLY_ONCE(x, __COUNTER__)
 
@@ -131,30 +134,17 @@ inline void log_to_file(const char* log_buf)
 		} \
 	} while (false);
 
-#define EXECUTE_D3DCOMPILE_WITH_LOG(winapi_func_hr, error_interface) \
-	do { \
-		HRESULT hr = (winapi_func_hr); \
-		if (FAILED(hr)) \
-		{ \
-			std::stringstream ss; \
-			ss << "ERROR AT LINE: " << __LINE__ << " HR: " << hr << " - DETAILS: "; \
-			LPSTR error_message = nullptr; \
-			DWORD fmtResult = FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, \
-				NULL, hr, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), (LPSTR)&error_message, 0, NULL); \
-			ss << ((fmtResult > 0 && error_message) ? error_message : "(FormatMessage failed)"); \
-			if (error_interface) { \
-				ss << " - DX COMPILE ERROR: " << (char*)error_interface->GetBufferPointer(); \
-				error_interface->Release(); \
-			} \
-			if (error_message) LocalFree(error_message); \
-			log_to_file(ss.str().c_str()); \
-			throw std::exception(ss.str().c_str()); \
-		} \
-	} while (false);
-
+#ifdef _DEBUG
 #define LOG_ADDRESS(prefix_message, address) \
-	{ \
+	do { \
 		std::stringstream ss; \
-		ss << prefix_message << " 0x" << std::setw(sizeof(address) * 2) << std::setfill('0') << std::hex << (UINT_PTR)address; \
+		ss << prefix_message << " 0x" << std::setw(sizeof(address) * 2) << std::setfill('0') << std::hex << (UINT_PTR)(address); \
 		log_to_file(ss.str().c_str()); \
-	}
+	} while (0);
+#else
+#define LOG_ADDRESS(prefix_message, address) \
+	do { \
+		(void)(address); \
+		log_to_file(prefix_message); \
+	} while (0);
+#endif

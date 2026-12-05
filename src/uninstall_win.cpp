@@ -243,14 +243,28 @@ public:
         const MHC2ProfileParams params = BuildIdentityMHC2Params(hdr, peak, d.name + L" (identity)");
         std::vector<uint8_t> data;
         if (!GenerateMHC2Profile(params, data)) return false;
-        // One name per mode: each display's engagement is taken out again before the next display's.
+        // Stage inside an admin-only private subdirectory of SystemColorDir() (never user-writable %TEMP%, where a
+        // standard user could pre-create or race-replace the fixed filename before elevated InstallMHC2Profile).
         name = hdr ? L"DesktopLUT_Uninstall_HDR_Identity.icm" : L"DesktopLUT_Uninstall_SDR_Identity.icm";
-        const std::wstring temp = UserTempDir();
-        if (temp.empty()) return false;
-        const std::wstring tempPath = temp + name;
-        if (!WriteMHC2Profile(data, tempPath)) return false;
+        const std::wstring colorDir = SystemColorDir();
+        if (colorDir.empty()) return false;
+        HookDir colorParent, stageDir;
+        if (OpenPlainDirectory(colorDir, colorParent)) return false;
+        const std::wstring stageName = L"DesktopLUT_UninstallTmp_" + std::to_wstring(GetCurrentProcessId());
+        DeleteChildAt(colorParent.get(), stageName);
+        if (!OpenHookFolderAt(colorParent.get(), stageName, DwmHookFolderKind::ReadOnlyForDwm,
+                              HookFolderPolicy::Product(), /*create=*/true, stageDir).empty())
+            return false;
+        if (WriteNewChildAt(stageDir.get(), name, data.data(), data.size()) != 0) {
+            stageDir.Close();
+            DeleteChildAt(colorParent.get(), stageName);
+            return false;
+        }
+        const std::wstring tempPath = colorDir + stageName + L"\\" + name;
         const bool ok = InstallMHC2Profile(tempPath, di.adapterId, di.sourceId, hdr);
-        DeleteFileW(tempPath.c_str());
+        DeleteChildAt(stageDir.get(), name);
+        stageDir.Close();
+        DeleteChildAt(colorParent.get(), stageName);
         return ok;
     }
 
@@ -374,11 +388,18 @@ std::wstring ExeDir() {
 void Report(const std::string& text, bool failed, bool quiet) {
     const std::wstring dir = ExeDir();
     if (!dir.empty()) {
-        HANDLE f = CreateFileW((dir + L"DesktopLUT_uninstall.txt").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        const std::wstring reportPath = dir + L"DesktopLUT_uninstall.txt";
+        // Refuse to follow a pre-existing symlink/reparse point while running elevated.
+        HANDLE f = CreateFileW(reportPath.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (f != INVALID_HANDLE_VALUE) {
-            DWORD wrote = 0;
-            WriteFile(f, text.data(), (DWORD)text.size(), &wrote, nullptr);
+            BY_HANDLE_FILE_INFORMATION fi{};
+            if (GetFileInformationByHandle(f, &fi) && !(fi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+                SetFilePointer(f, 0, nullptr, FILE_BEGIN);
+                SetEndOfFile(f);
+                DWORD wrote = 0;
+                WriteFile(f, text.data(), (DWORD)text.size(), &wrote, nullptr);
+            }
             CloseHandle(f);
         }
     }

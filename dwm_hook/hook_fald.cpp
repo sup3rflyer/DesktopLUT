@@ -2158,14 +2158,17 @@ static void ComputeFlatResponse(FaldMonitor* m) {
 // once by a trigger file, consumed by the next run, and disarmed immediately.
 static std::wstring g_dumpDir;        // non-empty = the next run dumps, then clears it
 
+#if defined(_DEBUG) || defined(DLUT_HOOK_TESTING)
 static const char* FaldDumpTriggerPath() {
     static char path[MAX_PATH] = {};
     if (path[0] == '\0')
         DwmHookWritePathA(DWM_HOOK_FALD_DUMP_TRIGGER_A, path, sizeof(path));
     return path;
 }
+#endif
 
 void FaldPollDumpRequest() {
+#if defined(_DEBUG) || defined(DLUT_HOOK_TESTING)
     if (!g_dumpDir.empty()) return;                 // one already armed
     // Throttled hard: this is a file-system probe, and doing one per Present is precisely the
     // synchronous-IO-in-the-present-path mistake recorded in HANDOFF_HAGS_FLIPQUEUE_2026-09-06.md.
@@ -2174,6 +2177,7 @@ void FaldPollDumpRequest() {
     static bool disabled = false;                   // a trigger DWM cannot consume: stop probing for this attach
     if (disabled || (tick++ % 300u) != 0u) return;
     const char* trigger = FaldDumpTriggerPath();
+    if (!trigger || trigger[0] == '\0') return;
     if (GetFileAttributesA(trigger) == INVALID_FILE_ATTRIBUTES) return;
     char line[MAX_PATH] = {};
     FILE* f = fopen(trigger, "r");
@@ -2183,7 +2187,7 @@ void FaldPollDumpRequest() {
     }
     if (!DeleteFileA(trigger)) {                    // consume it whatever happens next — or never look again: an
         disabled = true;                            // unreadable / undeletable file would be re-probed forever
-        LogF("FALD: dump trigger %s cannot be consumed by DWM (grant it Everyone:(F)) - dump polling off", trigger);
+        LogF("FALD: dump trigger %s cannot be consumed by DWM - dump polling off", trigger);
         return;
     }
     for (char* q = line; *q; q++) if (*q == '\r' || *q == '\n') { *q = '\0'; break; }
@@ -2193,6 +2197,7 @@ void FaldPollDumpRequest() {
     g_dumpDir = dirW;
     if (!g_dumpDir.empty() && g_dumpDir.back() != L'\\' && g_dumpDir.back() != L'/') g_dumpDir += L'\\';
     LogF("FALD: field dump armed for the next frame -> %s", line);
+#endif
 }
 
 static void DumpTexture(ID3D11Texture2D* tex, const std::wstring& file, UINT w, UINT h, UINT bytesPerPx) {

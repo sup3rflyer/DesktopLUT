@@ -953,9 +953,16 @@ static bool ReadOverlaySwapChainInfo(void* overlaySwapChain, bool& hwProtected, 
 static __declspec(noinline) void LogOverlaySwapChainInfoOnce(void* overlaySwapChain)
 {
 	char msg[192];
+#ifdef _DEBUG
 	snprintf(msg, sizeof(msg),
 		"OverlaySwapChain address: 0x%p -- windows 11 25h2: %d -- windows 11 24h2: %d -- windows 11: %d",
 		overlaySwapChain, isWindows11_25h2 ? 1 : 0, isWindows11_24h2 ? 1 : 0, isWindows11 ? 1 : 0);
+#else
+	(void)overlaySwapChain;
+	snprintf(msg, sizeof(msg),
+		"OverlaySwapChain active -- windows 11 25h2: %d -- windows 11 24h2: %d -- windows 11: %d",
+		isWindows11_25h2 ? 1 : 0, isWindows11_24h2 ? 1 : 0, isWindows11 ? 1 : 0);
+#endif
 	log_to_file(msg);
 }
 
@@ -1323,7 +1330,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 				wchar_t requestName[96], busyName[96];
 				DwmHookUnloadRequestEventName(GetCurrentProcessId(), requestName, _countof(requestName));
 				DwmHookUnloadBusyEventName(GetCurrentProcessId(), busyName, _countof(busyName));
-				if (DwmHookObjectSd(busySd, DwmHookObjectKind::EventDllOwns)) {
+				if (DwmHookObjectSd(busySd, DwmHookObjectKind::EventDllOwnsHostSignals)) {
 					g_unloadBusyEvent = CreateEventW(&busySd.sa, TRUE, FALSE, busyName);
 					if (g_unloadBusyEvent && GetLastError() == ERROR_ALREADY_EXISTS && !DwmHookHandleOwnerTrusted(g_unloadBusyEvent)) {
 						CloseHandle(g_unloadBusyEvent);
