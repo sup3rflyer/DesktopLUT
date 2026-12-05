@@ -1048,7 +1048,7 @@ void DoEnterNeutral(const JsonValue& p, JsonValue& result, std::string& error) {
     result.set("snapshot_retained", JBool(snapshotRetained));
 }
 
-void DoExitCalibration(const JsonValue& p, JsonValue& result, std::string& error) {
+void DoExitCalibration(const JsonValue& p, JsonValue& result, std::string& /*error*/) {
     // Tear down any grayscale live preview left engaged (client died mid-edit) so
     // the panel doesn't stay stuck in preview with PERM_GS stripped.
     CleanupActiveGsLive();

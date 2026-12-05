@@ -23,7 +23,6 @@
 #include <clocale>
 #include <cstring>
 #pragma comment (lib, "d3d11.lib")
-#pragma comment (lib, "d3dcompiler.lib")
 #pragma comment (lib, "dxgi.lib")
 #pragma comment (lib, "uuid.lib")
 #pragma comment (lib, "dxguid.lib")
@@ -944,13 +943,22 @@ static __declspec(noinline) void LogOverlaySwapChainInfoOnce(void* overlaySwapCh
 	log_to_file(msg);
 }
 
+// MinHook executes dynamically allocated RWX trampolines; bypass CFG solely for the indirect
+// jump into those trampolines while keeping full Control Flow Guard on all other indirect calls.
+template <typename Fn, typename... Args>
+__declspec(noinline) __declspec(guard(nocf))
+static auto CallMinHookTrampoline(Fn fn, Args... args) -> decltype(fn(args...))
+{
+	return fn(args...);
+}
+
 long long COverlayContext_Present_hook_24h2(void* self, void* overlaySwapChain, unsigned int a3, rectVec* rectVec,
 	int a5, void* a6, bool a7)
 {
 	DwmHookCallScope inHook(g_hookCalls);   // first statement to return: shared/dwm_hook_unload.h
 	if (g_diagNoLutDraw) {
 		MarkContextCopiesStale(self);
-		return COverlayContext_Present_orig_24h2(self, overlaySwapChain, a3, rectVec, a5, a6, a7);
+		return CallMinHookTrampoline(COverlayContext_Present_orig_24h2, self, overlaySwapChain, a3, rectVec, a5, a6, a7);
 	}
 
 	// Check for shared memory updates (live tonemap param changes from host)
@@ -967,7 +975,7 @@ long long COverlayContext_Present_hook_24h2(void* self, void* overlaySwapChain, 
 		}
 
 		if (!rectVec || !rectVec->start || rectVec->end < rectVec->start) {
-			return COverlayContext_Present_orig_24h2(self, overlaySwapChain, a3, rectVec, a5, a6, a7);
+			return CallMinHookTrampoline(COverlayContext_Present_orig_24h2, self, overlaySwapChain, a3, rectVec, a5, a6, a7);
 		}
 
 		if (isWindows11_25h2)
@@ -977,7 +985,7 @@ long long COverlayContext_Present_hook_24h2(void* self, void* overlaySwapChain, 
 			ID3D11Texture2D* backBuffer = GetBackBuffer_25H2(overlaySwapChain);
 			if (backBuffer)
 			{
-				if (ApplyLUTDirect(self, backBuffer, rectVec->start, rectVec->end - rectVec->start))
+				if (ApplyLUTDirect(self, backBuffer, rectVec->start, (int)(rectVec->end - rectVec->start)))
 				{
 					SetLUTActive(self);
 					success = true;
@@ -1013,7 +1021,7 @@ long long COverlayContext_Present_hook_24h2(void* self, void* overlaySwapChain, 
 				LOG_ONLY_ONCE("Hardware protected - unsetting LUT active")
 				UnsetLUTActive(self);
 			}
-			else if (swapChain != NULL && ApplyLUT(self, swapChain, rectVec->start, rectVec->end - rectVec->start))
+			else if (swapChain != NULL && ApplyLUT(self, swapChain, rectVec->start, (int)(rectVec->end - rectVec->start)))
 			{
 				LOG_ONLY_ONCE("Setting LUTactive")
 				SetLUTActive(self);
@@ -1027,7 +1035,7 @@ long long COverlayContext_Present_hook_24h2(void* self, void* overlaySwapChain, 
 	}
 
 	NoteRenderInitFailed();   // a hook that cannot render tells the host, once (a bool read otherwise)
-	return COverlayContext_Present_orig_24h2(self, overlaySwapChain, a3, rectVec, a5, a6, a7);
+	return CallMinHookTrampoline(COverlayContext_Present_orig_24h2, self, overlaySwapChain, a3, rectVec, a5, a6, a7);
 }
 
 
@@ -1042,7 +1050,7 @@ long COverlayContext_Present_hook(void* self, void* overlaySwapChain, unsigned i
 		LOG_ONLY_ONCE("I am inside COverlayContext::Present hook inside the main if condition")
 
 		if (!rectVec || !rectVec->start || rectVec->end < rectVec->start) {
-			return COverlayContext_Present_orig(self, overlaySwapChain, a3, rectVec, a5, a6);
+			return CallMinHookTrampoline(COverlayContext_Present_orig, self, overlaySwapChain, a3, rectVec, a5, a6);
 		}
 
 		bool hwProtected = false;
@@ -1059,7 +1067,7 @@ long COverlayContext_Present_hook(void* self, void* overlaySwapChain, unsigned i
 			LOG_ONLY_ONCE("Hardware protected - unsetting LUT active")
 			UnsetLUTActive(self);
 		}
-		else if (swapChain != NULL && ApplyLUT(self, swapChain, rectVec->start, rectVec->end - rectVec->start))
+		else if (swapChain != NULL && ApplyLUT(self, swapChain, rectVec->start, (int)(rectVec->end - rectVec->start)))
 		{
 			LOG_ONLY_ONCE("Setting LUTactive")
 			SetLUTActive(self);
@@ -1072,7 +1080,7 @@ long COverlayContext_Present_hook(void* self, void* overlaySwapChain, unsigned i
 	}
 
 	NoteRenderInitFailed();   // a hook that cannot render tells the host, once (a bool read otherwise)
-	return COverlayContext_Present_orig(self, overlaySwapChain, a3, rectVec, a5, a6);
+	return CallMinHookTrampoline(COverlayContext_Present_orig, self, overlaySwapChain, a3, rectVec, a5, a6);
 }
 
 typedef bool (CWindowContext_IsCandidateDirectFlipCompatbile_t)(void*, void*, bool);
@@ -1101,7 +1109,7 @@ bool CWindowContext_IsCandidateDirectFlipCompatbile_hook(void* self, void* a2, b
 	{
 		return false;
 	}
-	return CWindowContext_IsCandidateDirectFlipCompatbile_orig(self, a2, a3);
+	return CallMinHookTrampoline(CWindowContext_IsCandidateDirectFlipCompatbile_orig, self, a2, a3);
 }
 
 typedef bool (CCompSwapChain_IsCandidateDirectFlipCompatbile_t)(void*, void*, bool);
@@ -1114,7 +1122,7 @@ bool CCompSwapChain_IsCandidateDirectFlipCompatbile_hook(void* self, void* a2, b
 	{
 		return false;
 	}
-	return CCompSwapChain_IsCandidateDirectFlipCompatbile_orig(self, a2, a3);
+	return CallMinHookTrampoline(CCompSwapChain_IsCandidateDirectFlipCompatbile_orig, self, a2, a3);
 }
 
 typedef bool (CCompVisual_IsCandidateForPromotion_t)(void*, void*, void*);
@@ -1127,7 +1135,7 @@ bool CCompVisual_IsCandidateForPromotion_hook(void* self, void* a2, void* a3)
 	{
 		return false;
 	}
-	return CCompVisual_IsCandidateForPromotion_orig(self, a2, a3);
+	return CallMinHookTrampoline(CCompVisual_IsCandidateForPromotion_orig, self, a2, a3);
 }
 
 typedef bool (CCompSwapChain_IsCandidateIndependentFlipCompatible_t)(void*);
@@ -1140,7 +1148,7 @@ bool CCompSwapChain_IsCandidateIndependentFlipCompatible_hook(void* self)
 	{
 		return false;
 	}
-	return CCompSwapChain_IsCandidateIndependentFlipCompatible_orig(self);
+	return CallMinHookTrampoline(CCompSwapChain_IsCandidateIndependentFlipCompatible_orig, self);
 }
 
 // 25H2 replacement hooks for removed CWindowContext/CCompVisual/CCompSwapChain DirectFlip functions
@@ -1154,7 +1162,7 @@ bool COverlayContext_IsDirectFlipSupportedOnTarget_hook(void* self, void* a2, vo
 	{
 		return false;
 	}
-	return COverlayContext_IsDirectFlipSupportedOnTarget_orig(self, a2, a3);
+	return CallMinHookTrampoline(COverlayContext_IsDirectFlipSupportedOnTarget_orig, self, a2, a3);
 }
 
 typedef bool (CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_t)(void*);
@@ -1167,7 +1175,7 @@ bool CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_hook(void* sel
 	{
 		return false;
 	}
-	return CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_orig(self);
+	return CallMinHookTrampoline(CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_orig, self);
 }
 
 typedef bool (COverlayContext_IsCandidateDirectFlipCompatbile_t)(void*, void*, void*, void*, int, unsigned int, bool,
@@ -1185,7 +1193,7 @@ bool COverlayContext_IsCandidateDirectFlipCompatbile_hook_24h2(void* self, void*
 	{
 		return false;
 	}
-	return COverlayContext_IsCandidateDirectFlipCompatbile_orig_24h2(self, a2, a3, a4, a5, a6);
+	return CallMinHookTrampoline(COverlayContext_IsCandidateDirectFlipCompatbile_orig_24h2, self, a2, a3, a4, a5, a6);
 }
 
 bool COverlayContext_IsCandidateDirectFlipCompatbile_hook(void* self, void* a2, void* a3, void* a4, int a5,
@@ -1196,7 +1204,7 @@ bool COverlayContext_IsCandidateDirectFlipCompatbile_hook(void* self, void* a2, 
 	{
 		return false;
 	}
-	return COverlayContext_IsCandidateDirectFlipCompatbile_orig(self, a2, a3, a4, a5, a6, a7, a8);
+	return CallMinHookTrampoline(COverlayContext_IsCandidateDirectFlipCompatbile_orig, self, a2, a3, a4, a5, a6, a7, a8);
 }
 
 typedef bool (COverlayContext_OverlaysEnabled_t)(void*);
@@ -1210,7 +1218,7 @@ bool COverlayContext_OverlaysEnabled_hook(void* self)
 	{
 		return false;
 	}
-	return COverlayContext_OverlaysEnabled_orig(self);
+	return CallMinHookTrampoline(COverlayContext_OverlaysEnabled_orig, self);
 }
 
 // The way out of dwm.exe (shared/dwm_hook_unload.h), on the unload thread, outside the loader lock: it can wait for

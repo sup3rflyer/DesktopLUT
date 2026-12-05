@@ -169,7 +169,7 @@ void main() {
 
 // The smoothing pass's draw-argument buffer (peakArgs above, u2): 16 bytes, raw, usable as DrawInstancedIndirect
 // arguments and as a copy source. Starts as "draw" (instance count 1): nothing reads it before the pass writes it.
-inline HRESULT CreatePeakArgsBuffer(ID3D11Device* device, ID3D11Buffer** buf, ID3D11UnorderedAccessView** uav) {
+inline HRESULT CreatePeakArgsBuffer(ID3D11Device* dev, ID3D11Buffer** buf, ID3D11UnorderedAccessView** uav) {
     const uint32_t init[4] = { 4u, 1u, 0u, 0u };
     D3D11_BUFFER_DESC bd = {};
     bd.ByteWidth = 16;
@@ -179,14 +179,14 @@ inline HRESULT CreatePeakArgsBuffer(ID3D11Device* device, ID3D11Buffer** buf, ID
     D3D11_SUBRESOURCE_DATA sd = {};
     sd.pSysMem = init;
     *buf = nullptr; *uav = nullptr;
-    HRESULT hr = device->CreateBuffer(&bd, &sd, buf);
+    HRESULT hr = dev->CreateBuffer(&bd, &sd, buf);
     if (SUCCEEDED(hr)) {
         D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
         ud.Format = DXGI_FORMAT_R32_TYPELESS;
         ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
         ud.Buffer.NumElements = 4;
         ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
-        hr = device->CreateUnorderedAccessView(*buf, &ud, uav);
+        hr = dev->CreateUnorderedAccessView(*buf, &ud, uav);
     }
     if (FAILED(hr)) {
         if (*uav) { (*uav)->Release(); *uav = nullptr; }
@@ -199,7 +199,7 @@ constexpr unsigned PEAK_ARGS_MOVED_OFFSET = 4;
 
 // 1x1 R32_UINT raw-max texture + UAV, cleared to zero (the smoothing pass reads, then resets it).
 // On failure nothing is left allocated.
-inline HRESULT CreatePeakRawTexture(ID3D11Device* device, ID3D11DeviceContext* dc,
+inline HRESULT CreatePeakRawTexture(ID3D11Device* dev, ID3D11DeviceContext* dc,
                                     ID3D11Texture2D** tex, ID3D11UnorderedAccessView** uav) {
     D3D11_TEXTURE2D_DESC desc = {};
     desc.Width = 1;
@@ -212,8 +212,8 @@ inline HRESULT CreatePeakRawTexture(ID3D11Device* device, ID3D11DeviceContext* d
     desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
     *tex = nullptr;
     *uav = nullptr;
-    HRESULT hr = device->CreateTexture2D(&desc, nullptr, tex);
-    if (SUCCEEDED(hr)) hr = device->CreateUnorderedAccessView(*tex, nullptr, uav);
+    HRESULT hr = dev->CreateTexture2D(&desc, nullptr, tex);
+    if (SUCCEEDED(hr)) hr = dev->CreateUnorderedAccessView(*tex, nullptr, uav);
     if (FAILED(hr)) {
         if (*uav) { (*uav)->Release(); *uav = nullptr; }
         if (*tex) { (*tex)->Release(); *tex = nullptr; }

@@ -69,6 +69,7 @@
       <LanguageStandard>stdcpp20</LanguageStandard>
       <PreprocessorDefinitions>_DEBUG;_CONSOLE;IMGUI_DISABLE_OBSOLETE_FUNCTIONS;IMGUI_IMPL_WIN32_DISABLE_GAMEPAD;IMGUI_DISABLE_DEMO_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalOptions>/await:strict %(AdditionalOptions)</AdditionalOptions>
+      <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
       <AdditionalIncludeDirectories>$(SolutionDir)src;$(SolutionDir)tests;$(SolutionDir)shared;$(SolutionDir)third_party\imgui;$(SolutionDir)third_party\imgui\backends;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
@@ -241,7 +242,6 @@
            DLUT_PERF_*). In this exe only: its GetMonitorPositionFromContext gets a name of its own (test_lut_canonical.cpp
            has the stub hook_lut.cpp links to) and the FALD dump-trigger probe is a no-op (it reads %SYSTEMROOT%\Temp; a
            test never touches that folder). What dllmain.cpp gives it in the DLL, test_perf.cpp defines. -->
-      <SDLCheck>false</SDLCheck>
       <PreprocessorDefinitions>DLUT_HOOK_TESTING;FaldShadersReady=HookFaldShadersReady;GetMonitorPositionFromContext=HookRender_GetMonitorPositionFromContext;FaldPollDumpRequest=PerfStub_FaldPollDumpRequest;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <ClCompile Include="tests\test_perf.cpp">

@@ -145,7 +145,7 @@ bool EnumerateDisplaysForMaxTml(std::vector<DisplayInfo>& displays) {
     return true;
 }
 
-float GetDisplayMaxTml(const DisplayInfo& display) {
+float GetDisplayMaxTml(const DisplayInfo& /*display*/) {
     // The official API doesn't expose max luminance in a documented way
     // Return 0 to indicate unknown
     return 0.0f;

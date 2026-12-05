@@ -44,7 +44,7 @@ static PFN_ColorProfileGetDisplayList g_pfnGetDisplayList = nullptr;
 static std::once_flag g_mscmsOnce;
 
 static void DoMscmsLoad() {
-    g_hMscms = LoadLibraryW(L"Mscms.dll");
+    g_hMscms = LoadLibraryExW(L"Mscms.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!g_hMscms) {
         std::cerr << "MHC2: Failed to load Mscms.dll" << std::endl;
         return;

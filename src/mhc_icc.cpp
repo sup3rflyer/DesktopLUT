@@ -143,18 +143,6 @@ static void WriteSf32Tag(std::vector<uint8_t>& buf, const float mat[9]) {
     }
 }
 
-// Write text tag (for MSCA validation metadata)
-static void WriteTextTag(std::vector<uint8_t>& buf, const char* text) {
-    AppendBE32(buf, MakeSig("text"));   // type signature
-    AppendBE32(buf, 0);                 // reserved
-    size_t len = strlen(text);
-    for (size_t i = 0; i < len; i++) {
-        buf.push_back((uint8_t)text[i]);
-    }
-    buf.push_back(0);  // null terminator
-    PadTo4(buf);
-}
-
 // ============================================================================
 // SECTION: MHC2 Tag Writer
 // ============================================================================
@@ -165,8 +153,6 @@ static void WriteTextTag(std::vector<uint8_t>& buf, const char* text) {
 static void WriteMHC2Tag(std::vector<uint8_t>& buf, const float matrix[12],
                           const float* lutR, const float* lutG, const float* lutB,
                           int lutSize, bool isHDR, float peakNits = 80.0f) {
-    size_t tagStart = buf.size();
-
     // MHC2 header (36 bytes = 9 x uint32)
     AppendBE32(buf, MakeSig("MHC2"));   // type signature
     AppendBE32(buf, 0);                 // reserved

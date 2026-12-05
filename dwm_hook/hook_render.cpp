@@ -669,8 +669,8 @@ void MarkContextCopiesStale(void* context)
 // whose instance count the GPU decides (DrawInstancedIndirect: 4 vertices of the strip).
 static void SetRectangleTex(struct tagRECT* rect, float texW, float texH)
 {
-	float width = backBufferDesc.Width;
-	float height = backBufferDesc.Height;
+	float width = (float)backBufferDesc.Width;
+	float height = (float)backBufferDesc.Height;
 
 	float screenLeft = rect->left / width;
 	float screenTop = rect->top / height;
@@ -1447,7 +1447,7 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 		}
 
 		EXECUTE_WITH_LOG(device->CreateRenderTargetView((ID3D11Resource*)backBuffer, NULL, &renderTargetView))
-		const D3D11_VIEWPORT d3d11_viewport(0, 0, backBufferDesc.Width, backBufferDesc.Height, 0.0f, 1.0f);
+		const D3D11_VIEWPORT d3d11_viewport(0.0f, 0.0f, (float)backBufferDesc.Width, (float)backBufferDesc.Height, 0.0f, 1.0f);
 		deviceContext->RSSetViewports(1, &d3d11_viewport);
 
 		// With FALD on, the LUT/tonemap pass renders into the layer's intermediate instead and the

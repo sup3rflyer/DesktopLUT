@@ -346,15 +346,15 @@ void Stepper(const dlc::LiveState& st, const Look& look) {
         float x = a.x;
         for (size_t i = 0; i < n; i++) {
             const dlc::LiveStep& s = st.steps[i];
-            const bool cur = s.status == dlc::StepStatus::Current;
+            const bool isCur = s.status == dlc::StepStatus::Current;
             const bool done = s.status == dlc::StepStatus::Done;
             const ImVec2 na(Snap(x), Snap(cy - Px(11))), nb(Snap(x + widths[i]), Snap(cy + Px(11)));
             // The current stage: a highlight, not a control (Light: flat like a list selection, no bevel).
-            if (cur)
+            if (isCur)
                 dl->AddRectFilled(na, nb, Col(look.light == Light::Fault ? pal::Alarm : pal::Strong), Snap(Px(Shape().controlRounding)));
-            const ImU32 ink = cur ? (look.light == Light::Fault ? pal::Ground : pal::StrongInk) : (done ? pal::InkDim : pal::InkFaint);
+            const ImU32 ink = isCur ? (look.light == Light::Fault ? pal::Ground : pal::StrongInk) : (done ? pal::InkDim : pal::InkFaint);
             float lx = na.x + pad;
-            DrawLight(dl, ImVec2(lx + d * 0.5f, cy), done || cur ? Light::Configured : Light::Off, d, cur ? ink : 0);
+            DrawLight(dl, ImVec2(lx + d * 0.5f, cy), done || isCur ? Light::Configured : Light::Off, d, isCur ? ink : 0);
             lx += d + Px(6);
             if (!shown[i].empty()) TextAt(Font::Label, kSizeLabel, ink, lx, cy, shown[i].c_str());
             if (shown[i] != labels[i] && ImGui::IsMouseHoveringRect(na, nb) && ImGui::IsWindowHovered()) ImGui::SetTooltip("%s", labels[i].c_str());

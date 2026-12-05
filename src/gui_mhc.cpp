@@ -559,7 +559,7 @@ uint8_t ComputeMhcPermutation(const MHCSettings& mhc, bool isHDR) {
 }
 
 // Delete all cached permutation profiles from disk (except the active one if keepActive=true)
-static void ClearPermCache(MHCSettings& mhc, int monitorIndex, bool isHDR, bool keepActive) {
+static void ClearPermCache(MHCSettings& mhc, int /*monitorIndex*/, bool /*isHDR*/, bool keepActive) {
     wchar_t sysDir[MAX_PATH];
     GetSystemDirectory(sysDir, MAX_PATH);
     std::wstring colorDir = std::wstring(sysDir) + L"\\spool\\drivers\\color\\";

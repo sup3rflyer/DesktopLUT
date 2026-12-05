@@ -611,7 +611,7 @@ const char* InspectorTitle(StageId id) {
     }
 }
 
-void InspectLut(const Snapshot& snap, const DisplayRow& r, const Stage& st, bool hdr) {
+void InspectLut(const Snapshot& snap, const DisplayRow& r, const Stage& /*st*/, bool hdr) {
     const std::wstring& path = hdr ? r.settings.hdrPath : r.settings.sdrPath;
 
     RowCtx row = BeginRow("CUBE");
@@ -645,7 +645,7 @@ void InspectLut(const Snapshot& snap, const DisplayRow& r, const Stage& st, bool
     }
 }
 
-void InspectToneMap(const DisplayRow& r, const Stage& st) {
+void InspectToneMap(const DisplayRow& r, const Stage& /*st*/) {
     const TonemapSettings& tm = r.settings.hdrColorCorrection.tonemap;
     auto post = [&r](TonemapSettings t) { PostTo(r, [t](int mon) { act::SetTonemap(mon, t); }); };
 
@@ -765,7 +765,7 @@ void FieldLabel(RowCtx& row, const char* label) {
     RowPlace(row);
 }
 
-void InspectFald(const DisplayRow& r, const Stage& st, bool hdr, ViewState& vs) {
+void InspectFald(const DisplayRow& r, const Stage& /*st*/, bool hdr, ViewState& vs) {
     const FaldSettings& f = hdr ? r.settings.hdrColorCorrection.fald : r.settings.sdrColorCorrection.fald;
     const bool hasFile = !f.paramsPath.empty();
 
@@ -911,14 +911,14 @@ void InspectFald(const DisplayRow& r, const Stage& st, bool hdr, ViewState& vs) 
     if (view != 0) PanelNote(kFaldViews[view].label, pal::Alarm, "A FALD view replaces the picture outside DesktopLUT's windows. Esc ends it.");
 }
 
-void InspectShaderTweak(const DisplayRow& r, const Stage& st, bool hdr) {
+void InspectShaderTweak(const DisplayRow& r, const Stage& /*st*/, bool hdr) {
     const ColorCorrectionSettings& cc = hdr ? r.settings.hdrColorCorrection : r.settings.sdrColorCorrection;
     RowCtx row = BeginRow("PRIMARIES"); RowText(row, OnOffText(cc.primariesEnabled)); EndRow(row);
     row = BeginRow("GRAYSCALE"); RowText(row, OnOffText(cc.grayscale.enabled)); EndRow(row);
     row = BeginRow("GAMMA 2.4"); RowText(row, OnOffText(cc.grayscale.use24Gamma)); EndRow(row);
 }
 
-void InspectPrimaries(const DisplayRow& r, const Stage& st, bool hdr, ViewState& vs) {
+void InspectPrimaries(const DisplayRow& r, const Stage& /*st*/, bool hdr, ViewState& vs) {
     const MHCSettings& mhc = hdr ? r.settings.hdrMHC : r.settings.sdrMHC;
     const bool installed = !mhc.profileName.empty();
 
@@ -1037,7 +1037,7 @@ std::string RefreshTrimTip(const RefreshTrimStatus& t) {
     return tip;
 }
 
-void InspectGrayscale(const DisplayRow& r, const Stage& st, bool hdr, ViewState& vs) {
+void InspectGrayscale(const DisplayRow& r, const Stage& /*st*/, bool hdr, ViewState& vs) {
     const MHCSettings& mhc = hdr ? r.settings.hdrMHC : r.settings.sdrMHC;
     const GrayscaleSettings& gs = mhc.correctionGrayscale;
 
