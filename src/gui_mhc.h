@@ -55,6 +55,9 @@ void ComputeMhcMetadata(MHCSettings& mhc, bool isHDR);
 // flag (MHCGrayscale24). Independent of the fine-tune curve being on. Read for the SDR profile only.
 bool MhcSdrGamma24(const MHCSettings& mhc);
 
+// True when this MHCSettings carries any 1D LUT / gamma / grayscale stage that suppresses shader grayscale equivalents.
+bool MhcHasGrayscale(const MHCSettings& mhc, bool isHDR);
+
 // MHC2ProfileParams for an MHCSettings (every correction it has on), shared by Generate / Regenerate and the
 // permutation variants. Exposed for testing.
 // False = the imported source file is set but unreadable (callers keep the installed profile).

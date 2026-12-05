@@ -807,13 +807,23 @@ bool ParseEDIDChromaticity(const BYTE* edid, size_t edidSize, MonitorPrimaries& 
     return true;
 }
 
+static std::wstring ToLowerW(std::wstring s) {
+    std::transform(s.begin(), s.end(), s.begin(), ::towlower);
+    return s;
+}
+
+static size_t FindDisplayPrefixCaseInsensitive(const std::wstring& devicePath) {
+    const std::wstring lower = ToLowerW(devicePath);
+    return lower.find(L"display#");
+}
+
 // Extract the device instance ID from a monitor device path
 // Device path format: \\?\DISPLAY#<HardwareID>#<InstanceID>#{GUID}
 // Example: \\?\DISPLAY#DELA1EE#5&2a3b4c5d&0&UID12345#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}
 // We extract "DELA1EE" (the hardware ID / EDID manufacturer+product code)
 std::wstring ExtractHardwareIdFromPath(const std::wstring& devicePath) {
-    // Find "DISPLAY#" and extract the next segment
-    size_t displayPos = devicePath.find(L"DISPLAY#");
+    // Find "DISPLAY#" (case-insensitive) and extract the next segment
+    size_t displayPos = FindDisplayPrefixCaseInsensitive(devicePath);
     if (displayPos == std::wstring::npos) {
         return L"";
     }
@@ -827,14 +837,9 @@ std::wstring ExtractHardwareIdFromPath(const std::wstring& devicePath) {
     return devicePath.substr(startPos, endPos - startPos);
 }
 
-static std::wstring ToLowerW(std::wstring s) {
-    std::transform(s.begin(), s.end(), s.begin(), ::towlower);
-    return s;
-}
-
 std::wstring DeviceInstanceIdFromPath(const std::wstring& devicePath) {
     // \\?\DISPLAY#GSM84CD#5&14ca04b&2&UID4352#{e6f07b5f-...}  ->  DISPLAY\GSM84CD\5&14ca04b&2&UID4352
-    size_t displayPos = devicePath.find(L"DISPLAY#");
+    size_t displayPos = FindDisplayPrefixCaseInsensitive(devicePath);
     if (displayPos == std::wstring::npos) return L"";
     size_t hwStart = displayPos + 8;
     size_t hwEnd = devicePath.find(L'#', hwStart);

@@ -5,6 +5,27 @@
 #include "globals.h"
 
 static HFONT g_osdFont = nullptr;
+static UINT g_osdFontDpi = 0;
+
+static UINT OsdDpiForMonitor(HMONITOR hMon, HWND hwnd) {
+    // Use GetDpiForWindow after positioning, or GetDpiForMonitor if available via shcore;
+    // since the OSD window is PerMonitorV2, moving it onto the target monitor updates GetDpiForWindow.
+    (void)hMon;
+    UINT dpi = hwnd ? GetDpiForWindow(hwnd) : 0;
+    return dpi ? dpi : 96;
+}
+
+static void EnsureOsdFont(UINT dpi) {
+    if (g_osdFont && g_osdFontDpi == dpi) return;
+    if (g_osdFont) {
+        DeleteObject(g_osdFont);
+        g_osdFont = nullptr;
+    }
+    g_osdFont = CreateFont(MulDiv(24, (int)dpi, 96), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    g_osdFontDpi = dpi;
+}
 
 LRESULT CALLBACK OSDWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
@@ -51,30 +72,42 @@ LRESULT CALLBACK OSDWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 void ShowOSD(const wchar_t* text) {
     if (!g_osdHwnd || !g_gui.hwndMain) return;
 
+    // Pick the active monitor (foreground window's monitor, falling back to primary)
+    HWND fg = GetForegroundWindow();
+    HMONITOR hMon = fg ? MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY)
+                       : MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi = { sizeof(mi) };
+    RECT work = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    if (hMon && GetMonitorInfoW(hMon, &mi)) work = mi.rcWork;
+
+    // Move onto target monitor (without showing) so GetDpiForWindow reflects its DPI
+    SetWindowPos(g_osdHwnd, nullptr, work.left, work.top, 0, 0,
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    const UINT dpi = OsdDpiForMonitor(hMon, g_osdHwnd);
+    EnsureOsdFont(dpi);
+
     // Update text
     SetWindowText(g_osdHwnd, text);
 
     // Calculate size based on text
     HDC hdc = GetDC(g_osdHwnd);
     HFONT oldFont = (HFONT)SelectObject(hdc, g_osdFont);
-    SIZE textSize;
+    SIZE textSize = {};
     GetTextExtentPoint32(hdc, text, (int)wcslen(text), &textSize);
     SelectObject(hdc, oldFont);
     ReleaseDC(g_osdHwnd, hdc);
 
-    int padding = 20;
+    int padding = MulDiv(20, (int)dpi, 96);
     int width = textSize.cx + padding * 2;
     int height = textSize.cy + padding;
 
-    // Position in bottom-right corner of primary monitor (above taskbar)
-    int marginX = 40;
-    int marginY = 80;  // Extra margin to clear taskbar
-    int screenW = GetSystemMetrics(SM_CXSCREEN);
-    int screenH = GetSystemMetrics(SM_CYSCREEN);
-    int x = screenW - width - marginX;
-    int y = screenH - height - marginY;
+    // Position in bottom-right corner of the active monitor's work area (clears taskbar on any edge)
+    int marginX = MulDiv(40, (int)dpi, 96);
+    int marginY = MulDiv(40, (int)dpi, 96);
+    int x = work.right - width - marginX;
+    int y = work.bottom - height - marginY;
 
-    SetWindowPos(g_osdHwnd, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW);
+    SetWindowPos(g_osdHwnd, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW | SWP_NOACTIVATE);
     InvalidateRect(g_osdHwnd, nullptr, TRUE);
 
     // Timer on GUI window — always valid, always on the GUI thread
@@ -126,8 +159,9 @@ bool CreateOSDWindow(HINSTANCE hInstance) {
 
     if (!g_osdHwnd) return false;
 
-    // Set window opacity (slightly transparent background)
+    // Set window opacity (slightly transparent background) and exclude from Desktop Duplication capture
     SetLayeredWindowAttributes(g_osdHwnd, 0, 230, LWA_ALPHA);
+    SetWindowDisplayAffinity(g_osdHwnd, WDA_EXCLUDEFROMCAPTURE);
 
     return true;
 }
@@ -136,5 +170,6 @@ void DestroyOSDFont() {
     if (g_osdFont) {
         DeleteObject(g_osdFont);
         g_osdFont = nullptr;
+        g_osdFontDpi = 0;
     }
 }

@@ -286,11 +286,8 @@ void ProcessingThreadFunc(std::vector<MonitorLUTConfig> configs, unsigned render
                 const auto& ms = g_gui.monitorSettings[config.monitorIndex];
                 bool sdrActive = ms.sdrMHC.enabled && !ms.sdrMHC.profileName.empty();
                 bool hdrActive = ms.hdrMHC.enabled && !ms.hdrMHC.profileName.empty();
-                bool sdrHasGs = ms.sdrMHC.baseGrayscale.enabled || ms.sdrMHC.correctionGrayscale.enabled ||
-                                ms.sdrMHC.hasPerChannelTRC || !ms.sdrMHC.sourceFilePath.empty();
-                bool hdrHasGs = ms.hdrMHC.baseGrayscale.enabled || ms.hdrMHC.correctionGrayscale.enabled ||
-                                ms.hdrMHC.hasPerChannelTRC || !ms.hdrMHC.sourceFilePath.empty() ||
-                                ms.hdrMHC.desktopGammaEnabled;
+                bool sdrHasGs = MhcHasGrayscale(ms.sdrMHC, false);
+                bool hdrHasGs = MhcHasGrayscale(ms.hdrMHC, true);
                 ctx.sdrMhcPrimariesActive = sdrActive && ms.sdrMHC.primariesEnabled;
                 ctx.sdrMhcGrayscaleActive = sdrActive && sdrHasGs;
                 ctx.hdrMhcPrimariesActive = hdrActive && ms.hdrMHC.primariesEnabled;
@@ -413,6 +410,7 @@ void ProcessingThreadFunc(std::vector<MonitorLUTConfig> configs, unsigned render
 
     if (g_monitors.empty()) {
         SetStatus(L"No monitors initialized");
+        CleanupFramePacer(&framePacer);
         ReleaseSharedD3DResources();  // Clean up D3D resources on early exit
         CoUninitialize();
         PostMessage(g_gui.hwndMain, WM_PROCESSING_EXITED, 0, 0);
@@ -601,14 +599,9 @@ bool HasActiveShaderCorrections() {
     std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
     for (const auto& ms : g_gui.monitorSettings) {
         bool sdrMhcP = ms.sdrMHC.enabled && ms.sdrMHC.primariesEnabled;
-        bool sdrMhcG = ms.sdrMHC.enabled && (ms.sdrMHC.baseGrayscale.enabled ||
-                       ms.sdrMHC.correctionGrayscale.enabled ||
-                       !ms.sdrMHC.sourceFilePath.empty() || ms.sdrMHC.hasPerChannelTRC);
+        bool sdrMhcG = ms.sdrMHC.enabled && MhcHasGrayscale(ms.sdrMHC, false);
         bool hdrMhcP = ms.hdrMHC.enabled && ms.hdrMHC.primariesEnabled;
-        bool hdrMhcG = ms.hdrMHC.enabled && (ms.hdrMHC.baseGrayscale.enabled ||
-                       ms.hdrMHC.correctionGrayscale.enabled ||
-                       !ms.hdrMHC.sourceFilePath.empty() || ms.hdrMHC.hasPerChannelTRC ||
-                       ms.hdrMHC.desktopGammaEnabled);
+        bool hdrMhcG = ms.hdrMHC.enabled && MhcHasGrayscale(ms.hdrMHC, true);
 
         // SDR: corrections not baked into MHC (DG is HDR-only, skip for SDR)
         const auto& sdr = ms.sdrColorCorrection;
@@ -636,14 +629,9 @@ bool EvalNonAnalysisShaderCorrections() {
     std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
     for (const auto& ms : g_gui.monitorSettings) {
         bool sdrMhcP = ms.sdrMHC.enabled && ms.sdrMHC.primariesEnabled;
-        bool sdrMhcG = ms.sdrMHC.enabled && (ms.sdrMHC.baseGrayscale.enabled ||
-                       ms.sdrMHC.correctionGrayscale.enabled ||
-                       !ms.sdrMHC.sourceFilePath.empty() || ms.sdrMHC.hasPerChannelTRC);
+        bool sdrMhcG = ms.sdrMHC.enabled && MhcHasGrayscale(ms.sdrMHC, false);
         bool hdrMhcP = ms.hdrMHC.enabled && ms.hdrMHC.primariesEnabled;
-        bool hdrMhcG = ms.hdrMHC.enabled && (ms.hdrMHC.baseGrayscale.enabled ||
-                       ms.hdrMHC.correctionGrayscale.enabled ||
-                       !ms.hdrMHC.sourceFilePath.empty() || ms.hdrMHC.hasPerChannelTRC ||
-                       ms.hdrMHC.desktopGammaEnabled);
+        bool hdrMhcG = ms.hdrMHC.enabled && MhcHasGrayscale(ms.hdrMHC, true);
 
         const auto& sdr = ms.sdrColorCorrection;
         if (sdr.primariesEnabled && !sdrMhcP) return true;
@@ -990,6 +978,31 @@ void AnalysisOnlyThreadFunc(unsigned generation) {
 
         if (SUCCEEDED(hr)) {
             consecutiveErrors = 0;
+
+            // Skip cursor-only updates (no desktop pixels changed): do not dispatch analysis
+            // compute or corrupt frame-timing FPS with pointer moves.
+            if (frameInfo.LastPresentTime.QuadPart == 0 && frameInfo.AccumulatedFrames == 0) {
+                resource->Release();
+                mon.duplication->ReleaseFrame();
+                g_lastSuccessfulFrame = std::chrono::steady_clock::now();
+                UpdateAnalysisDisplay(&mon);
+                continue;
+            }
+
+            // Sync live tonemap settings for the TM indicator if any pending color correction arrived
+            if (g_hasPendingColorCorrections.load(std::memory_order_acquire)) {
+                std::vector<PendingColorCorrection> localUpdates;
+                {
+                    std::lock_guard<std::mutex> lock(g_colorCorrectionMutex);
+                    localUpdates.swap(g_pendingColorCorrections);
+                    g_hasPendingColorCorrections.store(false, std::memory_order_release);
+                }
+                for (const auto& update : localUpdates) {
+                    if (update.monitorIndex == 0 && update.isHDR) {
+                        mon.hdrColorCorrection = update.data;
+                    }
+                }
+            }
 
             // Get texture from acquired frame
             ID3D11Texture2D* frameTexture = nullptr;
@@ -1741,12 +1754,17 @@ void UpdateColorCorrectionLive(int monitorIndex, bool isHDR, bool ictcpMode) {
 }
 
 bool SettingsChanged() {
-    // Only check settings that require a full restart (LUT paths).
+    // Only check settings that require a full restart (LUT paths; and LUT bypass in overlay mode,
+    // where bypassed cubes are not loaded — hook mode stages bypassed cubes and toggles them live).
     // Color corrections (primaries, grayscale, tonemapping, white point) are
     // live-updated via the pending queue and don't need a restart.
     // Compared per DISPLAY (settings slot), not per index or by count: a display arriving or
     // leaving is not by itself a change, but a newly attached display with a configured LUT is
     // (the running pipeline was built without it).
+    const bool overlayMode = !g_dwmHookMode.load();
+    auto effPath = [&](const MonitorSettings& s, bool hdr) -> const std::wstring& {
+        return overlayMode ? LiveLutPath(s, hdr) : (hdr ? s.hdrPath : s.sdrPath);
+    };
     std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
     for (size_t i = 0; i < g_gui.monitorSettings.size(); i++) {
         const MonitorSettings& ms = g_gui.monitorSettings[i];
@@ -1759,10 +1777,10 @@ bool SettingsChanged() {
             active = &g_gui.activeSettings[i];   // unidentified both times: same index
         }
         if (!active) {
-            if (!ms.sdrPath.empty() || !ms.hdrPath.empty()) return true;
+            if (!effPath(ms, false).empty() || !effPath(ms, true).empty()) return true;
             continue;
         }
-        if (ms.sdrPath != active->sdrPath || ms.hdrPath != active->hdrPath) {
+        if (effPath(ms, false) != effPath(*active, false) || effPath(ms, true) != effPath(*active, true)) {
             return true;
         }
     }

@@ -426,7 +426,7 @@ bool FramePacerSyncToVBlank(FramePacer* fp, HANDLE wakeEvent) {
         // Note: if wake event fired, vblankWakeQpc will be slightly off-VBlank, but
         // re-waiting for the next VBlank halves frame rate (was causing 30fps at 60Hz).
 
-        if (g_displayOff.load(std::memory_order_relaxed)) {
+        if (g_displayOff.load(std::memory_order_relaxed) || g_sessionLocked.load(std::memory_order_relaxed)) {
             Sleep(100);
             g_lastSuccessfulFrame = std::chrono::steady_clock::now();
             return false;
@@ -444,7 +444,7 @@ bool FramePacerSyncToVBlank(FramePacer* fp, HANDLE wakeEvent) {
         if (FAILED(DwmFlush())) { Sleep(1); }
         ClearCompClockOccluded();   // no clock here: a fallback from A must not leave it set
 
-        if (g_displayOff.load(std::memory_order_relaxed)) {
+        if (g_displayOff.load(std::memory_order_relaxed) || g_sessionLocked.load(std::memory_order_relaxed)) {
             Sleep(100);
             g_lastSuccessfulFrame = std::chrono::steady_clock::now();
             return false;
@@ -479,7 +479,7 @@ bool FramePacerSyncToVBlank(FramePacer* fp, HANDLE wakeEvent) {
             ClearCompClockOccluded();
         }
 
-        if (g_displayOff.load(std::memory_order_relaxed)) {
+        if (g_displayOff.load(std::memory_order_relaxed) || g_sessionLocked.load(std::memory_order_relaxed)) {
             Sleep(100);
             g_lastSuccessfulFrame = std::chrono::steady_clock::now();
             return false;
@@ -511,9 +511,9 @@ void FramePacerWaitForDDReady(FramePacer* fp) {
             targetQpc = fp->vblankWakeQpc + maxWait;
         }
 
-        if (g_framePacerSpinWait.load()) {
-            HybridWaitUntil(fp, targetQpc);
-        }
+        // HybridWaitUntil handles both SpinWait=On (coarse sleep + spin) and SpinWait=Off
+        // (high-res waitable timer without spinning).
+        HybridWaitUntil(fp, targetQpc);
 
         LARGE_INTEGER afterWait;
         QueryPerformanceCounter(&afterWait);
@@ -539,9 +539,14 @@ void FramePacerWaitForDDReady(FramePacer* fp) {
         int64_t offsetTicks = MsToQpc(activeOffset, fp->qpcFrequency);
         int64_t targetQpc = recentVBlank + offsetTicks;
 
+        int64_t maxWait = MsToQpc(fp->safetyValveMs, fp->qpcFrequency);
+        if (targetQpc - fp->vblankWakeQpc > maxWait) {
+            targetQpc = fp->vblankWakeQpc + maxWait;
+        }
+
         if (fp->vblankWakeQpc >= targetQpc) {
-            // Already past predicted DD-ready — good, less spin needed
-        } else if (g_framePacerSpinWait.load()) {
+            // Already past predicted DD-ready — good, less wait needed
+        } else {
             HybridWaitUntil(fp, targetQpc);
         }
 
@@ -651,9 +656,10 @@ void FramePacerRecordAcquisition(FramePacer* fp, int64_t preAcquireQpc, bool was
 
         // If we get many consecutive outliers, the baseline has genuinely shifted
         if (fp->consecutiveOutliers > 20) {
+            const float clampedOffset = (std::min)((std::max)((float)measuredOffsetMs, 1.0f), fp->offsetClampMaxMs);
             fp->offsetSampleCount = 0;
-            fp->compositionOffsetMs = (float)measuredOffsetMs;
-            fp->shadowEmaOffset = (float)measuredOffsetMs;
+            fp->compositionOffsetMs = clampedOffset;
+            fp->shadowEmaOffset = clampedOffset;
             fp->consecutiveOutliers = 0;
             fp->varianceEma = 0.5f;
             fp->rollingMinCount = 0;
@@ -878,10 +884,13 @@ void ResetFramePacerState(FramePacer* fp, const char* reason) {
     fp->offsetSampleCount = 0;
     fp->stableFrameCount = 0;
     fp->rollingMinCount = 0;
+    fp->rollingMinIndex = 0;
     fp->biasAboveMinCount = 0;
     fp->consecutiveAcquireTimeouts = 0;
     fp->consecutiveOutliers = 0;
     fp->consecutiveBlockingFallbacks = 0;
+    fp->lastCompletedFrameId = 0;
+    fp->dcompFrameDropThisCycle = false;
     if (fp->cadenceLockState == CadenceLockState::Locked) {
         fp->cadenceLockState = CadenceLockState::Unlocked;
         fp->compositionOffsetMs = fp->shadowEmaOffset;

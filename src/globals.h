@@ -219,11 +219,12 @@ extern AtomicTimePoint g_lastSuccessfulFrame;
 // Display Power State
 // ============================================================================
 
-extern std::atomic<bool> g_displayOff;  // Display is off - skip recovery attempts, wait for wake signal
+extern std::atomic<bool> g_displayOff;    // Display power is off (GUID_CONSOLE_DISPLAY_STATE)
+extern std::atomic<bool> g_sessionLocked; // Interactive session is locked/disconnected (WM_WTSSESSION_CHANGE)
 // The compositor clock reports OCCLUDED (secure desktop: UAC / Ctrl+Alt+Del). Written ONLY by the frame
-// pacer, which clears it on the first clock wait that is not occluded. Kept apart from g_displayOff, whose
-// setters are power/session events with their own clearing events: the pacer used to set g_displayOff, and
-// nothing ever cleared that, so the overlay stayed paused until the next power/session event (T2.19).
+// pacer, which clears it on the first clock wait that is not occluded. Kept apart from g_displayOff and
+// g_sessionLocked, whose setters are power/session events with their own clearing events: the pacer used to
+// set g_displayOff, and nothing ever cleared that, so the overlay stayed paused until the next event (T2.19).
 extern std::atomic<bool> g_compClockOccluded;
 // Incremented once per overlay render-loop iteration (ProcessingThreadFunc). The GUI thread's render-health
 // tick (gui.cpp) watches it: the in-thread watchdog cannot see its own thread hang (T2.20).
@@ -234,7 +235,9 @@ extern std::atomic<bool> g_renderLoopStarted;
 // Rendering is pointless right now (display off/asleep/locked, or the compositor clock is occluded):
 // recovery attempts and the render-loop watchdog stand down.
 inline bool DisplayOffOrOccluded() {
-    return g_displayOff.load(std::memory_order_relaxed) || g_compClockOccluded.load(std::memory_order_relaxed);
+    return g_displayOff.load(std::memory_order_relaxed)
+        || g_sessionLocked.load(std::memory_order_relaxed)
+        || g_compClockOccluded.load(std::memory_order_relaxed);
 }
 
 // ============================================================================

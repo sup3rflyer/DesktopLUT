@@ -2333,15 +2333,29 @@ bool ApplyLUTDirect(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct t
 					}
 
 					if (bpcVaries) {
-						bestIdx = 0;
+						unsigned int targetBpc = g_monitorHdrStates[matchIndices[0]].bpc;
 						for (int i = 1; i < numMatches; i++) {
-							if (isFP16) {
-								if (g_monitorHdrStates[matchIndices[i]].bpc > g_monitorHdrStates[matchIndices[bestIdx]].bpc)
-									bestIdx = i;
-							} else {
-								if (g_monitorHdrStates[matchIndices[i]].bpc < g_monitorHdrStates[matchIndices[bestIdx]].bpc)
-									bestIdx = i;
+							unsigned int b = g_monitorHdrStates[matchIndices[i]].bpc;
+							if (isFP16 ? (b > targetBpc) : (b < targetBpc)) targetBpc = b;
+						}
+						// Narrow matchIndices to monitors sharing targetBpc. Only resolve uniquely by BPC
+						// if exactly ONE monitor has that BPC; when 2+ monitors share it (e.g. 2x 10-bpc +
+						// 1x 8-bpc at the same resolution), fall through to twin routing (pins / order / beacon).
+						int filtered[8];
+						int nFiltered = 0;
+						for (int i = 0; i < numMatches; i++) {
+							if (g_monitorHdrStates[matchIndices[i]].bpc == targetBpc) {
+								filtered[nFiltered++] = matchIndices[i];
 							}
+						}
+						if (nFiltered == 1) {
+							for (int i = 0; i < numMatches; i++) {
+								if (matchIndices[i] == filtered[0]) { bestIdx = i; break; }
+							}
+						} else if (nFiltered > 1) {
+							for (int i = 0; i < nFiltered; i++) matchIndices[i] = filtered[i];
+							numMatches = nFiltered;
+							bpcVaries = false;
 						}
 					}
 

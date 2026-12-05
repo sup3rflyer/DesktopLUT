@@ -173,6 +173,11 @@ done:
 }
 
 bool ReinitDesktopDuplication(MonitorContext* ctx) {
+    if (ctx->captureSRV) {
+        ctx->captureSRV->Release();
+        ctx->captureSRV = nullptr;
+    }
+    ctx->lastCaptureTexture = nullptr;
     if (ctx->duplication) {
         ctx->duplication->Release();
         ctx->duplication = nullptr;
@@ -209,7 +214,13 @@ bool ReinitDesktopDuplication(MonitorContext* ctx) {
     // HDR-only check left an R10G10B10A2/G22 swapchain under an FP16 scRGB capture — wrong image,
     // and the FALD layer's intermediate clamped at 1.0).
     if (SwapchainModeChanged(wasHDR, wasFP16SDR, ctx->isHDREnabled, ctx->isFP16SDR)) {
-        RecreateSwapchain(ctx);
+        if (!RecreateSwapchain(ctx)) {
+            if (ctx->duplication) {
+                ctx->duplication->Release();
+                ctx->duplication = nullptr;
+            }
+            return false;
+        }
         ctx->cbDirty = true;   // cbData[29] (isFP16SDR) must follow
     }
 

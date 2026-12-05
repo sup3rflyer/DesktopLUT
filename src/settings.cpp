@@ -256,10 +256,19 @@ bool GetPrivateProfileXY(const wchar_t* section, const wchar_t* key, float& x, f
     wchar_t* comma = wcschr(buf, L',');
     if (!comma) return false;
     *comma = L'\0';
-    x = (float)_wcstod_l(buf, nullptr, GetCLocale());
-    y = (float)_wcstod_l(comma + 1, nullptr, GetCLocale());
+    wchar_t* endX = nullptr;
+    wchar_t* endY = nullptr;
+    double dx = _wcstod_l(buf, &endX, GetCLocale());
+    double dy = _wcstod_l(comma + 1, &endY, GetCLocale());
+    if (endX == buf || endY == comma + 1) return false;
+    while (*endX == L' ' || *endX == L'\t') endX++;
+    while (*endY == L' ' || *endY == L'\t') endY++;
+    if (*endX != L'\0' || *endY != L'\0') return false;
+    if (!std::isfinite(dx) || !std::isfinite(dy)) return false;
     // Validate: chromaticity coords must be in [0,1] with y > 0 (avoid div-by-zero in Bradford)
-    if (x < 0.0f || x > 1.0f || y < 0.001f || y > 1.0f) return false;
+    if (dx < 0.0 || dx > 1.0 || dy < 0.001 || dy > 1.0) return false;
+    x = (float)dx;
+    y = (float)dy;
     return true;
 }
 
@@ -1331,7 +1340,10 @@ bool LoadSettings() {
     g_framePacerSpinWait.store(GetPrivateProfileBool(L"General", L"FramePacerSpinWait", true, iniPath.c_str()));
     g_frameBufferEnabled.store(GetPrivateProfileBool(L"General", L"FrameBuffer", true, iniPath.c_str()));
     g_framePacerLogEnabled.store(GetPrivateProfileBool(L"General", L"FramePacerLog", false, iniPath.c_str()));
-    g_frameBufferIdleMs.store((int)GetPrivateProfileIntW(L"General", L"FrameBufferIdleMs", 3000, iniPath.c_str()));
+    int idleMs = (int)GetPrivateProfileIntW(L"General", L"FrameBufferIdleMs", 3000, iniPath.c_str());
+    if (idleMs < 0) idleMs = 0;
+    if (idleMs > 3600000) idleMs = 3600000;
+    g_frameBufferIdleMs.store(idleMs);
     g_dwmHookMode.store(GetPrivateProfileBool(L"General", L"DwmHookMode", DefaultDwmHookMode(), iniPath.c_str()));
     // CalibrationControl is per-session: always start disarmed (ignoring stale CalibrationControl=1 in older INIs).
     g_calibrationControlEnabled.store(false);

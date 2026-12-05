@@ -825,20 +825,27 @@ R"(
         // ═══════════════════════════════════════════════════════════════════════
         // STAGE 4: Dithering + Output conversion
         // ═══════════════════════════════════════════════════════════════════════
-        // Dither in encoded/gamma space (before EOTF decode) so 1/1024 magnitude is correct
-        float2 noiseUV = pos.xy / 64.0;
-        float noise = blueNoiseTexture.Sample(wrapSampler, noiseUV);
-        float dither = (noise - 0.5) / 1024.0;
-        float3 dithered = corrected.rgb + dither;
+        // Idle passthrough (no corrections, no LUT, no preview — e.g. overlay awake only for Analysis/motion bar):
+        // preserve the desktop pixel untouched (avoids wide-gamut ACM clip and avoids adding noise to a passthrough frame).
+        float3 dithered;
+        if (sdrIdle && !mhcPreview) {
+            dithered = color.rgb;
+        } else {
+            // Dither in encoded/gamma space (before EOTF decode) so 1/1024 magnitude is correct
+            float2 noiseUV = pos.xy / 64.0;
+            float noise = blueNoiseTexture.Sample(wrapSampler, noiseUV);
+            float dither = (noise - 0.5) / 1024.0;
+            dithered = corrected.rgb + dither;
 
-        if (isFP16SDR > 0.5) {
-            // ACM: FP16 swapchain expects linear - sRGB decode. The preview's output is the panel's signal and
-            // scanout re-encodes this value, so it is decoded exactly (the inverse of that encode).
-            if (mhcPreview) {
-                float3 w = saturate(dithered);
-                dithered = float3(DlutMhcSrgbEotf(w.r), DlutMhcSrgbEotf(w.g), DlutMhcSrgbEotf(w.b));
-            } else {
-                dithered = sRGB_EOTF3(max(dithered, 0.0));
+            if (isFP16SDR > 0.5) {
+                // ACM: FP16 swapchain expects linear - sRGB decode. The preview's output is the panel's signal and
+                // scanout re-encodes this value, so it is decoded exactly (the inverse of that encode).
+                if (mhcPreview) {
+                    float3 w = saturate(dithered);
+                    dithered = float3(DlutMhcSrgbEotf(w.r), DlutMhcSrgbEotf(w.g), DlutMhcSrgbEotf(w.b));
+                } else {
+                    dithered = sRGB_EOTF3(max(dithered, 0.0));
+                }
             }
         }
         // Legacy: R10G10B10A2 + G22 swapchain - already sRGB-encoded
@@ -885,7 +892,7 @@ cbuffer AnalysisParams : register(b0) {
     uint frameWidth;
     uint frameHeight;
     uint isHDR;
-    uint pad;
+    uint isFP16SDR;
 };
 
 // Output buffer layout (uints; the rest of the 32 stay 0):
@@ -945,6 +952,14 @@ bool IsInGamut(float3 rgb) {
     return all(rgb >= -0.005f);
 }
 
+float3 AnalysisSrgbOetf(float3 L) {
+    L = saturate(L);
+    return float3(
+        L.r <= 0.0031308f ? 12.92f * L.r : 1.055f * pow(L.r, 1.0f / 2.4f) - 0.055f,
+        L.g <= 0.0031308f ? 12.92f * L.g : 1.055f * pow(L.g, 1.0f / 2.4f) - 0.055f,
+        L.b <= 0.0031308f ? 12.92f * L.b : 1.055f * pow(L.b, 1.0f / 2.4f) - 0.055f);
+}
+
 [numthreads(256, 1, 1)]
 void main(uint3 GTid : SV_GroupThreadID) {
     // Initialize local accumulators
@@ -975,11 +990,17 @@ void main(uint3 GTid : SV_GroupThreadID) {
 
         if (px < frameWidth && py < frameHeight) {
             float4 pixel = inputTexture.Load(int3(px, py, 0));
-            float3 rgb = pixel.rgb;
+            // Sanitize NaN / Inf from FP16 surfaces so a single bad pixel never poisons reductions
+            float3 rgb = float3(
+                isfinite(pixel.r) ? clamp(pixel.r, -1000.0f, 1000.0f) : 0.0f,
+                isfinite(pixel.g) ? clamp(pixel.g, -1000.0f, 1000.0f) : 0.0f,
+                isfinite(pixel.b) ? clamp(pixel.b, -1000.0f, 1000.0f) : 0.0f);
 
-            // Calculate luminance (Y) for all metrics
-            float Y = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
-            float nitsY = Y * 80.0f;  // scRGB: 1.0 = 80 nits
+            // In ACM SDR (!isHDR && isFP16SDR), input is linear scRGB; SDR 8-bit metrics use sRGB-encoded values,
+            // while gamut classification checks the linear scRGB primaries (ACM can carry wide-gamut content).
+            float3 sdrRgb = (!isHDR && isFP16SDR) ? AnalysisSrgbOetf(rgb) : rgb;
+            float Y = dot(isHDR ? rgb : sdrRgb, float3(0.2126f, 0.7152f, 0.0722f));
+            float nitsY = max(Y * 80.0f, 0.0f);  // scRGB: 1.0 = 80 nits
 
             localPeak = max(localPeak, nitsY);     // Peak uses luminance (white level)
             localMin = min(localMin, nitsY);       // Min uses luminance
@@ -996,17 +1017,18 @@ void main(uint3 GTid : SV_GroupThreadID) {
             localSumRgb += nitsRgb;
 
             // Gamut classification
-            // SDR mode: everything is Rec.709 by definition (8-bit sRGB capture)
-            // HDR mode: check for wide gamut content (scRGB can represent P3/Rec.2020)
-            if (!isHDR) {
-                // SDR - all content is Rec.709
+            // Legacy SDR: everything is Rec.709 by definition (8-bit sRGB capture)
+            // HDR or ACM SDR: check for wide gamut content (scRGB can represent P3/Rec.2020)
+            if (!isHDR && !isFP16SDR) {
+                // Legacy SDR - all content is Rec.709
                 localRec709++;
             } else {
-                // HDR - classify by gamut
+                // HDR / ACM SDR - classify by gamut on linear scRGB
                 // Skip very dark pixels (< 0.1 nit) - no meaningful color info
+                float linY = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
                 float luminanceFloor = 0.00125f;  // ~0.1 nit
 
-                if (Y < luminanceFloor) {
+                if (linY < luminanceFloor) {
                     localRec709++;
                 } else if (IsInGamut(rgb)) {
                     // All components >= 0: fits in Rec.709
@@ -1029,8 +1051,8 @@ void main(uint3 GTid : SV_GroupThreadID) {
 
             // SDR clipping detection
             if (!isHDR) {
-                if (all(rgb < 1.0f/255.0f)) localClipBlack++;
-                if (all(rgb > 254.0f/255.0f)) localClipWhite++;
+                if (all(sdrRgb < 1.0f/255.0f)) localClipBlack++;
+                if (all(sdrRgb > 254.0f/255.0f)) localClipWhite++;
             }
 
             // HDR histogram (luminance distribution)

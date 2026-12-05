@@ -42,12 +42,8 @@ void UpdateMhcFlagsLive(int monitorIndex) {
         sdrMhcActive = ms.sdrMHC.enabled && !ms.sdrMHC.profileName.empty();
         hdrMhcActive = ms.hdrMHC.enabled && !ms.hdrMHC.profileName.empty();
         // Grayscale flag covers all MHC gamma/grayscale forms that suppress shader equivalents
-        sdrHasGs = ms.sdrMHC.baseGrayscale.enabled || ms.sdrMHC.correctionGrayscale.enabled ||
-                   ms.sdrMHC.hasPerChannelTRC || !ms.sdrMHC.sourceFilePath.empty() ||
-                   MhcSdrGamma24(ms.sdrMHC);
-        hdrHasGs = ms.hdrMHC.baseGrayscale.enabled || ms.hdrMHC.correctionGrayscale.enabled ||
-                   ms.hdrMHC.hasPerChannelTRC || !ms.hdrMHC.sourceFilePath.empty() ||
-                   ms.hdrMHC.desktopGammaEnabled;
+        sdrHasGs = MhcHasGrayscale(ms.sdrMHC, false);
+        hdrHasGs = MhcHasGrayscale(ms.hdrMHC, true);
         sdrPrimEnabled = ms.sdrMHC.primariesEnabled;
         hdrPrimEnabled = ms.hdrMHC.primariesEnabled;
     }
@@ -57,16 +53,25 @@ void UpdateMhcFlagsLive(int monitorIndex) {
     // traversal against a concurrent build/teardown (the snapshot lock above is
     // already released, so there is no nesting with g_monitorSettingsMutex).
     bool found = false;
+    bool changed = false;
     FaldTrace("UpdateMhcFlagsLive: acquiring g_monitorsMutex");
     {
         std::lock_guard<std::mutex> lk(g_monitorsMutex);
         FaldTrace("UpdateMhcFlagsLive: got g_monitorsMutex");
         for (auto& ctx : g_monitors) {
             if (ctx.index == monitorIndex) {
-                ctx.sdrMhcPrimariesActive = sdrMhcActive && sdrPrimEnabled;
-                ctx.sdrMhcGrayscaleActive = sdrMhcActive && sdrHasGs;
-                ctx.hdrMhcPrimariesActive = hdrMhcActive && hdrPrimEnabled;
-                ctx.hdrMhcGrayscaleActive = hdrMhcActive && hdrHasGs;
+                const bool newSdrPrim = sdrMhcActive && sdrPrimEnabled;
+                const bool newSdrGs = sdrMhcActive && sdrHasGs;
+                const bool newHdrPrim = hdrMhcActive && hdrPrimEnabled;
+                const bool newHdrGs = hdrMhcActive && hdrHasGs;
+                changed = (ctx.sdrMhcPrimariesActive.exchange(newSdrPrim) != newSdrPrim) ||
+                          (ctx.sdrMhcGrayscaleActive.exchange(newSdrGs) != newSdrGs) ||
+                          (ctx.hdrMhcPrimariesActive.exchange(newHdrPrim) != newHdrPrim) ||
+                          (ctx.hdrMhcGrayscaleActive.exchange(newHdrGs) != newHdrGs);
+                if (changed) {
+                    ctx.cbDirty = true;
+                    ctx.redrawRequested.store(true);
+                }
                 std::cout << "[MHC Flags] mon=" << monitorIndex
                           << " sdrPrim=" << ctx.sdrMhcPrimariesActive
                           << " sdrGs=" << ctx.sdrMhcGrayscaleActive
@@ -81,10 +86,17 @@ void UpdateMhcFlagsLive(int monitorIndex) {
                       << " NOT FOUND in g_monitors (size=" << g_monitors.size() << ")" << std::endl;
         }
     }
+    if (changed && g_overlayWakeEvent) SetEvent(g_overlayWakeEvent);
 }
 
 bool MhcSdrGamma24(const MHCSettings& mhc) {
     return mhc.correctionGrayscale.use24Gamma || mhc.baseGrayscale.use24Gamma;
+}
+
+bool MhcHasGrayscale(const MHCSettings& mhc, bool isHDR) {
+    return mhc.baseGrayscale.enabled || mhc.correctionGrayscale.enabled ||
+           mhc.hasPerChannelTRC || !mhc.sourceFilePath.empty() ||
+           (isHDR ? mhc.desktopGammaEnabled : MhcSdrGamma24(mhc));
 }
 
 // Compute metadata strings for display in MHC section labels

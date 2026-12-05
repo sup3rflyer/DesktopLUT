@@ -852,14 +852,20 @@ static void UpdateLocalTonemapFromShared() {
 	g_beaconActive = local.beaconActive;
 	g_hdrDitherOff = local.hdrDitherOff ? 1u : 0u;
 	g_mhcPreviewWantGen = local.mhcPreviewGen;   // live edit preview: picked up by RenderLUT (MhcPreviewSync)
-	// The HDR output dither is sized for a 10-bit PQ link (shared/hdr_dither.h): note any HDR monitor below that.
-	for (uint32_t i = 0; i < numMons; i++) {
+	// The HDR output dither is sized for a 10-bit PQ link (shared/hdr_dither.h): note any HDR monitor below that once.
+	static uint32_t s_loggedLowBpcMask = 0;
+	for (uint32_t i = 0; i < numMons && i < 32; i++) {
 		const DwmHookMonitorConfig& m = local.monitors[i];
 		if (m.isHdr && m.bpc > 0 && m.bpc < 10) {
-			char dmsg[128];
-			snprintf(dmsg, sizeof(dmsg), "hdr dither: monitor at (%d,%d) is HDR on a %u-bpc link; "
-				"the dither is sized for 10-bit (driver dithering expected)", m.left, m.top, m.bpc);
-			log_to_file(dmsg);
+			if (!(s_loggedLowBpcMask & (1u << i))) {
+				s_loggedLowBpcMask |= (1u << i);
+				char dmsg[128];
+				snprintf(dmsg, sizeof(dmsg), "hdr dither: monitor at (%d,%d) is HDR on a %u-bpc link; "
+					"the dither is sized for 10-bit (driver dithering expected)", m.left, m.top, m.bpc);
+				log_to_file(dmsg);
+			}
+		} else {
+			s_loggedLowBpcMask &= ~(1u << i);
 		}
 	}
 	g_beaconGeneration = local.beaconGeneration;
@@ -910,6 +916,7 @@ static void UpdateLocalTonemapFromShared() {
 			log_to_file(msg);
 		} else if (g_suspiciousChangeCount == SUSPICIOUS_CHANGE_DEBOUNCE) {
 			log_to_file("Monitor state change persisted — accepting after debounce");
+			g_suspiciousChangeCount = 0;
 		}
 	} else {
 		if (g_suspiciousChangeCount > 0) {

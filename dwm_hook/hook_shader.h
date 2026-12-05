@@ -277,6 +277,7 @@ float3 LutTransformTetrahedral(float3 rgb) {
 // ========== SDR functions ==========
 
 float3 OrderedDither(float3 rgb, float2 pos) {
+	rgb = saturate(rgb);
 	float3 low = floor(rgb * ditherLevels) / ditherLevels;
 	float3 high = low + 1.0 / ditherLevels;
 	float3 rgb_linear = pow(rgb,)" STRINGIFY(DITHER_GAMMA) R"();

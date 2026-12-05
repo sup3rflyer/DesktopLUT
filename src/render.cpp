@@ -185,6 +185,19 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
             }
         }
         return;
+    } else if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+        std::cerr << "Monitor " << ctx->index << " device lost during AcquireNextFrame: 0x"
+                  << std::hex << hr << std::dec << std::endl;
+        if (g_device) {
+            HRESULT reason = g_device->GetDeviceRemovedReason();
+            std::cerr << "  Device removed reason: 0x" << std::hex << reason << std::dec << std::endl;
+        }
+        FaldLayerIdle(ctx);
+        for (auto& m : g_monitors) {
+            if (m.hwnd) ShowWindow(m.hwnd, SW_HIDE);
+        }
+        g_running = false;
+        return;
     } else if (hr == DXGI_ERROR_ACCESS_LOST || FAILED(hr)) {
         // Desktop duplication lost — hide overlay, release, set up non-blocking recovery.
         // NO Sleep() here: return immediately so other monitors keep rendering.
@@ -948,14 +961,27 @@ void RenderAll(FramePacer* fp) {
         } else {
             Sleep(50);
         }
-        // Fall through if reinit, pending corrections, analysis or a live edit preview (mhc_preview.h: a new stage
-        // generation) need processing — all can change whether the overlay needs to render.
+        // Fall through if reinit, pending corrections, analysis, live edit preview, desktop gamma
+        // toggle, or a monitor needing duplication recovery / redraw requires processing.
         static unsigned s_sleepPreviewGen = 0;
+        static bool s_sleepDesktopGamma = false;
         const unsigned previewGen = g_mhcPreviewStageGen.load(std::memory_order_acquire);
         const bool previewMoved = previewGen != s_sleepPreviewGen;
         s_sleepPreviewGen = previewGen;
+        const bool curDg = g_desktopGammaMode.load();
+        const bool dgMoved = curDg != s_sleepDesktopGamma;
+        s_sleepDesktopGamma = curDg;
+        bool anyMonWake = false;
+        for (const auto& ctx : g_monitors) {
+            if (!ctx.enabled) continue;
+            if (!ctx.duplication || ctx.redrawRequested.load()) {
+                anyMonWake = true;
+                break;
+            }
+        }
         if (!g_forceReinit.load() && !g_hasPendingColorCorrections.load()
-            && !g_analysisEnabled.load() && !previewMoved) {
+            && !g_analysisEnabled.load() && !previewMoved && !dgMoved
+            && !MhcEditorNeedsOverlay() && !anyMonWake) {
             return;
         }
     }
@@ -1066,6 +1092,7 @@ void RenderAll(FramePacer* fp) {
             if (SUCCEEDED(bufHr) && backBuffer) {
                 g_context->CopyResource(backBuffer, ctx.bufferTexture);
                 backBuffer->Release();
+                ctx.bufferReady = false;
 
                 UINT presentFlags = g_tearingSupported ? DXGI_PRESENT_ALLOW_TEARING : 0;
                 HRESULT presentHr = ctx.swapchain->Present(0, presentFlags);
@@ -1294,6 +1321,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 ctx.consecutiveFailures = 0;
             }
             g_lastSuccessfulFrame = std::chrono::steady_clock::now();
+            if (g_overlayWakeEvent) SetEvent(g_overlayWakeEvent);
             return 0;
         }
         return 0;

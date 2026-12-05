@@ -77,7 +77,8 @@ void main(uint3 DTid : SV_DispatchThreadID, uint GI : SV_GroupIndex) {
     if (px < frameWidth && py < frameHeight) {
         float4 pixel = inputTexture.Load(int3(px, py, 0));
         float Y = dot(pixel.rgb, float3(0.2126f, 0.7152f, 0.0722f));
-        nits = max(Y * 80.0f, 0.0f);   // scRGB: 1.0 = 80 nits; a negative (out-of-gamut) Y never counts
+        // scRGB: 1.0 = 80 nits; reject NaN/Inf FP16 pixels and negative (out-of-gamut) Y
+        nits = isfinite(Y) ? clamp(Y * 80.0f, 0.0f, 10000.0f) : 0.0f;
     }
     sharedMax[GI] = nits;
     GroupMemoryBarrierWithGroupSync();

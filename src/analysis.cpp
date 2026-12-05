@@ -20,6 +20,47 @@ static const wchar_t* g_analysisClassName = L"DesktopLUT_Analysis";
 
 // Cached font for analysis overlay (avoids CreateFont/DeleteObject per paint)
 static HFONT g_analysisFont = nullptr;
+static UINT g_analysisFontDpi = 0;
+
+static UINT AnalysisDpi(HWND hwnd) {
+    UINT dpi = hwnd ? GetDpiForWindow(hwnd) : 0;
+    return dpi ? dpi : 96;
+}
+
+static int AnalysisScale(int px, UINT dpi) {
+    return MulDiv(px, (int)dpi, 96);
+}
+
+static void EnsureAnalysisFont(HWND hwnd) {
+    const UINT dpi = AnalysisDpi(hwnd);
+    if (g_analysisFont && g_analysisFontDpi == dpi) return;
+    if (g_analysisFont) {
+        DeleteObject(g_analysisFont);
+        g_analysisFont = nullptr;
+        g_analysisFontDpi = 0;
+    }
+    g_analysisFont = CreateFont(AnalysisScale(16, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+    g_analysisFontDpi = dpi;
+}
+
+static void PositionAnalysisOverlay(HWND hwnd, int height96, bool showWindow) {
+    if (!hwnd) return;
+    HMONITOR hMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi = { sizeof(mi) };
+    RECT work = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    if (hMon && GetMonitorInfoW(hMon, &mi)) work = mi.rcWork;
+    const UINT dpi = AnalysisDpi(hwnd);
+    EnsureAnalysisFont(hwnd);
+    const int width = AnalysisScale(kAnalysisWindowWidth, dpi);
+    const int height = AnalysisScale(height96, dpi);
+    const int margin = AnalysisScale(40, dpi);
+    const int x = work.right - width - margin;
+    const int y = work.top + margin;
+    UINT flags = SWP_NOACTIVATE | (showWindow ? SWP_SHOWWINDOW : SWP_NOZORDER);
+    SetWindowPos(hwnd, showWindow ? HWND_TOPMOST : nullptr, x, y, width, height, flags);
+}
 
 // Readback cadence. Time-driven and content-independent (T4.20): the old cadence counted desktop-change
 // frames (dispatch on the 30th, read back 2 later), so a static screen — exactly what a test-pattern
@@ -67,20 +108,22 @@ static LRESULT CALLBACK AnalysisWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         wchar_t* text = (wchar_t*)GetProp(hwnd, L"AnalysisText");
         if (text) {
             // Draw text
+            const UINT dpi = AnalysisDpi(hwnd);
+            EnsureAnalysisFont(hwnd);
             SetBkMode(memDC, TRANSPARENT);
             HFONT oldFont = (HFONT)SelectObject(memDC, g_analysisFont);
 
             // Parse and draw lines with different colors
             RECT textRc = rc;
-            textRc.left += 10;
-            textRc.top += 8;
-            textRc.right -= 10;
+            textRc.left += AnalysisScale(10, dpi);
+            textRc.top += AnalysisScale(8, dpi);
+            textRc.right -= AnalysisScale(10, dpi);
 
             // Split text by newlines and draw with appropriate colors
             std::wstring str(text);
             std::wistringstream stream(str);
             std::wstring line;
-            int lineHeight = 18;
+            int lineHeight = AnalysisScale(18, dpi);
 
             while (std::getline(stream, line)) {
                 // Section headers in gray
@@ -181,7 +224,7 @@ static LRESULT CALLBACK AnalysisWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             ss << L" Avg:  " << std::setw(7) << data.result.avgNits << L"  Min>0:" << std::setprecision(3) << std::setw(6) << minNonZero << L"\n";
             ss << std::setprecision(1);
             // APL relative to target peak
-            float apl = (data.result.avgNits / data.targetPeak) * 100.0f;
+            float apl = (data.targetPeak > 0.0f) ? (data.result.avgNits / data.targetPeak) * 100.0f : 0.0f;
             ss << L" APL:  " << std::setw(6) << apl << L"%  Min:  " << std::setprecision(3) << std::setw(6) << data.result.minNits << L"\n";
             ss << std::setprecision(1);
             ss << L"\n";
@@ -323,11 +366,15 @@ static LRESULT CALLBACK AnalysisWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             if (showTiming) height += 160;
             if (showPacer) height += 108;
 
-            // Only resize when height actually changes (avoids triggering unnecessary repaints)
+            // Only resize when height or DPI-scaled width actually changes (avoids triggering unnecessary repaints)
+            const UINT dpi = AnalysisDpi(hwnd);
+            EnsureAnalysisFont(hwnd);
+            const int scaledW = AnalysisScale(kAnalysisWindowWidth, dpi);
+            const int scaledH = AnalysisScale(height, dpi);
             RECT curRc;
             GetWindowRect(hwnd, &curRc);
-            if ((curRc.bottom - curRc.top) != height)
-                SetWindowPos(hwnd, nullptr, 0, 0, kAnalysisWindowWidth, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            if ((curRc.right - curRc.left) != scaledW || (curRc.bottom - curRc.top) != scaledH)
+                PositionAnalysisOverlay(hwnd, height, false);
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
@@ -414,6 +461,7 @@ void DestroyAnalysisOverlay() {
     if (g_analysisFont) {
         DeleteObject(g_analysisFont);
         g_analysisFont = nullptr;
+        g_analysisFontDpi = 0;
     }
 }
 
@@ -446,9 +494,8 @@ void ShowAnalysisOverlay() {
             SetProp(hwnd, L"AnalysisText", textCopy);
         }
 
-        // Show window and force to top of z-order
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        // Reposition for current primary monitor work area & DPI, show window, and force to top of z-order
+        PositionAnalysisOverlay(hwnd, 450, true);
 
         // Force immediate repaint
         InvalidateRect(hwnd, nullptr, TRUE);
@@ -571,7 +618,7 @@ void DispatchAnalysisCompute(MonitorContext* ctx) {
         udata[0] = (uint32_t)ctx->width;
         udata[1] = (uint32_t)ctx->height;
         udata[2] = ctx->isHDREnabled ? 1 : 0;
-        udata[3] = 0;  // pad
+        udata[3] = ctx->isFP16SDR ? 1 : 0;
         g_context->Unmap(g_analysisCB, 0);
     }
 

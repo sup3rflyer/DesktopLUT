@@ -724,7 +724,23 @@ bool AttemptDeviceRecovery() {
             std::cerr << "Failed to reload HDR LUT for monitor " << ctx.index << std::endl;
         }
 
-        // Recreate swapchain (window already exists)
+        // Reinit desktop duplication FIRST so ctx.isHDREnabled / ctx.isFP16SDR reflect the
+        // current display mode before CreateSwapChain chooses FP16 vs R10G10B10A2.
+        if (!InitDesktopDuplication(&ctx)) {
+            std::cerr << "Failed to reinit desktop duplication for monitor " << ctx.index << std::endl;
+            return false;
+        }
+
+        // Recreate swapchain (window already exists; keep alpha=0 until first DComp commit)
+        if (ctx.hwnd) {
+            ShowWindow(ctx.hwnd, SW_HIDE);
+            SetLayeredWindowAttributes(ctx.hwnd, 0, 0, LWA_ALPHA);
+        }
+        ctx.dcompCommitted = false;
+        ctx.framesAfterCommit = 0;
+        ctx.mhcPreviewGen = 0;
+        ctx.mhcPreviewOn = false;
+
         if (!CreateSwapChain(&ctx)) {
             std::cerr << "Failed to recreate swapchain for monitor " << ctx.index << std::endl;
             return false;
@@ -754,12 +770,6 @@ bool AttemptDeviceRecovery() {
                 return false;
             }
             ctx.lutSizeHDR = lutSizeHDR;
-        }
-
-        // Reinit desktop duplication
-        if (!InitDesktopDuplication(&ctx)) {
-            std::cerr << "Failed to reinit desktop duplication for monitor " << ctx.index << std::endl;
-            return false;
         }
 
         // Derive passthrough from the actual recreated LUT SRVs (never bind NULL SRV on partial LUT failure)

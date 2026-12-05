@@ -176,13 +176,25 @@ void EnsureProcessingForPreview(int monIdx, bool isHDR,
                 livePreview = WaitForPreviewContext(monIdx, isHDR, kPreviewContextWaitMs);
                 break;
             }
+        } else if (!g_dwmHookMode.load()) {
+            // Overlay is running, but without a context for monIdx (e.g. monIdx had no LUT/corrections
+            // when processing started). Restart the overlay with monIdx forced into WantedPipelineMonitors.
+            g_previewForceMonitor.store(monIdx, std::memory_order_release);
+            StopProcessing();
+            StartProcessing();
+            g_previewForceMonitor.store(-1, std::memory_order_release);
+            if (g_gui.isRunning) {
+                livePreview = WaitForPreviewContext(monIdx, isHDR, kPreviewContextWaitMs);
+            }
         }
     }
 
     // Case 2: DWM hook running without full overlay (or with analysis-only) — start overlay for preview
     if (g_gui.isRunning && (!g_gui.processingThread.joinable() || g_analysisOnlyMode.load()) && g_dwmHookMode.load()) {
         g_mhcEditDialogOpen.store(true);
+        g_previewForceMonitor.store(monIdx, std::memory_order_release);
         DwmHookReevaluateOverlay();
+        g_previewForceMonitor.store(-1, std::memory_order_release);
         if (g_gui.processingThread.joinable()) {
             startedOverlayForPreview = true;
             livePreview = WaitForPreviewContext(monIdx, isHDR, kPreviewContextWaitMs);
@@ -695,10 +707,34 @@ void SetStartupEnabled(bool enable) {
             if (SUCCEEDED(pTriggers->Create(TASK_TRIGGER_LOGON, &pTrigger))) {
                 ILogonTrigger* pLogonTrigger = nullptr;
                 if (SUCCEEDED(pTrigger->QueryInterface(__uuidof(ILogonTrigger), (void**)&pLogonTrigger))) {
-                    wchar_t username[256];
-                    DWORD nameLen = 256;
-                    if (GetUserNameW(username, &nameLen)) {
-                        BSTR bstrUser = SysAllocString(username);
+                    // Resolve DOMAIN\User via current process token SID (Task Scheduler expects
+                    // SAM-compatible account format for domain/MSA accounts; fall back to GetUserNameW).
+                    std::wstring samUser;
+                    HANDLE hTok = nullptr;
+                    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok)) {
+                        DWORD need = 0;
+                        GetTokenInformation(hTok, TokenUser, nullptr, 0, &need);
+                        if (need > 0) {
+                            std::vector<BYTE> tokBuf(need);
+                            if (GetTokenInformation(hTok, TokenUser, tokBuf.data(), need, &need)) {
+                                auto* tu = reinterpret_cast<TOKEN_USER*>(tokBuf.data());
+                                wchar_t acct[256] = {}, dom[256] = {};
+                                DWORD acctLen = 256, domLen = 256;
+                                SID_NAME_USE use = SidTypeUnknown;
+                                if (LookupAccountSidW(nullptr, tu->User.Sid, acct, &acctLen, dom, &domLen, &use)) {
+                                    samUser = domLen ? (std::wstring(dom) + L"\\" + acct) : std::wstring(acct);
+                                }
+                            }
+                        }
+                        CloseHandle(hTok);
+                    }
+                    if (samUser.empty()) {
+                        wchar_t username[256] = {};
+                        DWORD nameLen = 256;
+                        if (GetUserNameW(username, &nameLen)) samUser = username;
+                    }
+                    if (!samUser.empty()) {
+                        BSTR bstrUser = SysAllocString(samUser.c_str());
                         pLogonTrigger->put_UserId(bstrUser);
                         SysFreeString(bstrUser);
                     }
@@ -741,10 +777,17 @@ void SetStartupEnabled(bool enable) {
             bstrName, pTaskDef, TASK_CREATE_OR_UPDATE,
             vEmpty, vEmpty, TASK_LOGON_INTERACTIVE_TOKEN, vEmpty,
             &pRegistered);
-        if (SUCCEEDED(hr)) pRegistered->Release();
+        if (SUCCEEDED(hr)) {
+            if (pRegistered) pRegistered->Release();
+        } else {
+            std::cerr << "[Startup] RegisterTaskDefinition failed: 0x" << std::hex << hr << std::dec << std::endl;
+        }
         pTaskDef->Release();
     } else {
-        ts.folder->DeleteTask(bstrName, 0);
+        HRESULT hr = ts.folder->DeleteTask(bstrName, 0);
+        if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)) {
+            std::cerr << "[Startup] DeleteTask failed: 0x" << std::hex << hr << std::dec << std::endl;
+        }
         RemoveOldRegistryStartup();
     }
 
@@ -1515,8 +1558,9 @@ static void TickRenderHealth() {
 
     if (!IsProcessingTransitionActive() && TakeDeferredStartReady()) {
         std::cout << "[Render health] the stuck processing thread has exited" << std::endl;
+        if (g_userStopped) return;   // user suspended while the old thread was stuck: stay stopped
         if (g_gui.isRunning) DwmHookReevaluateOverlay();   // hook mode ran hook-only meanwhile
-        else StartProcessing();
+        else act::ReconcileLiveLayers("abandoned thread exited");
         return;
     }
 
@@ -1533,7 +1577,7 @@ static void TickRenderHealth() {
         return;
     }
     const bool busy = IsProcessingTransitionActive() || g_monitorSettingsPins > 0 || g_mhcEditDialogOpen.load() ||
-                      IsCalibrationOrLiveEditActive();
+                      IsCalibrationOrLiveEditActive() || g_userStopped;
     if (now - lastProgress < (ULONGLONG)RENDER_HANG_TIMEOUT_MS || busy) return;   // busy: escalate once it ends
     lastProgress = now;   // one escalation per hang period
     std::cerr << "[Render health] the overlay render loop made no progress for " << RENDER_HANG_TIMEOUT_MS / 1000
@@ -2160,7 +2204,12 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // Resend pump started by StartDwmHookConfigResends. Re-enumerate fresh
             // each tick: if the first snapshot raced the mode transition, later
             // resends must carry the settled state, not pump the stale one.
-            if (g_dwmHookConfigResends > 0 && g_dwmHookMode.load() && g_gui.isRunning) {
+            if (!g_dwmHookMode.load() || !g_gui.isRunning) {
+                g_dwmHookConfigResends = 0;
+                KillTimer(hwnd, DWM_HOOK_RESEND_TIMER_ID);
+                return 0;
+            }
+            if (g_dwmHookConfigResends > 0) {
                 InvalidateDxgiMonitorCache();
                 UpdateDwmHookSharedConfig();
                 g_dwmHookConfigResends--;
@@ -2324,21 +2373,19 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_monitorIdentityRetries = 0;
             ReattachMonitorSettings(hwnd, identitiesDiffer ? "display identity change" : "display change");
 
-            // Force reinit if processing is running, or restart if it exited
+            // Force reinit if processing is running, or reconcile if stopped (respecting Suspend,
+            // calibration, and open editors via act::ReconcileLiveLayers).
             if (g_gui.isRunning) {
                 g_forceReinit.store(true);
                 g_forceMhcReapply.store(true);
                 if (g_overlayWakeEvent) SetEvent(g_overlayWakeEvent);
-            } else if (!g_userStopped && (!g_gui.activeSettings.empty() || AnyMonitorNeedsProcessing())) {
-                // Processing exited (e.g., monitors were off during init), or never started because the
-                // display it corrects was not connected yet (the owner's LG, powered on after logon):
-                // start now — unless the user pressed Stop.
-                std::cout << "[GUI] Display change with a display to correct, starting processing..." << std::endl;
-                StartProcessing();
             } else {
-                // MHC-only configuration (no processing thread): verify profiles
-                // directly since g_forceMhcReapply is only read by the render loop.
-                VerifyAndRestoreMhcProfiles();
+                act::ReconcileLiveLayers("display change");
+                if (!g_gui.isRunning) {
+                    // MHC-only configuration (no processing thread): verify profiles
+                    // directly since g_forceMhcReapply is only read by the render loop.
+                    VerifyAndRestoreMhcProfiles();
+                }
             }
         }
 
@@ -2364,7 +2411,7 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WTS_SESSION_UNLOCK:
         case WTS_CONSOLE_CONNECT:
             std::cout << "[GUI] Session unlock/connect, forcing reinit..." << std::endl;
-            g_displayOff.store(false);
+            g_sessionLocked.store(false);
             if (g_gui.isRunning) {
                 g_forceReinit.store(true);
                 g_forceMhcReapply.store(true);
@@ -2378,7 +2425,7 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WTS_SESSION_LOCK:
         case WTS_CONSOLE_DISCONNECT:
             std::cout << "[GUI] Session lock/disconnect" << std::endl;
-            g_displayOff.store(true);
+            g_sessionLocked.store(true);
             g_lastSuccessfulFrame = std::chrono::steady_clock::now();
             if (g_overlayWakeEvent) SetEvent(g_overlayWakeEvent);
             break;
@@ -2441,14 +2488,14 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         g_forceReinit.store(true);
                         g_forceMhcReapply.store(true);
                         if (g_overlayWakeEvent) SetEvent(g_overlayWakeEvent);
-                    } else if (!g_userStopped && !g_gui.activeSettings.empty()) {
-                        // Processing thread exited during display-off (e.g., watchdog timeout).
-                        // Restart it automatically since the user had it running before.
-                        std::cout << "[GUI] Processing was interrupted during display-off, restarting..." << std::endl;
-                        StartProcessing();
                     } else {
-                        // MHC-only setup: verify profiles on display wake too.
-                        VerifyAndRestoreMhcProfiles();
+                        // Reconcile respects Suspend, calibration, and open editors (restarts if
+                        // processing exited during display-off and a display still needs live layers).
+                        act::ReconcileLiveLayers("display wake");
+                        if (!g_gui.isRunning) {
+                            // MHC-only setup: verify profiles on display wake too.
+                            VerifyAndRestoreMhcProfiles();
+                        }
                     }
                 }
             }

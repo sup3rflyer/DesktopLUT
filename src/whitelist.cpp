@@ -45,7 +45,9 @@ struct ProcessRead {
 // DG preference (auto-generates MHC if needed): DG is HDR-only, so that guard is sufficient.
 static bool AnyMonitorHdrForWhitelist() {
     std::lock_guard<std::mutex> lk(g_monitorsMutex);
-    if (g_monitors.empty() && g_dwmHookMode.load()) return true;
+    // In hook mode without full overlay (or analysis-only on Monitor 0, which may be SDR while
+    // Monitor 1 is HDR), g_monitors does not cover every display — trust g_userDesktopGammaMode.
+    if (g_dwmHookMode.load() && (g_monitors.empty() || g_analysisOnlyMode.load())) return true;
     for (const auto& ctx : g_monitors) {
         if (ctx.isHDRAtom.load(std::memory_order_relaxed)) return true;
     }
@@ -98,13 +100,16 @@ static bool CheckGammaWhitelist(ProcessRead& pr) {
     // 3. At least one monitor is in HDR mode
     if (listEmpty || !g_userDesktopGammaMode.load()) {
         if (g_gammaWhitelistActive.load()) {
-            // Was active, now conditions changed - restore user preference
+            // Was active, now conditions changed (e.g. whitelist cleared while game running) - restore user preference
             g_gammaWhitelistActive.store(false);
             {
                 std::lock_guard<std::mutex> lock(g_gammaWhitelistMutex);
                 g_gammaWhitelistMatch.clear();
             }
-            g_desktopGammaMode.store(g_userDesktopGammaMode.load());
+            const bool restoreDg = g_userDesktopGammaMode.load();
+            g_desktopGammaMode.store(restoreDg);
+            SwapDgForAllMonitors(restoreDg);
+            if (g_overlayWakeEvent) SetEvent(g_overlayWakeEvent);
         }
         // Also clear override if conditions no longer apply
         if (g_gammaWhitelistUserOverride.load()) {

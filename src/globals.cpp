@@ -186,7 +186,8 @@ AtomicTimePoint g_lastSuccessfulFrame;
 // Display Power State
 // ============================================================================
 
-std::atomic<bool> g_displayOff{ false };  // Display is off - skip recovery attempts, wait for wake signal
+std::atomic<bool> g_displayOff{ false };     // Display power is off - skip recovery attempts, wait for wake signal
+std::atomic<bool> g_sessionLocked{ false };  // Session locked/disconnected (separate from display power)
 std::atomic<bool> g_compClockOccluded{ false };  // Frame pacer only: compositor clock OCCLUDED
 std::atomic<uint64_t> g_renderLoopHeartbeat{ 0 };  // Render-loop iterations (GUI-side hang check)
 std::atomic<bool> g_analysisMeasureReset{ false };

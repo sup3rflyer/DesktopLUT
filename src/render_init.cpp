@@ -542,11 +542,8 @@ void ReapplyMhcProfilesOnModeSwitch(MonitorContext* ctx) {
         profileName = MhcScanoutName(mhc);   // a live edit's identity profile while one previews
         bool sdrA = ms.sdrMHC.enabled && !ms.sdrMHC.profileName.empty();
         bool hdrA = ms.hdrMHC.enabled && !ms.hdrMHC.profileName.empty();
-        bool sdrHasGs = ms.sdrMHC.baseGrayscale.enabled || ms.sdrMHC.correctionGrayscale.enabled ||
-                        ms.sdrMHC.hasPerChannelTRC || !ms.sdrMHC.sourceFilePath.empty();
-        bool hdrHasGs = ms.hdrMHC.baseGrayscale.enabled || ms.hdrMHC.correctionGrayscale.enabled ||
-                        ms.hdrMHC.hasPerChannelTRC || !ms.hdrMHC.sourceFilePath.empty() ||
-                        ms.hdrMHC.desktopGammaEnabled;
+        bool sdrHasGs = MhcHasGrayscale(ms.sdrMHC, false);
+        bool hdrHasGs = MhcHasGrayscale(ms.hdrMHC, true);
         sdrPrimEn = sdrA && ms.sdrMHC.primariesEnabled;
         sdrGsEn   = sdrA && sdrHasGs;
         hdrPrimEn = hdrA && ms.hdrMHC.primariesEnabled;
