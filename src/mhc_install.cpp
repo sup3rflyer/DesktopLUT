@@ -96,11 +96,13 @@ bool InstallMHC2Profile(const std::wstring& profilePath, LUID adapterLuid, UINT3
         profileName = profileName.substr(lastSlash + 1);
     }
 
-    // Another display owns the store Windows would file this under (mhc_store.h): associating would hand this
-    // display's calibration to the owner. The file is installed; the association waits for the stores to separate.
-    if (MhcSourceYieldsStore(adapterLuid, sourceId)) {
+    // Another display holds this mode's list of the store Windows would file this under (mhc_store.h): associating
+    // would hand this display's calibration to it. The file is installed; the association waits until the list is
+    // this display's (the stores separate, or the other display leaves the mode), and the verify makes it then.
+    if (MhcSourceYieldsStore(adapterLuid, sourceId, isHDR)) {
         std::wcout << L"MHC2: " << profileName << L" installed, not associated: the display shares its colour "
-                   << L"profile store with the display that owns it" << std::endl;
+                   << L"profile store, and another display holds its " << (isHDR ? L"HDR" : L"SDR") << L" list"
+                   << std::endl;
         return true;
     }
 
@@ -203,7 +205,7 @@ bool ReassociateMHC2Profile(const std::wstring& profileName, LUID adapterLuid, U
         std::cerr << "MHC2: Reassociate API not available" << std::endl;
         return false;
     }
-    if (MhcSourceYieldsStore(adapterLuid, sourceId)) return true;   // the store's owner keeps it (InstallMHC2Profile)
+    if (MhcSourceYieldsStore(adapterLuid, sourceId, isHDR)) return true;   // another display holds the list (InstallMHC2Profile)
 
     HRESULT hr = g_pfnAddAssociation(
         1,                  // WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER
@@ -459,7 +461,7 @@ void SweepStaleMhcAssociations() {
         struct Entry { std::wstring name; int list; };   // list: 0 SDR, 1 advanced colour, -1 unknown (both)
         std::vector<Entry> entries;
         std::set<std::wstring> storeNames;
-        int owner = i;
+        int owner[2] = { i, i };   // the monitor holding the store's SDR / advanced colour list
         const int slot = slotOf[i];
         bool fromStore = false;
         if (slot >= 0 && !snap.slots[slot].storeKey.empty()) {
@@ -473,7 +475,8 @@ void SweepStaleMhcAssociations() {
                 for (int m = 0; m < monitorCount; m++) {
                     if (slotOf[m] < 0 || snap.slots[slotOf[m]].storeKey != key) continue;
                     storeNames.insert(liveNames[m].begin(), liveNames[m].end());
-                    if (snap.plan[slotOf[m]].owner == slotOf[m]) owner = m;
+                    if (snap.plan[slotOf[m]].ownerSdr == slotOf[m]) owner[0] = m;
+                    if (snap.plan[slotOf[m]].ownerHdr == slotOf[m]) owner[1] = m;
                 }
                 // A parked display's own store (the TV in standby whose store the others use): its names stay.
                 for (const auto& p : parkedNames)
@@ -490,12 +493,13 @@ void SweepStaleMhcAssociations() {
         for (const Entry& e : entries) {
             bool idIsHDR = (e.list == 1);
             const bool isIdentity = IsMhcIdentityProfileName(e.name, &idIsHDR);
-            const bool active = owner < (int)realActive.size() &&
-                                (idIsHDR ? realActive[owner].second : realActive[owner].first);
+            const int holder = owner[idIsHDR ? 1 : 0];
+            const bool active = holder < (int)realActive.size() &&
+                                (idIsHDR ? realActive[holder].second : realActive[holder].first);
             const MhcStoreEntryAction action = ClassifyMhcStoreEntry(e.name, storeNames, keep, isIdentity, active);
             if (action == MhcStoreEntryAction::Keep) continue;
 
-            // Identity profile: KEPT while the owner's mode has no real DesktopLUT profile active (the deliberate
+            // Identity profile: KEPT while the list's holder has no real DesktopLUT profile active for it (the deliberate
             // stand-in after an explicit Remove/disable); once a real profile is active it is only a stale entry
             // Windows could re-broker to during a mode switch.
             bool removed = false;
@@ -547,14 +551,22 @@ static std::wstring HardwareIdOfDevicePath(const std::wstring& path) {
     return b == std::wstring::npos ? path : path.substr(a + 1, b - a - 1);
 }
 
-// The footer notice for displays that yield a shared colour-profile store (mhc_store.h): posted when it starts or
-// its wording changes, resolved when it ends. nullptr = the stores could not be read (nothing changes).
+// The footer notice for displays that show another display's calibration, or none, because they share a
+// colour-profile store (mhc_store.h): posted when it starts or its wording changes, resolved when it ends.
+// nullptr = the stores could not be read (nothing changes). Displays that share a store in different colour modes
+// each hold the list they read: no notice.
 static void UpdateMhcSharedStoreNotice(const MhcStoreSnapshot* stores) {
     static std::mutex s_mutex;
     static std::map<int, std::wstring> s_posted;   // monitor -> title + detail of its standing notice
     if (!stores) return;
 
-    struct Mon { std::wstring name; bool hasMhc = false; int slot = -1; };
+    struct Mon {
+        std::wstring name;
+        std::wstring active[2];   // the enabled profile on scanout, SDR / HDR ("" = none)
+        int slot = -1;
+        bool haveDisplay = false;
+        DisplayInfo display;
+    };
     std::vector<Mon> mons;
     std::vector<std::pair<std::wstring, std::wstring>> known;   // {devicePath, name} of every display we know
     {
@@ -567,17 +579,17 @@ static void UpdateMhcSharedStoreNotice(const MhcStoreSnapshot* stores) {
         for (const auto& ms : g_gui.monitorSettings) {
             Mon m;
             m.name = nameOf(ms);
-            m.hasMhc = (ms.sdrMHC.enabled && !ms.sdrMHC.profileName.empty()) ||
-                       (ms.hdrMHC.enabled && !ms.hdrMHC.profileName.empty());
+            if (ms.sdrMHC.enabled && !ms.sdrMHC.profileName.empty()) m.active[0] = MhcScanoutName(ms.sdrMHC);
+            if (ms.hdrMHC.enabled && !ms.hdrMHC.profileName.empty()) m.active[1] = MhcScanoutName(ms.hdrMHC);
             mons.push_back(std::move(m));
             known.push_back({ ms.identity.devicePath, nameOf(ms) });
         }
         for (const auto& ms : g_gui.parkedSettings) known.push_back({ ms.identity.devicePath, nameOf(ms) });
     }
     for (int i = 0; i < (int)mons.size(); i++) {
-        DisplayInfo di;
-        if (GetDisplayInfoForMonitor(i, di)) mons[i].slot = stores->Find(di.adapterId, di.sourceId);
-        if (mons[i].name.empty()) mons[i].name = di.name;
+        mons[i].haveDisplay = GetDisplayInfoForMonitor(i, mons[i].display);
+        if (mons[i].haveDisplay) mons[i].slot = stores->Find(mons[i].display.adapterId, mons[i].display.sourceId);
+        if (mons[i].name.empty()) mons[i].name = mons[i].display.name;
     }
     auto monitorOfSlot = [&](int slot) {
         for (int i = 0; i < (int)mons.size(); i++) if (mons[i].slot == slot) return i;
@@ -587,24 +599,54 @@ static void UpdateMhcSharedStoreNotice(const MhcStoreSnapshot* stores) {
     std::map<int, std::pair<std::wstring, std::wstring>> now;   // monitor -> {title, detail}
     for (int i = 0; i < (int)mons.size(); i++) {
         const int slot = mons[i].slot;
-        if (slot < 0 || !stores->plan[slot].yields) continue;
-        const int owner = monitorOfSlot(stores->plan[slot].owner);
-        const std::wstring ownerName = owner >= 0 ? mons[owner].name : std::wstring(L"another display");
-        const bool ownerHasMhc = owner >= 0 && mons[owner].hasMhc;
-        if (!mons[i].hasMhc && !ownerHasMhc) continue;   // nothing shown wrong
-        const std::wstring& storeDevice = stores->slots[slot].storeDevice;
-        std::wstring storeName = HardwareIdOfDevicePath(storeDevice);
-        for (const auto& k : known)
-            if (!k.first.empty() && _wcsicmp(k.first.c_str(), storeDevice.c_str()) == 0 && !k.second.empty()) {
-                storeName = k.second;
-                break;
+        if (slot < 0 || stores->plan[slot].sharedWith.empty()) continue;
+        const MhcStoreVerdict& plan = stores->plan[slot];
+        const MhcStoreMode mode = stores->slots[slot].mode;
+
+        // The list the display reads (both when its mode is unknown): whose profile is in it?
+        for (int list = 0; list < 2 && !now.count(i); list++) {
+            if ((mode == MhcStoreMode::Sdr && list == 1) || (mode == MhcStoreMode::Hdr && list == 0)) continue;
+            const bool hdrList = list == 1;
+            int other = -1;        // the display whose profile the list holds
+            bool shows = false;    // ...and it has one: this display shows it
+            if (plan.Yields(hdrList)) {
+                other = monitorOfSlot(plan.Owner(hdrList));
+                shows = other >= 0 && !mons[other].active[list].empty();
+                if (!shows && mons[i].active[list].empty()) continue;   // nothing shown wrong
+            } else if (mons[i].active[list].empty()) {
+                // It holds the list and has nothing of its own for it: a profile that a display sharing the store
+                // made the default while it was in this mode is still what Windows applies here.
+                std::vector<int> candidates;
+                for (int s : plan.sharedWith) {
+                    const int m = monitorOfSlot(s);
+                    if (m >= 0 && !mons[m].active[list].empty()) candidates.push_back(m);
+                }
+                if (candidates.empty()) continue;
+                const std::wstring current =
+                    QueryDisplayDefaultProfile(mons[i].display.adapterId, mons[i].display.sourceId, hdrList);
+                for (int m : candidates)
+                    if (mons[m].active[list] == current) { other = m; shows = true; break; }
+                if (!shows) continue;
+            } else {
+                continue;   // it holds the list and its own profile goes there (the verify sees to it)
             }
-        const std::wstring title = ownerHasMhc ? L"Shows the calibration of " + ownerName : L"Calibration not applied";
-        const std::wstring detail =
-            L"Windows keeps one colour profile for " + mons[i].name + L" and " + ownerName + L" while " + storeName +
-            L" is connected but not in use; " + ownerName + L" keeps its own. Turn " + storeName +
-            L" on, or unplug it, to give each display its calibration.";
-        now[i] = { title, detail };
+
+            const std::wstring otherName = other >= 0 ? mons[other].name : std::wstring(L"another display");
+            const std::wstring& storeDevice = stores->slots[slot].storeDevice;
+            std::wstring storeName = HardwareIdOfDevicePath(storeDevice);
+            for (const auto& k : known)
+                if (!k.first.empty() && _wcsicmp(k.first.c_str(), storeDevice.c_str()) == 0 && !k.second.empty()) {
+                    storeName = k.second;
+                    break;
+                }
+            const std::wstring title = shows ? L"Shows the calibration of " + otherName : L"Calibration not applied";
+            const std::wstring detail =
+                std::wstring(L"Windows keeps one ") + (hdrList ? L"HDR" : L"SDR") + L" colour profile for " +
+                mons[i].name + L" and " + otherName + L" while " + storeName + L" is connected but not in use; " +
+                otherName + L" keeps its own. Turn " + storeName +
+                L" on, or unplug it, to give each display its calibration.";
+            now[i] = { title, detail };
+        }
     }
 
     std::lock_guard<std::mutex> lock(s_mutex);
@@ -656,8 +698,9 @@ void VerifyAndRestoreMhcProfiles() {
         }
     }
 
-    // Shared colour-profile stores (mhc_store.h): a display that yields its store to the owner is not re-asserted —
-    // that was a fight every 15 s which the display checked last won. Said in the footer while it lasts.
+    // Shared colour-profile stores (mhc_store.h): a display that yields a list of its store to the display holding
+    // it is not re-asserted there — that was a fight every 15 s which the display checked last won. Said in the
+    // footer while a display shows another one's calibration.
     MhcStoreSnapshot stores;
     const bool haveStores = SnapshotMhcStores(stores);
     UpdateMhcSharedStoreNotice(haveStores ? &stores : nullptr);
@@ -674,13 +717,13 @@ void VerifyAndRestoreMhcProfiles() {
 
         DisplayInfo displayInfo;
         if (!GetDisplayInfoForMonitor(i, displayInfo)) continue;
-        if (haveStores) {
-            const int slot = stores.Find(displayInfo.adapterId, displayInfo.sourceId);
-            if (slot >= 0 && stores.plan[slot].yields) continue;
-        }
+        const int slot = haveStores ? stores.Find(displayInfo.adapterId, displayInfo.sourceId) : -1;
 
         auto verifyOne = [&](bool isHDR, const std::wstring& expected) {
             if (expected.empty()) return;
+            // A list another display holds is not re-asserted. A list that became this display's (the other one
+            // left the mode) is: its default is still the other display's profile, which is the mismatch below.
+            if (slot >= 0 && stores.plan[slot].Yields(isHDR)) return;
             std::wstring current = QueryDisplayDefaultProfile(
                 displayInfo.adapterId, displayInfo.sourceId, isHDR);
             if (current == expected) return;  // Already correct — nothing to do.
@@ -857,16 +900,21 @@ void ReapplyAllMhcProfiles() {
         }
     }
 
+    MhcStoreSnapshot stores;
+    const bool haveStores = SnapshotMhcStores(stores);
+
     for (int i = 0; i < (int)snapshots.size(); i++) {
         const auto& snap = snapshots[i];
 
         DisplayInfo displayInfo;
         if (!GetDisplayInfoForMonitor(i, displayInfo)) continue;
-        // Another display owns the colour profile store: never overwrite its association.
-        if (MhcSourceYieldsStore(displayInfo.adapterId, displayInfo.sourceId)) continue;
+        // A list of a shared colour profile store that another display holds: never overwrite its association.
+        const int slot = haveStores ? stores.Find(displayInfo.adapterId, displayInfo.sourceId) : -1;
+        const bool yieldsSdr = slot >= 0 && stores.plan[slot].yieldsSdr;
+        const bool yieldsHdr = slot >= 0 && stores.plan[slot].yieldsHdr;
 
         // Reapply SDR profile
-        if (snap.sdrEnabled && !snap.sdrName.empty()) {
+        if (snap.sdrEnabled && !snap.sdrName.empty() && !yieldsSdr) {
             RemoveMHC2Profile(snap.sdrName, displayInfo.adapterId, displayInfo.sourceId, false);
             ReassociateMHC2Profile(snap.sdrName, displayInfo.adapterId, displayInfo.sourceId, false);
             std::wcout << L"MHC reapply: SDR profile '" << snap.sdrName
@@ -874,7 +922,7 @@ void ReapplyAllMhcProfiles() {
         }
 
         // Reapply HDR profile
-        if (snap.hdrEnabled && !snap.hdrName.empty()) {
+        if (snap.hdrEnabled && !snap.hdrName.empty() && !yieldsHdr) {
             RemoveMHC2Profile(snap.hdrName, displayInfo.adapterId, displayInfo.sourceId, true);
             ReassociateMHC2Profile(snap.hdrName, displayInfo.adapterId, displayInfo.sourceId, true);
             std::wcout << L"MHC reapply: HDR profile '" << snap.hdrName

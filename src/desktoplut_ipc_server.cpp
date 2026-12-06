@@ -1784,7 +1784,7 @@ void DoVerifyMhc(const JsonValue& p, JsonValue& result, std::string& error) {
     MhcStoreSnapshot stores;
     int slot = -1;
     if (haveDisplay && SnapshotMhcStores(stores)) slot = stores.Find(di.adapterId, di.sourceId);
-    const bool yields = slot >= 0 && stores.plan[slot].yields;
+    const bool yields = slot >= 0 && stores.plan[slot].Yields(isHDR);   // another display holds this mode's list
 
     const bool verified = enabled && haveDisplay && !expected.empty() && current == expected && !yields;
     result.set("verified", JBool(verified));
@@ -1798,7 +1798,10 @@ void DoVerifyMhc(const JsonValue& p, JsonValue& result, std::string& error) {
         store.set("device", JStr(WideToUtf8(s.storeDevice)));
         store.set("own", JBool(!v.foreign));
         store.set("shared", JBool(!v.sharedWith.empty()));
-        store.set("yields", JBool(v.yields));
+        store.set("yields", JBool(yields));              // the list of the mode asked about
+        store.set("yields_sdr", JBool(v.yieldsSdr));
+        store.set("yields_hdr", JBool(v.yieldsHdr));
+        store.set("mode", JStr(s.mode == MhcStoreMode::Hdr ? "HDR" : s.mode == MhcStoreMode::Sdr ? "SDR" : "UNKNOWN"));
         // The live monitors sharing it, by DesktopLUT monitor index (queried once).
         int monCount = 0;
         {

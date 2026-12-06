@@ -18,7 +18,7 @@ std::vector<MhcStoreVerdict> PlanMhcStores(const std::vector<MhcStoreObservation
     std::vector<MhcStoreVerdict> out(obs.size());
     for (size_t i = 0; i < obs.size(); i++) {
         MhcStoreVerdict& v = out[i];
-        v.owner = (int)i;
+        v.owner = v.ownerSdr = v.ownerHdr = (int)i;
         if (obs[i].storeDevice.empty()) continue;   // unknown: behaves as before (owns whatever it writes to)
         v.known = true;
         v.foreign = !obs[i].ownDevice.empty() && !EqualsI(obs[i].ownDevice, obs[i].storeDevice);
@@ -28,15 +28,30 @@ std::vector<MhcStoreVerdict> PlanMhcStores(const std::vector<MhcStoreObservation
             if (!obs[j].storeDevice.empty() && EqualsI(obs[j].storeDevice, obs[i].storeDevice)) group.push_back((int)j);
         if (group.size() < 2) continue;
 
-        int owner = -1;
-        for (int j : group)   // the display whose own monitor the store is
-            if (!obs[j].ownDevice.empty() && EqualsI(obs[j].ownDevice, obs[j].storeDevice)) { owner = j; break; }
-        if (owner < 0)
-            for (int j : group) if (obs[j].primary) { owner = j; break; }
-        if (owner < 0) owner = group.front();
+        // Own monitor > primary > first, among `from` (never empty).
+        auto pick = [&](const std::vector<int>& from) {
+            for (int j : from)   // the display whose own monitor the store is
+                if (!obs[j].ownDevice.empty() && EqualsI(obs[j].ownDevice, obs[j].storeDevice)) return j;
+            for (int j : from) if (obs[j].primary) return j;
+            return from.front();
+        };
+        const int owner = pick(group);
+        // One list: the displays in its mode contend (an unknown mode contends for both); nobody in it = the owner's.
+        auto pickList = [&](MhcStoreMode list) {
+            std::vector<int> in;
+            for (int j : group)
+                if (obs[j].mode == list || obs[j].mode == MhcStoreMode::Unknown) in.push_back(j);
+            return in.empty() ? owner : pick(in);
+        };
 
         v.owner = owner;
-        v.yields = owner != (int)i;
+        v.ownerSdr = pickList(MhcStoreMode::Sdr);
+        v.ownerHdr = pickList(MhcStoreMode::Hdr);
+        v.yieldsSdr = v.ownerSdr != (int)i;
+        v.yieldsHdr = v.ownerHdr != (int)i;
+        v.yields = obs[i].mode == MhcStoreMode::Sdr ? v.yieldsSdr
+                 : obs[i].mode == MhcStoreMode::Hdr ? v.yieldsHdr
+                                                    : (v.yieldsSdr || v.yieldsHdr);
         for (int j : group) if (j != (int)i) v.sharedWith.push_back(j);
     }
     return out;
@@ -75,6 +90,15 @@ static bool SourceGdiName(LUID adapterId, UINT32 sourceId, std::wstring& out) {
     return !out.empty();
 }
 
+// The list the display reads now: the advanced colour list in HDR, the SDR list otherwise (ACM SDR included).
+// DisplayConfig rules HDR out without a DXGI factory where it can; the fresh DXGI colour space decides the rest.
+static MhcStoreMode DisplayStoreMode(const DisplayInfo& display) {
+    if (!DisplayModeAllowsHdr(QueryDisplayColorMode(display, false))) return MhcStoreMode::Sdr;
+    bool hdr = false;
+    if (!GetDisplayHdrState(display, hdr)) return MhcStoreMode::Unknown;
+    return hdr ? MhcStoreMode::Hdr : MhcStoreMode::Sdr;
+}
+
 bool SnapshotMhcStores(MhcStoreSnapshot& out) {
     out = {};
     std::vector<DisplayInfo> displays;
@@ -111,14 +135,23 @@ bool SnapshotMhcStores(MhcStoreSnapshot& out) {
         obs.push_back(std::move(o));
     }
     out.plan = PlanMhcStores(obs);
+
+    // The lists are owned per colour mode: read it where a store is shared, and plan again.
+    bool shared = false;
+    for (size_t i = 0; i < obs.size(); i++) {
+        if (out.plan[i].sharedWith.empty()) continue;
+        shared = true;
+        out.slots[i].mode = obs[i].mode = DisplayStoreMode(displays[i]);
+    }
+    if (shared) out.plan = PlanMhcStores(obs);
     return true;
 }
 
-bool MhcSourceYieldsStore(LUID adapterId, UINT32 sourceId) {
+bool MhcSourceYieldsStore(LUID adapterId, UINT32 sourceId, bool hdrList) {
     MhcStoreSnapshot snap;
     if (!SnapshotMhcStores(snap)) return false;
     const int i = snap.Find(adapterId, sourceId);
-    return i >= 0 && snap.plan[i].yields;
+    return i >= 0 && snap.plan[i].Yields(hdrList);
 }
 
 static bool ReadMultiSz(HKEY key, const wchar_t* value, std::vector<std::wstring>& out) {

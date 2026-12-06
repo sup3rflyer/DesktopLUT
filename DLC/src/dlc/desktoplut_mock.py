@@ -410,7 +410,7 @@ class MockDesktopLutServer:
                     "expected_profile": name,
                     "windows_default": name,
                     "store": {"key": None, "device": "", "own": True, "shared": False, "yields": False,
-                              "shared_with": []},
+                              "yields_sdr": False, "yields_hdr": False, "mode": "UNKNOWN", "shared_with": []},
                 })
             if method == "windows.query_profiles":
                 mon = params.get("monitor")

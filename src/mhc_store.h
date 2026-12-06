@@ -16,24 +16,44 @@
 #include <string>
 #include <vector>
 
+//
+// A store has TWO defaults, one per list, and a display reads only the list of the mode it is in (HDR: the advanced
+// colour list; SDR and ACM SDR: the SDR list). Displays that share a store in DIFFERENT modes therefore do not
+// compete (2026-12-06: the PA32 in HDR kept the SDR list it was not using, and the BenQ in SDR showed the PA32's SDR
+// calibration). Ownership is per list: the displays in that list's mode contend for it; a list nobody is in stays
+// with the store's owner, so the owner's profile is already there when it switches mode.
+
 // ---- Pure part (tests) ----
+
+// Which of the store's two lists the display reads now. Unknown counts as both (the rule before 2026-12-06).
+enum class MhcStoreMode { Unknown, Sdr, Hdr };
 
 struct MhcStoreObservation {
     bool primary = false;
     std::wstring ownDevice;     // the display's own monitor interface path (DisplayConfig target)
     std::wstring storeDevice;   // the monitor Windows files its profiles under ("" = unknown)
+    MhcStoreMode mode = MhcStoreMode::Unknown;
 };
 
 struct MhcStoreVerdict {
     bool known = false;          // the store device was found
     bool foreign = false;        // the store is another monitor's, not this display's own
-    bool yields = false;         // another display owns this shared store: do not associate
+    bool yields = false;         // in the mode the display is in, another display holds the list: it shows that one's
+    bool yieldsSdr = false;      // another display holds the store's SDR list: do not associate an SDR profile
+    bool yieldsHdr = false;      // the same for the advanced colour list
     int owner = -1;              // observation index of the store's owner (itself when not shared)
+    int ownerSdr = -1;           // who holds the SDR list / the advanced colour list (itself when not shared)
+    int ownerHdr = -1;
     std::vector<int> sharedWith; // the other observations in the same store
+
+    bool Yields(bool hdrList) const { return hdrList ? yieldsHdr : yieldsSdr; }
+    int Owner(bool hdrList) const { return hdrList ? ownerHdr : ownerSdr; }
 };
 
 // Groups the displays by store. In a shared store the owner is the display whose own monitor the store is, else the
-// primary display, else the first observation; every other member yields. Device paths compare case-insensitively.
+// primary display, else the first observation. Each list goes, by the same order, to one of the displays in that
+// list's mode; a list no display is in stays with the owner. Every other member yields that list. Device paths
+// compare case-insensitively.
 std::vector<MhcStoreVerdict> PlanMhcStores(const std::vector<MhcStoreObservation>& obs);
 
 // What the association sweep does with one entry of a store's list.
@@ -67,6 +87,7 @@ struct MhcStoreSlot {
     std::wstring storeDevice;
     std::wstring storeKey;       // "{class}\NNNN", "" = unknown
     bool storeActive = false;    // the store's monitor is in use (DISPLAY_DEVICE_ACTIVE)
+    MhcStoreMode mode = MhcStoreMode::Unknown;   // read only for displays that share their store
 };
 
 struct MhcStoreSnapshot {
@@ -76,11 +97,14 @@ struct MhcStoreSnapshot {
 };
 
 // Every active display's store. False when DisplayConfig could not be read (callers keep the old behaviour then).
+// The colour mode is read (DisplayConfig, then a fresh DXGI factory for a display that may be in HDR) only for
+// displays that share their store: nothing extra on a PC whose displays each have their own.
 bool SnapshotMhcStores(MhcStoreSnapshot& out);
 
-// True when the display on (adapter, source) shares its store with another display that owns it: associating its
-// profile would take the owner's calibration away. False when unknown.
-bool MhcSourceYieldsStore(LUID adapterId, UINT32 sourceId);
+// True when the display on (adapter, source) shares its store with another display that holds the list of that mode
+// (hdrList: the advanced colour list): associating its profile there would take that display's calibration away.
+// False when unknown.
+bool MhcSourceYieldsStore(LUID adapterId, UINT32 sourceId, bool hdrList);
 
 // The store's SDR / advanced-colour lists, oldest first, from the current user's registry. False when the key is
 // unreadable (absent counts as empty lists).

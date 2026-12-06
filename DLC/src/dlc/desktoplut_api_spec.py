@@ -429,7 +429,8 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
             "(null when unknown).",
             {"monitor": _monitor_param(), "mode": _mode_param()},
             {"verified": "boolean", "expected_profile": "string|null", "windows_default": "string|null",
-             "store": "object|null {key, device, own, shared, yields, shared_with: [monitor]}"},
+             "store": "object|null {key, device, own, shared, yields (the asked mode's list), yields_sdr, "
+                      "yields_hdr, mode: SDR|HDR|UNKNOWN, shared_with: [monitor]}"},
             mutates_state=False,
             # Served on the pipe thread (Dispatch handles it before the GUI marshal;
             # the settings mutex makes the read safe off-thread; the Windows queries are

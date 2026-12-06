@@ -6,6 +6,7 @@
 #include "globals.h"
 #include "osd.h"
 #include "mhc.h"
+#include "mhc_store.h"
 #include "gui_mhc.h"
 #include "displayconfig.h"
 #include "windows_tonemap.h"
@@ -457,6 +458,9 @@ static void CheckMhcProfiles() {
                                                 : g_gui.monitorSettings[i].sdrMHC;
                 if (!mNow.enabled || MhcScanoutName(mNow) != expected) return;
             }
+            // Not displaced: another display holds this list of a shared colour profile store (mhc_store.h), and
+            // the re-association below would do nothing.
+            if (MhcSourceYieldsStore(displayInfo.adapterId, displayInfo.sourceId, isHDR)) return;
             std::wcout << L"MHC monitor: " << (isHDR ? L"HDR" : L"SDR") << L" profile displaced on monitor " << i
                        << L" (expected '" << expected
                        << L"', found '" << current << L"'), reapplying" << std::endl;

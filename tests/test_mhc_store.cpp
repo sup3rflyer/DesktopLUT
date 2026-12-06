@@ -17,15 +17,112 @@ const wchar_t* kPa32 = L"\\\\?\\DISPLAY#AUS322A#5&14ca04b&2&UID4353#{e6f07b5f-ee
 const wchar_t* kBenq = L"\\\\?\\DISPLAY#BNQ802E#5&14ca04b&2&UID4355#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
 const wchar_t* kLg = L"\\\\?\\DISPLAY#GSM84CD#5&14ca04b&2&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
 
-MhcStoreObservation Obs(const wchar_t* own, const wchar_t* store, bool primary = false) {
+MhcStoreObservation Obs(const wchar_t* own, const wchar_t* store, bool primary = false,
+                        MhcStoreMode mode = MhcStoreMode::Unknown) {
     MhcStoreObservation o;
     o.ownDevice = own;
     o.storeDevice = store;
     o.primary = primary;
+    o.mode = mode;
     return o;
 }
 
+const MhcStoreMode kSdr = MhcStoreMode::Sdr;
+const MhcStoreMode kHdr = MhcStoreMode::Hdr;
+
 }  // namespace
+
+// ---- One store, two lists (2026-12-06): displays in different colour modes do not compete ----
+
+TEST_CASE("mhc store: the primary in HDR and the other in SDR each hold the list they read") {
+    // The owner's desk: LG in standby, PA32 (primary) in HDR, BenQ in ACM SDR. The BenQ showed the PA32's SDR profile.
+    const auto plan = PlanMhcStores({ Obs(kPa32, kLg, true, kHdr), Obs(kBenq, kLg, false, kSdr) });
+    CHECK(plan[0].owner == 0);
+    CHECK(plan[1].owner == 0);
+    for (int i = 0; i < 2; i++) {
+        CHECK(plan[i].ownerHdr == 0);
+        CHECK(plan[i].ownerSdr == 1);
+        CHECK_FALSE(plan[i].yields);   // each shows its own calibration
+    }
+    CHECK_FALSE(plan[0].yieldsHdr);
+    CHECK(plan[0].yieldsSdr);          // the PA32 leaves the SDR list it does not read to the BenQ
+    CHECK(plan[1].yieldsHdr);
+    CHECK_FALSE(plan[1].yieldsSdr);
+    CHECK(plan[0].Yields(false));
+    CHECK_FALSE(plan[0].Yields(true));
+    CHECK(plan[1].Owner(false) == 1);
+    CHECK(plan[1].Owner(true) == 0);
+    CHECK(plan[0].sharedWith == std::vector<int>{ 1 });   // still one shared store
+}
+
+TEST_CASE("mhc store: the same, modes swapped and the primary listed second") {
+    const auto plan = PlanMhcStores({ Obs(kBenq, kLg, false, kHdr), Obs(kPa32, kLg, true, kSdr) });
+    CHECK(plan[0].ownerHdr == 0);
+    CHECK(plan[0].ownerSdr == 1);
+    CHECK_FALSE(plan[0].yields);
+    CHECK_FALSE(plan[1].yields);
+    CHECK(plan[0].yieldsSdr);
+    CHECK(plan[1].yieldsHdr);
+}
+
+TEST_CASE("mhc store: both displays in one mode - the owner keeps both lists, as before") {
+    for (MhcStoreMode mode : { kSdr, kHdr }) {
+        const auto plan = PlanMhcStores({ Obs(kBenq, kLg, false, mode), Obs(kPa32, kLg, true, mode) });
+        CHECK(plan[0].ownerSdr == 1);   // the list both read: the primary's
+        CHECK(plan[0].ownerHdr == 1);   // the list nobody reads: the owner's, ready for its mode switch
+        CHECK(plan[0].yields);
+        CHECK(plan[0].yieldsSdr);
+        CHECK(plan[0].yieldsHdr);
+        CHECK_FALSE(plan[1].yields);
+        CHECK_FALSE(plan[1].yieldsSdr);
+        CHECK_FALSE(plan[1].yieldsHdr);
+    }
+}
+
+TEST_CASE("mhc store: a display whose mode is unknown contends for both lists") {
+    // The owner unknown: nothing is taken from it.
+    auto plan = PlanMhcStores({ Obs(kPa32, kLg, true), Obs(kBenq, kLg, false, kSdr) });
+    CHECK(plan[1].yieldsSdr);
+    CHECK(plan[1].yieldsHdr);
+    CHECK(plan[1].yields);
+    CHECK_FALSE(plan[0].yields);
+    // The other one unknown, the owner in HDR: it gets the SDR list (the only one it can get), not the HDR list.
+    plan = PlanMhcStores({ Obs(kPa32, kLg, true, kHdr), Obs(kBenq, kLg) });
+    CHECK(plan[1].ownerSdr == 1);
+    CHECK(plan[1].ownerHdr == 0);
+    CHECK(plan[1].yields);             // it may be in HDR, showing the owner's
+    CHECK(plan[0].yieldsSdr);
+    CHECK_FALSE(plan[0].yields);
+}
+
+TEST_CASE("mhc store: three displays - one list each mode, by the owner order among those in it") {
+    // PA32 (primary) and LG's own display in HDR, BenQ in SDR, all filed under the LG.
+    const auto plan = PlanMhcStores({ Obs(kPa32, kLg, true, kHdr), Obs(kBenq, kLg, false, kSdr), Obs(kLg, kLg, false, kHdr) });
+    for (int i = 0; i < 3; i++) {
+        CHECK(plan[i].owner == 2);      // its own monitor
+        CHECK(plan[i].ownerHdr == 2);
+        CHECK(plan[i].ownerSdr == 1);
+    }
+    CHECK(plan[0].yields);
+    CHECK_FALSE(plan[1].yields);
+    CHECK_FALSE(plan[2].yields);
+    // Two in SDR, neither the store's own nor primary: the first of them.
+    const auto two = PlanMhcStores({ Obs(kLg, kLg, true, kHdr), Obs(kBenq, kLg, false, kSdr), Obs(kPa32, kLg, false, kSdr) });
+    CHECK(two[1].ownerSdr == 1);
+    CHECK(two[2].yields);
+    CHECK_FALSE(two[1].yields);
+}
+
+TEST_CASE("mhc store: a store of its own keeps both lists whatever the mode") {
+    const auto plan = PlanMhcStores({ Obs(kPa32, kPa32, true, kHdr), Obs(kBenq, kBenq, false, kSdr) });
+    for (int i = 0; i < 2; i++) {
+        CHECK(plan[i].ownerSdr == i);
+        CHECK(plan[i].ownerHdr == i);
+        CHECK_FALSE(plan[i].yieldsSdr);
+        CHECK_FALSE(plan[i].yieldsHdr);
+        CHECK_FALSE(plan[i].yields);
+    }
+}
 
 TEST_CASE("mhc store: every display in its own store - nobody yields") {
     const auto plan = PlanMhcStores({ Obs(kPa32, kPa32, true), Obs(kBenq, kBenq), Obs(kLg, kLg) });
