@@ -98,6 +98,7 @@
     <ClCompile Include="src\displayconfig.cpp" />
     <ClCompile Include="src\monitor_identity.cpp" />
     <ClCompile Include="src\mhc_store.cpp" />
+    <ClCompile Include="src\mhc_fallback.cpp" />
     <ClCompile Include="src\uninstall.cpp" />
     <ClCompile Include="src\uninstall_win.cpp" />
     <ClCompile Include="src\desktoplut_ipc_server.cpp" />
@@ -172,6 +173,7 @@
     <ClCompile Include="tests\test_displayconfig.cpp" />
     <ClCompile Include="tests\test_monitor_identity.cpp" />
     <ClCompile Include="tests\test_mhc_store.cpp" />
+    <ClCompile Include="tests\test_mhc_fallback.cpp" />
     <ClCompile Include="tests\test_uninstall.cpp" />
     <ClCompile Include="tests\test_hook_staging.cpp" />
     <ClCompile Include="tests\test_hub.cpp" />

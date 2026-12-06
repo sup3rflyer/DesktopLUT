@@ -813,6 +813,7 @@ static void UpdateLocalTonemapFromShared() {
 	g_beaconActive = local.beaconActive;
 	g_hdrDitherOff = local.hdrDitherOff ? 1u : 0u;
 	g_mhcPreviewWantGen = local.mhcPreviewGen;   // live edit preview: picked up by RenderLUT (MhcPreviewSync)
+	g_mhcStandingWantGen = local.mhcStandingGen; // standing MHC stages: picked up by RenderLUT (MhcStandingSync)
 	// The HDR output dither is sized for a 10-bit PQ link (shared/hdr_dither.h): note any HDR monitor below that once.
 	static uint32_t s_loggedLowBpcMask = 0;
 	for (uint32_t i = 0; i < numMons && i < 32; i++) {

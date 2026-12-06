@@ -7,6 +7,7 @@
 #include "types.h"
 #include "gui_mhc.h"   // MhcScanoutName
 #include "mhc_store.h"
+#include "mhc_fallback.h"
 #include "actions/notify.h"
 #include <algorithm>
 #include <map>
@@ -105,6 +106,9 @@ bool InstallMHC2Profile(const std::wstring& profilePath, LUID adapterLuid, UINT3
                    << std::endl;
         return true;
     }
+    // The DWM hook applies this display's calibration (mhc_fallback.h) and Windows can reach its hardware again:
+    // the hook's stage goes first, so the calibration is never on screen twice.
+    MhcFallbackBeforeAssociate(adapterLuid, sourceId, isHDR);
 
     // SDR profiles: associateAsAdvancedColor=FALSE → classified as "SDR Profile"
     // HDR profiles: associateAsAdvancedColor=TRUE → classified as "HDR Profile"
@@ -206,6 +210,7 @@ bool ReassociateMHC2Profile(const std::wstring& profileName, LUID adapterLuid, U
         return false;
     }
     if (MhcSourceYieldsStore(adapterLuid, sourceId, isHDR)) return true;   // another display holds the list (InstallMHC2Profile)
+    MhcFallbackBeforeAssociate(adapterLuid, sourceId, isHDR);              // the hook's stand-in goes first (InstallMHC2Profile)
 
     HRESULT hr = g_pfnAddAssociation(
         1,                  // WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER
@@ -346,6 +351,8 @@ void CleanupOrphanedMhcProfiles() {
         for (const auto& ms : g_gui.monitorSettings) collect(ms);
         for (const auto& ms : g_gui.parkedSettings) collect(ms);
     }
+    // What a display that Windows cannot reach holds in its hardware (mhc_fallback.h): the file is the only evidence.
+    CollectMhcFallbackKeepNames(activeProfiles);
 
     // Scan system color directory for DesktopLUT_*.icm files
     wchar_t sysDir[MAX_PATH];
@@ -602,6 +609,9 @@ static void UpdateMhcSharedStoreNotice(const MhcStoreSnapshot* stores) {
         if (slot < 0 || stores->plan[slot].sharedWith.empty()) continue;
         const MhcStoreVerdict& plan = stores->plan[slot];
         const MhcStoreMode mode = stores->slots[slot].mode;
+        // In SDR a display whose store is another monitor's shows what its own hardware was given when it was last
+        // initialised, not what the shared list holds: mhc_fallback.h decides and says what that is.
+        if (plan.foreign && mode == MhcStoreMode::Sdr) continue;
 
         // The list the display reads (both when its mode is unknown): whose profile is in it?
         for (int list = 0; list < 2 && !now.count(i); list++) {
@@ -643,8 +653,8 @@ static void UpdateMhcSharedStoreNotice(const MhcStoreSnapshot* stores) {
             const std::wstring detail =
                 std::wstring(L"Windows keeps one ") + (hdrList ? L"HDR" : L"SDR") + L" colour profile for " +
                 mons[i].name + L" and " + otherName + L" while " + storeName + L" is connected but not in use; " +
-                otherName + L" keeps its own. Turn " + storeName +
-                L" on, or unplug it, to give each display its calibration.";
+                otherName + L" keeps its own. To fix it, turn " + storeName +
+                L" on and back to standby once, or unplug it.";
             now[i] = { title, detail };
         }
     }
@@ -704,6 +714,13 @@ void VerifyAndRestoreMhcProfiles() {
     MhcStoreSnapshot stores;
     const bool haveStores = SnapshotMhcStores(stores);
     UpdateMhcSharedStoreNotice(haveStores ? &stores : nullptr);
+    // A display Windows cannot send a calibration to (mhc_fallback.h): decided again whenever there is one, or was.
+    {
+        bool anyForeign = false;
+        if (haveStores)
+            for (const MhcStoreVerdict& v : stores.plan) anyForeign = anyForeign || (v.known && v.foreign);
+        if (anyForeign || MhcFallbackEngaged()) RequestMhcFallback();
+    }
 
     int restored = 0;
     for (int i = 0; i < (int)snapshots.size(); i++) {

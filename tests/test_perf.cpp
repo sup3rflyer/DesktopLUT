@@ -1295,6 +1295,128 @@ TEST_CASE("hook: with a dynamic peak the whole frame follows the peak, not only 
     CHECK(d.differing == 0);
 }
 
+// A standing MHC stage (shared/dwm_hook_config.h DwmHookMhcStanding; src/mhc_fallback.h: a display Windows cannot send
+// a calibration to): the real RenderLUT applies the entry of the present's monitor in the entry's mode, acknowledges it
+// once drawn, leaves every other monitor / mode alone, and stops when the host withdraws it.
+TEST_CASE("hook: a standing MHC stage is drawn on its display in its mode, acknowledged, and withdrawn (WARP)") {
+    perf::Dev dev("WARP");
+    if (!dev.ok) { MESSAGE("skipped: no WARP device"); return; }
+    const int W = 96, H = 64;
+    const DXGI_FORMAT fmt = perf::DomFormat(Dom::Acm);
+    REQUIRE(fmt == DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const std::vector<unsigned char> src = perf::MakeFrame(Kind::Video, Dom::Acm, W, H);
+    // Rows as applied (row-major): R' = 0.5 R + 0.25 G, G' = 0.5 G, B' = 0.75 B. Not symmetric: a transposed upload shows.
+    const float kMatrix[9] = { 0.5f, 0.25f, 0.0f,   0.0f, 0.5f, 0.0f,   0.0f, 0.0f, 0.75f };
+    static DwmHookMhcStanding block;                     // ~790 KB: not on the stack
+    uint32_t version = 0, gen = 0, content = 0;
+    auto publish = [&](int slot, int left, int top, bool hdr) {   // one entry (slot < 0: none), as the host writes it
+        block.version = ++version;                       // odd: write in progress
+        block.magic = DWM_HOOK_MHC_STANDING_MAGIC;
+        block.gen = ++gen;
+        for (auto& e : block.entry) e.contentGen = 0;
+        if (slot >= 0) {
+            DwmHookMhcStandingEntry& e = block.entry[slot];
+            e.left = left; e.top = top; e.isHdr = hdr ? 1u : 0u;
+            e.lutSize = 256;
+            std::memcpy(e.matrix, kMatrix, sizeof(kMatrix));
+            for (int ch = 0; ch < 3; ch++)
+                for (int j = 0; j < 256; j++) e.lut[ch][j] = (float)j / 255.0f;   // identity
+            e.contentGen = ++content;
+        }
+        block.version = ++version;                       // even: complete
+        g_mhcStandingWantGen = gen;                      // what the shared config carries (dllmain.cpp)
+        return content;
+    };
+
+    HookRig rig(dev, 17);
+    REQUIRE(rig.ok);
+    const HookCfg cfg{ "acm_plain", Dom::Acm, false, false, 0, false, false, false };   // no cube, no tone map, no FALD
+    rig.Apply(cfg, W, H);
+    ID3D11Texture2D* back = perf::MakeTex(dev.dev, W, H, fmt, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+    ID3D11Texture2D* content0 = perf::MakeTex(dev.dev, W, H, fmt, D3D11_BIND_SHADER_RESOURCE, src.data(), (UINT)W * 8u);
+    REQUIRE((back && content0));
+    std::vector<RECT> full = { RECT{ 0, 0, W, H } };
+    auto present = [&]() {
+        Compose(dev.ic, back, content0, full, W, H, 0);
+        rig.Present(back, full);
+        dev.ic->Flush();
+        return perf::ReadBack(dev.dev, dev.ic, back);
+    };
+    auto maxAbs = [&](const std::vector<unsigned char>& a, const std::vector<unsigned char>& b) {
+        return perf::Compare(a, b, fmt).maxAbs;
+    };
+    std::memset(&block, 0, sizeof(block));
+    HookTestSetMhcStandingBlock(&block);
+
+    const std::vector<unsigned char> plain = present();                 // nothing published: the composed frame
+    CHECK(maxAbs(plain, src) < 1e-6);
+
+    // Another monitor's entry, and this monitor's in the other mode: not drawn here, not acknowledged.
+    publish(3, 1920, 0, false);
+    CHECK(maxAbs(present(), plain) < 1e-6);
+    CHECK(block.ackGen[3] == 0u);
+    publish(3, 0, 0, true);
+    CHECK(maxAbs(present(), plain) < 1e-6);
+    CHECK(block.ackGen[3] == 0u);
+
+    // This monitor's entry: drawn (out = sRGB-encode -> identity LUT -> decode of M * in), acknowledged.
+    const uint32_t c1 = publish(3, 0, 0, false);
+    const std::vector<unsigned char> staged = present();
+    CHECK(block.ackGen[3] == c1);
+    {
+        double worst = 0.0;
+        size_t compared = 0;
+        for (size_t i = 0; i + 7 < src.size(); i += 8) {
+            float in[3], out[3];
+            bool inRange = true;
+            for (int c = 0; c < 3; c++) {
+                uint16_t hIn, hOut;
+                std::memcpy(&hIn, &src[i + (size_t)c * 2], 2);
+                std::memcpy(&hOut, &staged[i + (size_t)c * 2], 2);
+                in[c] = perf::HalfToFloat(hIn);
+                out[c] = perf::HalfToFloat(hOut);
+                inRange = inRange && in[c] >= 0.0f && in[c] <= 1.0f;
+            }
+            if (!inRange) continue;
+            compared++;
+            for (int c = 0; c < 3; c++) {
+                const float want = kMatrix[c * 3] * in[0] + kMatrix[c * 3 + 1] * in[1] + kMatrix[c * 3 + 2] * in[2];
+                worst = std::max(worst, (double)std::fabs(out[c] - std::min(1.0f, std::max(0.0f, want))));
+            }
+        }
+        MESSAGE("standing MHC stage vs M * in over " << compared << " pixels: max |error| " << worst << " scRGB");
+        CHECK(compared > (size_t)(W * H / 4));
+        CHECK(worst < 0.01);
+        CHECK(maxAbs(staged, plain) > 0.05);             // (and it is not the plain frame)
+    }
+
+    // Same content again under a new block generation: nothing to upload, still drawn.
+    block.version = ++version; block.gen = ++gen; block.version = ++version;
+    g_mhcStandingWantGen = gen;
+    CHECK(maxAbs(present(), staged) < 1e-6);
+
+    // Withdrawn: the plain frame again.
+    publish(-1, 0, 0, false);
+    CHECK(maxAbs(present(), plain) < 1e-6);
+    g_mhcStandingWantGen = 0;                            // no stage at all (the config carries 0)
+    CHECK(maxAbs(present(), plain) < 1e-6);
+
+    // An entry the pass must refuse (a LUT size outside 2..4096): left off, the present is the plain frame, no retry.
+    {
+        publish(5, 0, 0, false);
+        block.version = ++version;
+        block.entry[5].lutSize = 5000;
+        block.version = ++version;
+        CHECK(maxAbs(present(), plain) < 1e-6);
+        CHECK(block.ackGen[5] == 0u);
+        CHECK(maxAbs(present(), plain) < 1e-6);
+    }
+
+    HookTestSetMhcStandingBlock(nullptr);
+    Rel(content0); Rel(back);
+    dev.ic->ClearState(); dev.ic->Flush();
+}
+
 // The hook creates its own shaders from dwm_hook/hook_shader_bytecode.h (nothing is compiled inside DWM's present). That
 // header must be exactly what D3DCompile makes of the current shader text with the calls the DLL used to make - a source
 // edit without regenerating it fails here.

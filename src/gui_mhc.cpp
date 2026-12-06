@@ -9,6 +9,7 @@
 #include "processing.h"
 #include "color.h"
 #include "mhc.h"
+#include "mhc_fallback.h"
 #include "displayconfig.h"
 #include <mutex>
 #include <map>
@@ -31,6 +32,9 @@
 // Update MHC active flags on the running MonitorContext
 // Called after MHC install/remove/enable toggle — tracks state for diagnostics and live preview
 void UpdateMhcFlagsLive(int monitorIndex) {
+    // The profile on a display changed: one whose calibration the DWM hook applies follows (mhc_fallback.h).
+    if (MhcFallbackEngaged()) RequestMhcFallback();
+
     // Snapshot MHC state under lock — callers may have just released the mutex
     bool sdrMhcActive, hdrMhcActive, sdrHasGs, hdrHasGs;
     bool sdrPrimEnabled, hdrPrimEnabled;

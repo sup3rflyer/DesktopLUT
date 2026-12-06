@@ -81,6 +81,27 @@ static ID3D11ShaderResourceView* s_mhcSRV = NULL;
 static ID3D11Buffer* s_mhcCB = NULL;                // b1: the matrix rows; .w = on, LUT entries, 0
 static struct { bool on; int left, top; bool hdr; } s_mhc = {};
 
+// Standing MHC stages (shared/dwm_hook_config.h DwmHookMhcStanding): the same last step of the pass, standing, for a
+// display Windows cannot send its calibration to. One slot per entry of the host's block; the preview above wins on
+// the display it edits.
+unsigned int g_mhcStandingWantGen = 0;
+static unsigned int s_standHaveGen = 0;             // the block generation the slots were synced to (0 = none)
+static HANDLE s_standMap = NULL;
+static DwmHookMhcStanding* s_standView = NULL;
+static unsigned long long s_standNextOpenTick = 0;  // a missing mapping is retried rarely, never per present
+static DwmHookMhcStanding s_standCopy;              // the seqlock copy (~394 KB: static, never on the present stack)
+struct MhcStandSlot {
+	ID3D11Texture2D* tex;                           // t6
+	ID3D11ShaderResourceView* srv;
+	ID3D11Buffer* cb;                               // b1
+	bool on;
+	int left, top;
+	bool hdr;
+	unsigned int contentGen;                        // the entry content on the texture (0 = none)
+	unsigned int refusedGen;                        // an entry content refused once: never retried
+};
+static MhcStandSlot s_stand[MAX_DWM_HOOK_MONITORS] = {};
+
 // PQ transfer function LUTs (for ICtCp tonemapping)
 ID3D11Texture2D* pqOetfTexture = NULL;
 ID3D11ShaderResourceView* pqOetfSRV = NULL;
@@ -751,6 +772,12 @@ bool HookRenderInitFailed() { return s_initFailed; }
 #ifdef DLUT_HOOK_TESTING
 int HookTestInitAttempts() { return s_initAttempts; }
 void HookTestResetInitState() { s_initFailed = false; s_initAttempts = 0; }
+// The standing MHC stages' block is the test's own memory (never the host's named section); NULL takes it away again.
+void HookTestSetMhcStandingBlock(DwmHookMhcStanding* block) {
+	s_standView = block;
+	s_standMap = NULL;
+	if (!block) g_mhcStandingWantGen = 0;   // (the next present's sync turns every slot off)
+}
 #endif
 
 void InitializeStuff(ID3D11Device* inputDevice);
@@ -771,6 +798,8 @@ static bool HookEnsureInitialized(ID3D11Device* dev)
 void ReleaseMhcPreviewMapping() {
 	if (s_mhcView) { UnmapViewOfFile(s_mhcView); s_mhcView = NULL; }
 	if (s_mhcMap) { CloseHandle(s_mhcMap); s_mhcMap = NULL; }
+	if (s_standView) { UnmapViewOfFile(s_standView); s_standView = NULL; }
+	if (s_standMap) { CloseHandle(s_standMap); s_standMap = NULL; }
 }
 
 static void ReleaseMhcPreview() {
@@ -779,6 +808,13 @@ static void ReleaseMhcPreview() {
 	RELEASE_IF_NOT_NULL(s_mhcCB)
 	s_mhc.on = false;
 	s_mhcHaveGen = 0;   // re-synced from the block on the next present (a re-initialised device starts empty)
+	for (int i = 0; i < MAX_DWM_HOOK_MONITORS; i++) {
+		RELEASE_IF_NOT_NULL(s_stand[i].srv)
+		RELEASE_IF_NOT_NULL(s_stand[i].tex)
+		RELEASE_IF_NOT_NULL(s_stand[i].cb)
+		s_stand[i] = {};
+	}
+	s_standHaveGen = 0;
 }
 
 // Picks up a new preview generation: copies the host's block (seqlock) and uploads its LUTs and matrix. The
@@ -893,6 +929,148 @@ static void MhcPreviewSync() {
 	s_mhc.left = s_mhcCopy.left;
 	s_mhc.top = s_mhcCopy.top;
 	s_mhc.hdr = s_mhcCopy.isHdr != 0;
+}
+
+// One standing entry onto its slot's texture and constant buffer (created on first use). False = refused (why).
+static bool MhcStandingUpload(MhcStandSlot& s, const DwmHookMhcStandingEntry& e, const char** why) {
+	const int n = (int)e.lutSize;
+	if (n < 2 || n > DWM_HOOK_MHC_PREVIEW_LUT_MAX) { *why = "LUT size"; return false; }
+	for (int ch = 0; ch < 3; ch++)
+		for (int j = 0; j < n; j++)
+			if (!std::isfinite(e.lut[ch][j])) { *why = "LUT value"; return false; }
+	for (int i = 0; i < 9; i++)
+		if (!std::isfinite(e.matrix[i])) { *why = "matrix value"; return false; }
+
+	if (!s.tex || !s.srv || !s.cb) {
+		RELEASE_IF_NOT_NULL(s.srv)
+		RELEASE_IF_NOT_NULL(s.tex)
+		RELEASE_IF_NOT_NULL(s.cb)
+		D3D11_TEXTURE2D_DESC td = {};
+		td.Width = DWM_HOOK_MHC_PREVIEW_LUT_MAX;
+		td.Height = 3;
+		td.MipLevels = 1;
+		td.ArraySize = 1;
+		td.Format = DXGI_FORMAT_R32_FLOAT;
+		td.SampleDesc.Count = 1;
+		td.Usage = D3D11_USAGE_DYNAMIC;
+		td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+		D3D11_BUFFER_DESC cbd = {};
+		cbd.ByteWidth = 48;   // 3 x float4 (MhcPreview in hook_shader.h)
+		cbd.Usage = D3D11_USAGE_DYNAMIC;
+		cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+		cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+		// Not EXECUTE_WITH_LOG (it throws): a refusal leaves this entry off and the pass as it was.
+		if (FAILED(device->CreateTexture2D(&td, NULL, &s.tex)) ||
+		    FAILED(device->CreateShaderResourceView((ID3D11Resource*)s.tex, NULL, &s.srv)) ||
+		    FAILED(device->CreateBuffer(&cbd, NULL, &s.cb))) {
+			RELEASE_IF_NOT_NULL(s.srv)
+			RELEASE_IF_NOT_NULL(s.tex)
+			RELEASE_IF_NOT_NULL(s.cb)
+			*why = "resource creation";
+			return false;
+		}
+	}
+	D3D11_MAPPED_SUBRESOURCE m;
+	if (FAILED(deviceContext->Map((ID3D11Resource*)s.tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+		*why = "texture map";
+		return false;
+	}
+	for (int ch = 0; ch < 3; ch++)
+		memcpy((char*)m.pData + (size_t)ch * m.RowPitch, e.lut[ch], (size_t)n * sizeof(float));
+	deviceContext->Unmap((ID3D11Resource*)s.tex, 0);
+	struct { float rows[12]; } cb;
+	static_assert(sizeof(cb) == 48, "the MHC stage constant buffer must match ByteWidth=48");
+	for (int row = 0; row < 3; row++) {
+		for (int col = 0; col < 3; col++) cb.rows[row * 4 + col] = e.matrix[row * 3 + col];
+		cb.rows[row * 4 + 3] = 0.0f;
+	}
+	cb.rows[3] = 1.0f;          // on
+	cb.rows[7] = (float)n;      // LUT entries
+	if (FAILED(deviceContext->Map((ID3D11Resource*)s.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+		*why = "constant buffer map";
+		return false;
+	}
+	memcpy(m.pData, &cb, sizeof(cb));
+	deviceContext->Unmap((ID3D11Resource*)s.cb, 0);
+	return true;
+}
+
+// Picks up a new standing-stage generation: copies the host's block (seqlock) and uploads the entries whose content
+// moved. Same rules as MhcPreviewSync: one compare when nothing moved, DWM's device context, never throws, an entry
+// refused once is not retried (no per-present work or logging), and the acknowledgement follows from RenderLUT once a
+// present of that monitor has drawn the entry.
+static void MhcStandingSync() {
+	const unsigned int want = g_mhcStandingWantGen;
+	if (want == s_standHaveGen) return;
+	if (!device || !deviceContext) return;   // a failed InitializeStuff: nothing to upload to
+	if (want == 0) {
+		bool any = false;
+		for (int i = 0; i < MAX_DWM_HOOK_MONITORS; i++) {
+			any = any || s_stand[i].on;
+			s_stand[i].on = false;
+			s_stand[i].contentGen = 0;
+		}
+		if (any) log_to_file("standing MHC stage: off");
+		s_standHaveGen = 0;
+		return;
+	}
+	if (!s_standView) {
+		const unsigned long long now = GetTickCount64();
+		if (now < s_standNextOpenTick) return;
+		s_standNextOpenTick = now + 1000;
+		s_standMap = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, DWM_HOOK_MHC_STANDING_NAME);
+		if (!s_standMap) return;
+		s_standView = (DwmHookMhcStanding*)MapViewOfFile(s_standMap, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
+		                                                sizeof(DwmHookMhcStanding));
+		if (!s_standView) { CloseHandle(s_standMap); s_standMap = NULL; return; }
+	}
+	const uint32_t v1 = *reinterpret_cast<const volatile uint32_t*>(&s_standView->version);
+	if (v1 & 1) return;   // the host is writing: next present
+	std::atomic_thread_fence(std::memory_order_acquire);
+	memcpy(&s_standCopy, (const void*)s_standView, offsetof(DwmHookMhcStanding, ackGen));
+	std::atomic_thread_fence(std::memory_order_acq_rel);
+	if (*reinterpret_cast<const volatile uint32_t*>(&s_standView->version) != v1) return;
+	if (s_standCopy.magic != DWM_HOOK_MHC_STANDING_MAGIC || s_standCopy.gen != want) return;   // block not written yet
+
+	s_standHaveGen = want;   // settled either way: every entry applied, off, or refused once
+	for (int i = 0; i < MAX_DWM_HOOK_MONITORS; i++) {
+		const DwmHookMhcStandingEntry& e = s_standCopy.entry[i];
+		MhcStandSlot& s = s_stand[i];
+		if (e.contentGen == 0) {
+			if (s.on) {
+				char msg[96];
+				snprintf(msg, sizeof(msg), "standing MHC stage: off for (%d,%d)", s.left, s.top);
+				log_to_file(msg);
+			}
+			s.on = false;
+			s.contentGen = 0;
+			continue;
+		}
+		if (s.on && s.contentGen == e.contentGen) continue;   // unchanged
+		if (s.refusedGen == e.contentGen) continue;           // refused once already
+		const char* why = "";
+		if (!MhcStandingUpload(s, e, &why)) {
+			s.on = false;
+			s.contentGen = 0;
+			s.refusedGen = e.contentGen;
+			char msg[160];
+			snprintf(msg, sizeof(msg), "standing MHC stage: entry %d content %u refused (%s)", i, e.contentGen, why);
+			log_to_file(msg);
+			continue;
+		}
+		if (!s.on || s.left != e.left || s.top != e.top || s.hdr != (e.isHdr != 0)) {
+			char msg[128];
+			snprintf(msg, sizeof(msg), "standing MHC stage: on for (%d,%d) %s, %d entries", e.left, e.top,
+			         e.isHdr ? "HDR" : "SDR", (int)e.lutSize);
+			log_to_file(msg);
+		}
+		s.on = true;
+		s.left = e.left;
+		s.top = e.top;
+		s.hdr = e.isHdr != 0;
+		s.contentGen = e.contentGen;
+	}
 }
 
 void InitializeStuff(ID3D11Device* inputDevice)
@@ -1331,8 +1509,23 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 	bool tmEnabled = (colorMode == 1 && tp && tp->enabled);
 	// Live edit preview: this monitor, in the mode the preview is for (FP16 HDR = colorMode 1; legacy / ACM SDR).
 	if (index != -1) MhcPreviewSync();
-	const bool mhcOn = index != -1 && s_mhc.on && monLeft == s_mhc.left && monTop == s_mhc.top &&
-	                   (colorMode == 1) == s_mhc.hdr && s_mhcSRV && s_mhcCB;
+	const bool mhcPreviewOn = index != -1 && s_mhc.on && monLeft == s_mhc.left && monTop == s_mhc.top &&
+	                          (colorMode == 1) == s_mhc.hdr && s_mhcSRV && s_mhcCB;
+	// Standing MHC stage: this monitor, in the mode its entry is for. The live edit preview wins on its display.
+	int mhcStandSlot = -1;
+	if (index != -1) {
+		MhcStandingSync();
+		if (!mhcPreviewOn) {
+			for (int i = 0; i < MAX_DWM_HOOK_MONITORS; i++) {
+				const MhcStandSlot& s = s_stand[i];
+				if (s.on && monLeft == s.left && monTop == s.top && (colorMode == 1) == s.hdr && s.srv && s.cb) {
+					mhcStandSlot = i;
+					break;
+				}
+			}
+		}
+	}
+	const bool mhcOn = mhcPreviewOn || mhcStandSlot >= 0;
 	// The 3D LUT stage is bypassed for this monitor: present as a monitor without a cube (tonemap and FALD
 	// still run). The host requests a full recompose with the change, so no corrected pixels linger.
 	if (lut && tp && tp->lutOff) lut = NULL;
@@ -1464,8 +1657,9 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 	const float bbW = (float)newBackBufferDesc.Width;
 	const float bbH = (float)newBackBufferDesc.Height;
 
-	// The pass runs for a LUT, tonemap or the live edit preview; FALD (which follows the pass) never meets the preview:
-	// the host holds FALD (and tone mapping) off on the previewed display (src/mhc_preview.h MhcPreviewHolds).
+	// The pass runs for a LUT, tonemap, the live edit preview or a standing MHC stage; FALD (which follows the pass)
+	// never meets either: the host holds FALD (and tone mapping) off on the previewed display (src/mhc_preview.h
+	// MhcPreviewHolds) and publishes no standing stage for a display whose FALD layer is on (src/mhc_fallback.h).
 	bool hasLutOrTonemap = (lut || tmEnabled || mhcOn);
 
 	if (hasLutOrTonemap || faldOn) {
@@ -1593,10 +1787,10 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 		if (pqEotfSRV) deviceContext->PSSetShaderResources(4, 1, &pqEotfSRV);
 		if (linearSamplerState) deviceContext->PSSetSamplers(2, 1, &linearSamplerState);
 
-		// Live edit preview (b1 + t6). Bound to NULL otherwise: the shader then reads 0 = off.
+		// Live edit preview or standing MHC stage (b1 + t6). Bound to NULL otherwise: the shader then reads 0 = off.
 		{
-			ID3D11Buffer* mcb = mhcOn ? s_mhcCB : NULL;
-			ID3D11ShaderResourceView* msrv = mhcOn ? s_mhcSRV : NULL;
+			ID3D11Buffer* mcb = mhcPreviewOn ? s_mhcCB : (mhcStandSlot >= 0 ? s_stand[mhcStandSlot].cb : NULL);
+			ID3D11ShaderResourceView* msrv = mhcPreviewOn ? s_mhcSRV : (mhcStandSlot >= 0 ? s_stand[mhcStandSlot].srv : NULL);
 			deviceContext->PSSetConstantBuffers(1, 1, &mcb);
 			deviceContext->PSSetShaderResources(6, 1, &msrv);
 		}
@@ -1834,7 +2028,10 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 
 	// Live edit preview: acknowledged only once a present of the previewed monitor has drawn it (an upload alone proves
 	// nothing — no context may sit at that position, or the monitor's HDR flag may still be debouncing).
-	if (mhcOn && s_mhcView && s_mhcView->ackGen != s_mhcHaveGen) s_mhcView->ackGen = s_mhcHaveGen;
+	if (mhcPreviewOn && s_mhcView && s_mhcView->ackGen != s_mhcHaveGen) s_mhcView->ackGen = s_mhcHaveGen;
+	// A standing stage likewise, per slot: the entry content this present drew.
+	if (mhcStandSlot >= 0 && s_standView && s_standView->ackGen[mhcStandSlot] != s_stand[mhcStandSlot].contentGen)
+		s_standView->ackGen[mhcStandSlot] = s_stand[mhcStandSlot].contentGen;
 
 	return hasLutOrTonemap || faldOn;  // Only report active when backbuffer was actually modified
 }

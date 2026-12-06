@@ -1505,6 +1505,22 @@ static bool g_mhcPreviewWanted = false;
 static int g_mhcPreviewWantedMonitor = -1;
 static DwmHookMhcPreview g_mhcPreviewWantedBlock;   // magic/left/top/isHdr/lutSize/matrix/lut as last published
 static uint32_t WriteWantedMhcPreviewBlock();   // below (PublishDwmHookMhcPreview)
+// Standing MHC stages (DwmHookMhcStanding): their own mapping, like the preview block. The wanted set is kept across a
+// shared-memory re-creation for the same reason (a re-injection must not leave the display without its calibration).
+static HANDLE g_mhcStandHandle = nullptr;
+static DwmHookMhcStanding* g_mhcStandPtr = nullptr;
+static uint32_t g_mhcStandVersion = 0;              // the block's seqlock
+static uint32_t g_mhcStandGenCounter = 0;           // last block generation written
+static uint32_t g_mhcStandContentCounter = 0;       // last entry content generation handed out
+static std::atomic<uint32_t> g_mhcStandPublished{ 0 };   // what the config carries (0 = no stage)
+struct MhcStandWanted {
+    bool used = false;
+    DwmHookMhcStandingStage stage;
+    int left = 0, top = 0;                          // where the monitor was when the entry was last written
+    uint32_t contentGen = 0;
+};
+static MhcStandWanted g_mhcStandWanted[MAX_DWM_HOOK_MONITORS];   // index = the block's slot
+static uint32_t WriteWantedMhcStandingBlock();      // below (SetDwmHookMhcStanding)
 
 static DwmHookTonemapCurve ConvertTonemapCurve(int curve) {
     switch (curve) {
@@ -1953,6 +1969,37 @@ bool CreateDwmHookSharedMemory()
     if (g_mhcPreviewWanted && WriteWantedMhcPreviewBlock() != 0)
         std::wcout << L"[DWM Hook] Live edit preview re-published to the new shared memory" << std::endl;
 
+    // The standing MHC stages' block. Not fatal: without it no stage is ever acknowledged (mhc_fallback.h says so).
+    if (!g_mhcStandPtr) {
+        bool standPreexisting = false;
+        g_mhcStandHandle = CreateHookObject(DwmHookObjectKind::SectionShared, L"Standing MHC stage block",
+            [](SECURITY_ATTRIBUTES* sa) {
+                return CreateFileMappingW(INVALID_HANDLE_VALUE, sa, PAGE_READWRITE, 0, sizeof(DwmHookMhcStanding),
+                                          DWM_HOOK_MHC_STANDING_NAME);
+            }, &standPreexisting);
+        if (g_mhcStandHandle) {
+            g_mhcStandPtr = static_cast<DwmHookMhcStanding*>(
+                MapViewOfFile(g_mhcStandHandle, FILE_MAP_WRITE, 0, 0, sizeof(DwmHookMhcStanding)));
+            if (!g_mhcStandPtr) {
+                CloseHandle(g_mhcStandHandle);
+                g_mhcStandHandle = nullptr;
+            } else if (standPreexisting) {
+                // A resident DLL may still hold this block: continue its sequences (version, generation, and the
+                // entries' content generations, which its acknowledgements name).
+                g_mhcStandVersion = (g_mhcStandPtr->version + 1u) & ~1u;
+                g_mhcStandGenCounter = (std::max)(g_mhcStandGenCounter, (uint32_t)g_mhcStandPtr->gen);
+                for (int i = 0; i < MAX_DWM_HOOK_MONITORS; i++)
+                    g_mhcStandContentCounter = (std::max)({ g_mhcStandContentCounter,
+                                                            (uint32_t)g_mhcStandPtr->entry[i].contentGen,
+                                                            (uint32_t)g_mhcStandPtr->ackGen[i] });
+            }
+        }
+        if (!g_mhcStandPtr)
+            std::wcerr << L"[DWM Hook] Standing MHC stage block unavailable: " << GetLastError() << std::endl;
+    }
+    if (WriteWantedMhcStandingBlock() != 0)
+        std::wcout << L"[DWM Hook] Standing MHC stage(s) re-published to the new shared memory" << std::endl;
+
     UpdateDwmHookSharedConfig();
     StartFaldSettleKicker();
 
@@ -2103,6 +2150,7 @@ void UpdateDwmHookSharedConfig()
     cfg.beaconSize = DWM_HOOK_BEACON_SIZE;
     cfg.hdrDitherOff = g_hdrDither.load() ? 0u : 1u;
     cfg.mhcPreviewGen = g_mhcPreviewPtr ? g_mhcPreviewPublished.load() : 0u;
+    cfg.mhcStandingGen = g_mhcStandPtr ? g_mhcStandPublished.load() : 0u;
     cfg.faldDumpRequest = g_hookFaldDumpReq.load(std::memory_order_acquire);
 
     // Use cached DXGI monitor info (refreshed on inject and WM_DISPLAYCHANGE)
@@ -2242,6 +2290,10 @@ void CloseDwmHookSharedMemory()
     if (g_mhcPreviewHandle) { CloseHandle(g_mhcPreviewHandle); g_mhcPreviewHandle = nullptr; }
     g_mhcPreviewVersion = 0;
     g_mhcPreviewPublished = 0;
+    if (g_mhcStandPtr) { UnmapViewOfFile(g_mhcStandPtr); g_mhcStandPtr = nullptr; }
+    if (g_mhcStandHandle) { CloseHandle(g_mhcStandHandle); g_mhcStandHandle = nullptr; }
+    g_mhcStandVersion = 0;
+    g_mhcStandPublished = 0;   // the wanted set stays: a new mapping publishes it again
 }
 
 // Writes the wanted block into the mapping under its seqlock with a new generation (g_dwmInjectMutex held). The
@@ -2326,6 +2378,160 @@ uint32_t DwmHookMhcPreviewAck()
 {
     std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
     return g_mhcPreviewPtr ? (uint32_t)g_mhcPreviewPtr->ackGen : 0u;
+}
+
+// ---------------------------------------------------------------------------
+// Standing MHC stages (dwm_hook_config.h DwmHookMhcStanding)
+// ---------------------------------------------------------------------------
+
+// Writes the wanted set into the mapping under its seqlock with a new block generation (g_dwmInjectMutex held).
+// Returns the generation, 0 when the mapping is down or nothing is wanted (the config then carries 0 = no stage).
+static uint32_t WriteWantedMhcStandingBlock() {
+    bool any = false;
+    for (const MhcStandWanted& w : g_mhcStandWanted) any = any || w.used;
+    if (!g_mhcStandPtr || !any) {
+        g_mhcStandPublished = 0;
+        return 0;
+    }
+    uint32_t gen = ++g_mhcStandGenCounter;
+    if (gen == 0) gen = ++g_mhcStandGenCounter;   // 0 means "no stage"
+    DwmHookMhcStanding* b = g_mhcStandPtr;
+    *reinterpret_cast<volatile uint32_t*>(&b->version) = ++g_mhcStandVersion;   // odd = write in progress
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    b->magic = DWM_HOOK_MHC_STANDING_MAGIC;
+    b->gen = gen;
+    for (int i = 0; i < MAX_DWM_HOOK_MONITORS; i++) {
+        const MhcStandWanted& w = g_mhcStandWanted[i];
+        DwmHookMhcStandingEntry& e = b->entry[i];
+        if (!w.used) {
+            e.contentGen = 0;
+            continue;
+        }
+        if (e.contentGen == w.contentGen) continue;   // this slot already holds it (the LUTs are 48 KB)
+        e.left = w.left;
+        e.top = w.top;
+        e.isHdr = w.stage.isHdr ? 1u : 0u;
+        e.lutSize = (uint32_t)w.stage.lutSize;
+        memcpy(e.matrix, w.stage.applied, sizeof(e.matrix));
+        for (int ch = 0; ch < 3; ch++)
+            memcpy(e.lut[ch], w.stage.lut[ch].data(), (size_t)w.stage.lutSize * sizeof(float));
+        e.contentGen = w.contentGen;
+    }
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    *reinterpret_cast<volatile uint32_t*>(&b->version) = ++g_mhcStandVersion;   // even = complete
+    g_mhcStandPublished = gen;
+    return gen;
+}
+
+bool SetDwmHookMhcStanding(const std::vector<DwmHookMhcStandingStage>& stages)
+{
+    bool changed = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
+        // Where each stage's monitor is now (the block keys an entry by desktop position).
+        struct Placed { const DwmHookMhcStandingStage* stage; int left, top; };
+        std::vector<Placed> placed;
+        {
+            std::lock_guard<std::mutex> settingsLock(g_monitorSettingsMutex);
+            for (const DwmHookMhcStandingStage& s : stages) {
+                if (placed.size() >= MAX_DWM_HOOK_MONITORS) break;
+                if (s.monitorIndex < 0 || s.monitorIndex >= (int)g_gui.monitors.size()) continue;
+                if (s.lutSize < 2 || s.lutSize > DWM_HOOK_MHC_PREVIEW_LUT_MAX) continue;
+                if ((int)s.lut[0].size() < s.lutSize || (int)s.lut[1].size() < s.lutSize ||
+                    (int)s.lut[2].size() < s.lutSize)
+                    continue;
+                MONITORINFO info = { sizeof(info) };
+                if (!GetMonitorInfo(g_gui.monitors[s.monitorIndex], &info)) continue;
+                placed.push_back({ &s, info.rcMonitor.left, info.rcMonitor.top });
+            }
+        }
+        // A display keeps its slot (the DLL keeps one texture per slot); a slot nothing wants any more is freed.
+        bool kept[MAX_DWM_HOOK_MONITORS] = {};
+        std::vector<int> slotOf(placed.size(), -1);
+        for (size_t p = 0; p < placed.size(); p++)
+            for (int i = 0; i < MAX_DWM_HOOK_MONITORS; i++)
+                if (g_mhcStandWanted[i].used && !kept[i] &&
+                    g_mhcStandWanted[i].stage.monitorIndex == placed[p].stage->monitorIndex &&
+                    g_mhcStandWanted[i].stage.isHdr == placed[p].stage->isHdr) {
+                    slotOf[p] = i;
+                    kept[i] = true;
+                    break;
+                }
+        for (int i = 0; i < MAX_DWM_HOOK_MONITORS; i++)
+            if (g_mhcStandWanted[i].used && !kept[i]) {
+                g_mhcStandWanted[i] = MhcStandWanted{};
+                changed = true;
+            }
+        for (size_t p = 0; p < placed.size(); p++) {
+            const DwmHookMhcStandingStage& s = *placed[p].stage;
+            int slot = slotOf[p];
+            if (slot < 0) {
+                for (int i = 0; i < MAX_DWM_HOOK_MONITORS && slot < 0; i++)
+                    if (!g_mhcStandWanted[i].used) slot = i;
+                if (slot < 0) continue;   // (cannot happen: at most MAX stages are placed)
+            }
+            MhcStandWanted& w = g_mhcStandWanted[slot];
+            bool same = w.used && w.left == placed[p].left && w.top == placed[p].top &&
+                        w.stage.lutSize == s.lutSize && memcmp(w.stage.applied, s.applied, sizeof(s.applied)) == 0;
+            for (int ch = 0; ch < 3 && same; ch++)
+                same = memcmp(w.stage.lut[ch].data(), s.lut[ch].data(), (size_t)s.lutSize * sizeof(float)) == 0;
+            if (same) continue;
+            w.used = true;
+            w.stage = s;
+            w.left = placed[p].left;
+            w.top = placed[p].top;
+            if (++g_mhcStandContentCounter == 0) ++g_mhcStandContentCounter;   // 0 means "empty slot"
+            w.contentGen = g_mhcStandContentCounter;
+            changed = true;
+        }
+        // Also when nothing changed but the mapping came back without a publish (it carries 0 while stages are wanted).
+        bool any = false;
+        for (const MhcStandWanted& w : g_mhcStandWanted) any = any || w.used;
+        if (!changed && (g_mhcStandPublished.load() != 0) == (any && g_mhcStandPtr != nullptr)) return false;
+        WriteWantedMhcStandingBlock();
+    }
+    // The config carries the generation; its render hash changes, so DWM re-composes the screen (a static desktop
+    // shows the change too).
+    UpdateDwmHookSharedConfig();
+    return true;
+}
+
+bool DwmHookMhcStandingPublished(int monitorIndex, bool isHdr)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
+    if (!g_mhcStandPtr || !g_sharedMemPtr || g_mhcStandPublished.load() == 0) return false;
+    for (const MhcStandWanted& w : g_mhcStandWanted)
+        if (w.used && w.stage.monitorIndex == monitorIndex && w.stage.isHdr == isHdr) return true;
+    return false;
+}
+
+bool DwmHookMhcStandingShown(int monitorIndex, bool isHdr)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
+    if (!g_mhcStandPtr || !g_sharedMemPtr || g_mhcStandPublished.load() == 0) return false;
+    for (int i = 0; i < MAX_DWM_HOOK_MONITORS; i++) {
+        const MhcStandWanted& w = g_mhcStandWanted[i];
+        if (w.used && w.stage.monitorIndex == monitorIndex && w.stage.isHdr == isHdr)
+            return (uint32_t)g_mhcStandPtr->ackGen[i] == w.contentGen;
+    }
+    return false;
+}
+
+bool ClearDwmHookMhcStandingFor(int monitorIndex, bool isHdr)
+{
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
+        bool found = false;
+        for (MhcStandWanted& w : g_mhcStandWanted)
+            if (w.used && w.stage.monitorIndex == monitorIndex && w.stage.isHdr == isHdr) {
+                w = MhcStandWanted{};
+                found = true;
+            }
+        if (!found) return false;
+        WriteWantedMhcStandingBlock();
+    }
+    UpdateDwmHookSharedConfig();
+    return true;
 }
 
 // ---------------------------------------------------------------------------

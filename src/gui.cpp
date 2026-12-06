@@ -15,6 +15,7 @@
 #include "display_power.h"
 #include "windows_tonemap.h"
 #include "refresh_trim.h"
+#include "mhc_fallback.h"
 #include "mhc.h"
 #include "dwm_inject.h"
 #include "dwm_hook_build.h"
@@ -854,6 +855,8 @@ void RemoveTrayIcon() {
 }
 
 void UpdateTrayIcon(bool active) {
+    // The hook applying a display's MHC calibration (mhc_fallback.h) is a software shader on screen too.
+    active = active || MhcFallbackSoftwareShown();
     HICON hIcon = LoadIcon(GetModuleHandle(nullptr),
         MAKEINTRESOURCE(active ? IDI_APPICON_ACTIVE : IDI_APPICON));
     g_gui.nid.hIcon = hIcon;
@@ -1601,7 +1604,7 @@ static bool IgnoredDuringShutdown(UINT msg) {
     case WM_HOTKEY_REGISTER: case WM_SHOW_OSD: case WM_FALD_RECOMPOSE: case WM_DWMHOOK_INJECTED:
     case WM_MHC_PROFILE_REAPPLIED: case WM_SHADER_STATE_CHANGED: case WM_CALIB_CMD: case WM_MHC_REGENERATE_MISSING:
     case WM_MHC_RELOAD_HARDWARE: case WM_WINDOWS_TONEMAP: case WM_FALD_EXEMPT_REFRESH: case WM_REFRESH_TRIM:
-    case WM_DWMHOOK_START_FAILED:
+    case WM_DWMHOOK_START_FAILED: case WM_MHC_FALLBACK:
         return true;
     default:
         return msg == WM_TASKBARCREATED;
@@ -1617,7 +1620,7 @@ static void KillAllGuiTimers(HWND hwnd) {
         FALD_RECOMPOSE_TIMER_ID, SDR_WHITE_CHECK_TIMER_ID, TOPOLOGY_PIPELINE_TIMER_ID, MHC_MATRIX_REBAKE_TIMER_ID,
         RENDER_HEALTH_TIMER_ID, RECONCILE_TIMER_ID, WINDOWS_TONEMAP_TIMER_ID, FALD_PANEL_VERDICT_TIMER_ID,
         REFRESH_TRIM_TIMER_ID,
-        DWM_HOOK_START_RETRY_TIMER_ID,
+        DWM_HOOK_START_RETRY_TIMER_ID, MHC_FALLBACK_TIMER_ID,
     };
     for (UINT_PTR id : kIds) KillTimer(hwnd, id);
 }
@@ -1830,6 +1833,7 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         RefreshHookRouting();         // a fresh routing file (no twins: no beacon session ran)
         RequestFaldFullRecompose();   // prime the hook FALD layer's clean source
         ReportUnverifiedDwmcoreOnce();
+        RequestMhcFallback();         // a display the hook stands in for (mhc_fallback.h): publish its stage now
         return 0;
 
     case WM_DWMHOOK_START_FAILED:   // a hook-mode start could not inject (StartProcessing; its transition is over)
@@ -1918,6 +1922,10 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_REFRESH_TRIM:
         ReconcileRefreshTrim("request");   // a DIP that changed, a switch, a pipe layer
+        return 0;
+
+    case WM_MHC_FALLBACK:
+        OnMhcFallbackMessage();   // a display Windows cannot send a calibration to (mhc_fallback.h)
         return 0;
 
     case WM_MHC_RELOAD_HARDWARE: {
@@ -2254,6 +2262,10 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (wParam == REFRESH_TRIM_TIMER_ID) {
             KillTimer(hwnd, REFRESH_TRIM_TIMER_ID);
             ReconcileRefreshTrim("refresh change / retry");
+            return 0;
+        }
+        if (wParam == MHC_FALLBACK_TIMER_ID) {
+            OnMhcFallbackTimer(hwnd);
             return 0;
         }
         if (wParam == MHC_BLIND_KICK_TIMER_ID) {

@@ -98,6 +98,9 @@ enum MhcReloadReason : unsigned { kMhcReloadPending = 0, kMhcReloadOverlayLoss =
 #define WM_DWMHOOK_START_FAILED  (WM_USER + 120)
 // Exit was requested while a Start/Stop/Reevaluate transition was pumping: ReplayPendingIntent posts this once idle.
 #define WM_DEFERRED_DESTROY      (WM_USER + 121)
+// Decide again which displays the DWM hook applies the MHC calibration for (mhc_fallback.h ReconcileMhcFallback;
+// any thread -> GUI thread).
+#define WM_MHC_FALLBACK          (WM_USER + 122)
 // Registered message a second launch posts to the running instance's hub window: show the active interface.
 #define DESKTOPLUT_SHOW_UI_MESSAGE L"DesktopLUT.ShowUI"
 #define ID_TRAY_SHOW        2001
@@ -132,6 +135,7 @@ const int DWM_HOOK_WATCHDOG_MAX_REINJECTS = 5;  // Max total re-injection cycles
                                                 // screen black — seen on some Windows 10 builds, see issue #3)
 const int DWM_HOOK_START_RETRY_TIMER_ID = 125;  // A hook-mode start whose injection failed tries once more after
 const int DWM_HOOK_START_RETRY_MS = 5000;       //   this wait, then falls back to the overlay (dwm_hook_stability.h)
+const int MHC_FALLBACK_TIMER_ID = 126;          // Reads the hook's acknowledgement of a standing MHC stage (mhc_fallback.h)
 const int DWM_HOOK_RESEND_TIMER_ID = 110;      // Drives shared-config resends after a modeset/HDR flip
 const int DWM_HOOK_RESEND_INTERVAL_MS = 2000;   // Resend spacing — hook needs 3 consecutive updates to
                                                 // accept an HDR flip; each resend re-enumerates DXGI fresh

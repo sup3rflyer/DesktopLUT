@@ -9,6 +9,7 @@
 #include "gui.h"
 #include "gui_mhc.h"
 #include "mhc.h"            // QueryDisplayDefaultProfile, ReassociateMHC2Profile
+#include "mhc_fallback.h"
 #include "processing.h"
 #include <cstring>
 #include <iostream>
@@ -140,6 +141,15 @@ bool BeginMhcPreview(int mon, bool hdr, MhcPreviewSession& s, std::wstring* why,
     // the edit would change on screen, so nothing to preview either.
     if (requireProfile && mhc.profileName.empty()) return fail(L"No MHC profile installed for this mode");
     if (!IsMHC2ApiAvailable()) return fail(L"MHC profiles need Windows 10 21H2 or later");
+    // A display Windows cannot send a calibration to, whose hardware holds one (mhc_fallback.h): the identity profile
+    // below would not reach it either, and the preview would be drawn on top of the calibration it holds.
+    if (!hdr) {
+        MhcFallbackReport rep;
+        if (MhcFallbackReportFor(mon, rep) &&
+            (rep.state == MhcFallbackState::Hardware || rep.state == MhcFallbackState::Stale))
+            return fail(L"Windows cannot change this display's calibration now: turn the display that is in standby on "
+                        L"and back to standby once");
+    }
 
     const MHCSettings& start = work ? *work : mhc;
     MhcPreviewSession n;
@@ -159,6 +169,8 @@ bool BeginMhcPreview(int mon, bool hdr, MhcPreviewSession& s, std::wstring* why,
         std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
         if (mon < (int)g_gui.monitorSettings.size()) MhcOf(mon, hdr).previewScanoutName = n.passthrough;
     }
+    // A display whose calibration the DWM hook applies (mhc_fallback.h): its stage goes before the preview draws.
+    if (MhcFallbackEngaged()) ReconcileMhcFallback("live edit preview");
     n.active = true;
     // The hold starts with the first publish (the hook's config carries both; the overlay reads it each frame).
     g_previewMon = mon;
@@ -323,8 +335,11 @@ void StopMhcPreviewDraw(const MhcPreviewSession& s) {
     } else {
         PublishStage(-1, false, nullptr);
     }
-    std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
-    if (s.mon >= 0 && s.mon < (int)g_gui.monitorSettings.size()) MhcOf(s.mon, s.hdr).previewScanoutName.clear();
+    {
+        std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+        if (s.mon >= 0 && s.mon < (int)g_gui.monitorSettings.size()) MhcOf(s.mon, s.hdr).previewScanoutName.clear();
+    }
+    RequestMhcFallback();   // the hook's stand-in for the display's profile returns (mhc_fallback.h)
 }
 
 void EndMhcPreview(MhcPreviewSession& s) {

@@ -91,9 +91,14 @@ struct DwmHookSharedConfig {
     // The DLL writes dumps strictly into its own hook\fald_dump\ folder, never an arbitrary path.
     uint32_t faldDumpRequest;
 
-    uint32_t _reserved[1];           // Future expansion
+    // Standing MHC stages (DwmHookMhcStanding below): the generation of the block the host last wrote, 0 = none. The
+    // last word of what was _reserved: a host that predates it leaves 0 (no stage), and a resident DLL that predates
+    // it never reads it (the host then sees no acknowledgement). Nothing is left to take: the next field needs the tail.
+    uint32_t mhcStandingGen;
 };
 static_assert(sizeof(DwmHookSharedConfig) == 464, "DwmHookSharedConfig must be 464 bytes");
+static_assert(offsetof(DwmHookSharedConfig, mhcStandingGen) == 464 - 1 * sizeof(uint32_t),
+              "mhcStandingGen must sit where _reserved[0] was");
 static_assert(offsetof(DwmHookSharedConfig, faldDumpRequest) == 464 - 2 * sizeof(uint32_t),
               "faldDumpRequest must sit where _reserved[0] was");
 static_assert(offsetof(DwmHookSharedConfig, mhcPreviewGen) == 464 - 3 * sizeof(uint32_t),
@@ -285,6 +290,46 @@ struct DwmHookMhcPreview {
 static_assert(offsetof(DwmHookMhcPreview, matrix) == 32, "DwmHookMhcPreview layout");
 static_assert(offsetof(DwmHookMhcPreview, lut) == 80, "DwmHookMhcPreview layout");
 static_assert(sizeof(DwmHookMhcPreview) == 80 + 3 * 4 * DWM_HOOK_MHC_PREVIEW_LUT_MAX + 4, "DwmHookMhcPreview layout");
+
+// ---------------------------------------------------------------------------
+// Standing MHC stages (src/mhc_fallback.h)
+// ---------------------------------------------------------------------------
+// A display whose colour-profile store belongs to another monitor (a TV in standby listed first under its source) is
+// one Windows cannot send a calibration to. While that lasts, and only when its hardware holds no calibration, the hook
+// applies the display's MHC profile itself: the same last step of the pass as the live edit preview above, standing,
+// one entry per display. The preview wins on the display it edits. The host writes the whole block under its seqlock,
+// THEN publishes its `gen` in DwmHookSharedConfig::mhcStandingGen (0 = no stage). An entry carries its own
+// `contentGen`: the DLL uploads only entries whose content moved, and writes the content generation it has DRAWN for a
+// slot to ackGen[slot] (outside the seqlock), so the host knows the resident DLL shows it.
+#define DWM_HOOK_MHC_STANDING_NAME    L"Global\\DesktopLUT_DwmHook_MhcStanding"
+#define DWM_HOOK_MHC_STANDING_MAGIC   0x53484D44u   // 'DMHS'
+
+#pragma pack(push, 4)
+struct DwmHookMhcStandingEntry {
+    uint32_t contentGen;             // 0 = empty slot; else moves whenever this entry's content does
+    int32_t  left, top;              // the monitor (DwmHookMonitorConfig match key)
+    uint32_t isHdr;                  // the mode it is for: applied only while the monitor is in it
+    uint32_t lutSize;                // entries per channel: 1024 SDR, 4096 HDR
+    uint32_t _pad[3];
+    float    matrix[9];              // as-applied linear RGB->RGB, row-major (MhcScanout::applied)
+    uint32_t _pad2[3];
+    float    lut[3][DWM_HOOK_MHC_PREVIEW_LUT_MAX];   // R, G, B: the profile's LUT entries
+};
+struct DwmHookMhcStanding {
+    volatile uint32_t version;       // seqlock: odd = write in progress, even = complete
+    uint32_t magic;                  // DWM_HOOK_MHC_STANDING_MAGIC
+    uint32_t gen;                    // the generation this block is (DwmHookSharedConfig::mhcStandingGen)
+    uint32_t _pad;
+    DwmHookMhcStandingEntry entry[MAX_DWM_HOOK_MONITORS];
+    volatile uint32_t ackGen[MAX_DWM_HOOK_MONITORS];   // written by the DLL: the contentGen it has drawn per slot
+};
+#pragma pack(pop)
+static_assert(offsetof(DwmHookMhcStandingEntry, matrix) == 32, "DwmHookMhcStandingEntry layout");
+static_assert(offsetof(DwmHookMhcStandingEntry, lut) == 80, "DwmHookMhcStandingEntry layout");
+static_assert(sizeof(DwmHookMhcStandingEntry) == 80 + 3 * 4 * DWM_HOOK_MHC_PREVIEW_LUT_MAX, "DwmHookMhcStandingEntry layout");
+static_assert(offsetof(DwmHookMhcStanding, entry) == 16, "DwmHookMhcStanding layout");
+static_assert(offsetof(DwmHookMhcStanding, ackGen) == 16 + MAX_DWM_HOOK_MONITORS * sizeof(DwmHookMhcStandingEntry),
+              "DwmHookMhcStanding layout");
 
 #define DWM_HOOK_TAIL_MAGIC          0x444C4654u   // 'TFLD'
 #define DWM_HOOK_TAIL_LAYOUT_VERSION 1u

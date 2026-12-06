@@ -117,7 +117,9 @@ extern unsigned int g_hdrDitherOff;      // 1 = host turned the HDR output dithe
 // Live edit preview (DwmHookMhcPreview): the generation the host published (0 = none). Written by dllmain.cpp from
 // every shared-config read, NOT debounced (the host drives it; the block itself carries its monitor and mode).
 extern unsigned int g_mhcPreviewWantGen;
-void ReleaseMhcPreviewMapping();         // the preview block's view + handle (DLL_PROCESS_DETACH, after the hooks are off)
+// Standing MHC stages (DwmHookMhcStanding): the generation the host published (0 = none). Same rules.
+extern unsigned int g_mhcStandingWantGen;
+void ReleaseMhcPreviewMapping();         // the preview and standing blocks' views + handles (DLL_PROCESS_DETACH, after the hooks are off)
 void ReleaseBeaconProbes();              // staging textures (UninitializeStuff)
 
 // Monitor state functions
@@ -154,6 +156,8 @@ bool HookRenderInitFailed();
 #ifdef DLUT_HOOK_TESTING
 int HookTestInitAttempts();        // InitializeStuff calls made by the apply paths since the last reset
 void HookTestResetInitState();     // a test's own "next injection"
+struct DwmHookMhcStanding;
+void HookTestSetMhcStandingBlock(DwmHookMhcStanding* block);   // the standing MHC stages read from the test's block
 #endif
 void UninitializeStuff();
 bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagRECT* rects, int numRects);

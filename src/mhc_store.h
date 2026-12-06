@@ -86,8 +86,12 @@ struct MhcStoreSlot {
     std::wstring ownDevice;
     std::wstring storeDevice;
     std::wstring storeKey;       // "{class}\NNNN", "" = unknown
+    // The display's OWN monitor's key (= storeKey when the store is its own; "" = not found). While the store is
+    // another monitor's, no API reaches this key, and its default is what the display's hardware was given when the
+    // display was last initialised (mhc_fallback.h).
+    std::wstring ownKey;
     bool storeActive = false;    // the store's monitor is in use (DISPLAY_DEVICE_ACTIVE)
-    MhcStoreMode mode = MhcStoreMode::Unknown;   // read only for displays that share their store
+    MhcStoreMode mode = MhcStoreMode::Unknown;   // read only for displays that share their store or do not own it
 };
 
 struct MhcStoreSnapshot {
@@ -98,7 +102,8 @@ struct MhcStoreSnapshot {
 
 // Every active display's store. False when DisplayConfig could not be read (callers keep the old behaviour then).
 // The colour mode is read (DisplayConfig, then a fresh DXGI factory for a display that may be in HDR) only for
-// displays that share their store: nothing extra on a PC whose displays each have their own.
+// displays that share their store or whose store is another monitor's: nothing extra on a PC whose displays each
+// have their own.
 bool SnapshotMhcStores(MhcStoreSnapshot& out);
 
 // True when the display on (adapter, source) shares its store with another display that holds the list of that mode

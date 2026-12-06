@@ -120,6 +120,26 @@ uint32_t DwmHookMhcPreviewAck();
 // new one, so this can move without a publish.
 uint32_t DwmHookMhcPreviewGen();
 
+// --- Standing MHC stages through the hook (DwmHookMhcStanding; src/mhc_fallback.h) ---
+// A display's MHC profile applied by the hook for as long as it is wanted (not an edit: no hold, no scanout change).
+struct DwmHookMhcStandingStage {
+    int monitorIndex = -1;           // its desktop position is the block's key, resolved at every write
+    bool isHdr = false;              // the mode it is for
+    float applied[9] = {};           // MhcScanout::applied
+    int lutSize = 0;
+    std::vector<float> lut[3];       // `lutSize` entries each
+};
+// The whole wanted set (empty = none). Kept while the shared memory is down and published again when it returns (a
+// re-injection). Writes and publishes only when a stage, or a monitor's position, differs from what is wanted already:
+// calling it again with the same set costs a compare. True when something was (re)published or withdrawn. Any thread.
+bool SetDwmHookMhcStanding(const std::vector<DwmHookMhcStandingStage>& stages);
+// Drops one display's stage now (the caller is about to hand its calibration back to Windows). True when it had one.
+bool ClearDwmHookMhcStandingFor(int monitorIndex, bool isHdr);
+// The stage for this display and mode is in the block the config announces (the hook may not have drawn it yet).
+bool DwmHookMhcStandingPublished(int monitorIndex, bool isHdr);
+// ...and the resident DLL has drawn exactly that content on a present of that display (an older DLL never does).
+bool DwmHookMhcStandingShown(int monitorIndex, bool isHdr);
+
 // --- FALD panel file live delivery (dwm_hook_config.h DwmHookFaldPanelBlob) ---
 // A panel file change reaches the resident hook without a re-injection: the layer keeps running on the old file until
 // the new one is built and switches between two presents (re-injecting blinked it off for ~1 s per switch).

@@ -128,6 +128,19 @@ bool SnapshotMhcStores(MhcStoreSnapshot& out) {
                 s.storeDevice = mon.DeviceID;
                 s.storeKey = MhcStoreKeyFromDriverKey(mon.DeviceKey);
                 s.storeActive = (mon.StateFlags & DISPLAY_DEVICE_ACTIVE) != 0;
+                // The display's own monitor under the same source: the first one listed in a normal setup.
+                if (EqualsI(s.storeDevice, s.ownDevice)) {
+                    s.ownKey = s.storeKey;
+                } else if (!s.ownDevice.empty()) {
+                    DISPLAY_DEVICEW own = { sizeof(own) };
+                    for (DWORD n = 1; EnumDisplayDevicesW(gdi.c_str(), n, &own, EDD_GET_DEVICE_INTERFACE_NAME);
+                         n++, own = { sizeof(own) }) {
+                        if (EqualsI(own.DeviceID, s.ownDevice)) {
+                            s.ownKey = MhcStoreKeyFromDriverKey(own.DeviceKey);
+                            break;
+                        }
+                    }
+                }
             }
         }
         o.storeDevice = s.storeDevice;
@@ -139,7 +152,7 @@ bool SnapshotMhcStores(MhcStoreSnapshot& out) {
     // The lists are owned per colour mode: read it where a store is shared, and plan again.
     bool shared = false;
     for (size_t i = 0; i < obs.size(); i++) {
-        if (out.plan[i].sharedWith.empty()) continue;
+        if (out.plan[i].sharedWith.empty() && !out.plan[i].foreign) continue;
         shared = true;
         out.slots[i].mode = obs[i].mode = DisplayStoreMode(displays[i]);
     }

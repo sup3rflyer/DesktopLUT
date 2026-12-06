@@ -6,6 +6,7 @@
 #include "dwm_inject.h"
 #include "globals.h"
 #include "gui.h"
+#include "mhc_fallback.h"
 #include "processing.h"
 #include "windows_tonemap.h"
 #include <iostream>
@@ -114,6 +115,8 @@ bool LiveLayersBusy() {
 
 ReconcileDecision ReconcileLiveLayers(const char* why) {
     if (!g_gui.hwndMain) return ReconcileDecision::None;
+    // The engine, a suspend or a FALD switch moved: a display whose calibration the DWM hook applies follows.
+    if (MhcFallbackEngaged()) RequestMhcFallback();
     ReconcileInputs in;
     in.shuttingDown = g_appShuttingDown.load();
     in.suspended = g_userStopped;

@@ -3,6 +3,7 @@
 
 #include "processing.h"
 #include "windows_tonemap.h"
+#include "mhc_fallback.h"
 #include "mhc_preview.h"   // MhcEditorNeedsOverlay
 #include "globals.h"
 #include "lut.h"
@@ -1170,6 +1171,20 @@ std::vector<DwmHookMonitorLUT> DesiredDwmHookStagingSet() {
         lut.hdrFaldPath = ms.hdrColorCorrection.fald.paramsPath;
         set.push_back(lut);
     }
+    // A display the hook applies the MHC calibration for (mhc_fallback.h) needs the hook resident. Its stage rides
+    // the shared memory, so it is listed only when no display has hook work: a hook that is resident for another
+    // display serves it as it is, without a re-injection.
+    if (set.empty() && g_dwmHookMode.load()) {
+        for (size_t i = 0; i < g_gui.monitorSettings.size() && i < g_gui.monitors.size(); i++) {
+            if (!MhcFallbackWantsLiveLayers((int)i)) continue;
+            MONITORINFO mi = { sizeof(mi) };
+            if (!GetMonitorInfo(g_gui.monitors[i], &mi)) continue;
+            DwmHookMonitorLUT lut;   // no files: the position alone
+            lut.left = mi.rcMonitor.left;
+            lut.top = mi.rcMonitor.top;
+            set.push_back(lut);
+        }
+    }
     return set;
 }
 
@@ -1198,6 +1213,10 @@ static std::vector<int> WantedPipelineMonitorsLocked() {
     for (const auto& ms : g_gui.monitorSettings) needs.push_back(MonitorNeedsProcessing(ms));
     const int forceMon = g_previewForceMonitor.load(std::memory_order_acquire);
     if (forceMon >= 0 && forceMon < (int)needs.size()) needs[(size_t)forceMon] = true;
+    // A display whose MHC calibration the DWM hook applies (mhc_fallback.h): the hook is its live layer.
+    if (g_dwmHookMode.load())
+        for (size_t i = 0; i < needs.size(); i++)
+            if (MhcFallbackWantsLiveLayers((int)i)) needs[i] = true;
     return PipelineMonitorIndices(needs, AnyDesktopGammaConfiguredLocked(), g_analysisEnabled.load());
 }
 
@@ -1491,6 +1510,7 @@ void StartProcessing() {
         StartProcessingImpl();
     }
     ReplayPendingIntent();
+    RequestMhcFallback();   // the hook came up or did not: a display it stands in for (mhc_fallback.h)
 }
 
 void StartProcessingAfterOverlayLoss() {
@@ -1507,6 +1527,7 @@ void StartProcessingAfterOverlayLoss() {
         s_restartKeepsResidentHook = false;
     }
     ReplayPendingIntent();
+    RequestMhcFallback();
 }
 
 void StopProcessing() {
@@ -1516,6 +1537,7 @@ void StopProcessing() {
         StopProcessingImpl();
     }
     ReplayPendingIntent();
+    RequestMhcFallback();   // the hook is gone: a display it stood in for says so
 }
 
 static void StopProcessingImpl() {

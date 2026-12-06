@@ -196,7 +196,8 @@ TEST_CASE("DwmHookSharedConfigEx: the FALD tuning tail sits after the frozen 464
     CHECK(offsetof(DwmHookSharedConfig, mhcPreviewGen) == 464 - 3 * 4);
     // authenticated host-triggered FALD dump request came out of _reserved next (0 = none)
     CHECK(offsetof(DwmHookSharedConfig, faldDumpRequest) == 464 - 2 * 4);
-    CHECK(offsetof(DwmHookSharedConfig, _reserved) == 464 - 1 * 4);
+    // the standing MHC stage generation took the last reserved word (0 = no stage)
+    CHECK(offsetof(DwmHookSharedConfig, mhcStandingGen) == 464 - 1 * 4);
     CHECK((reinterpret_cast<uintptr_t>(&ex.tail.fald[0]) - base) == 464 + 16);
     CHECK((reinterpret_cast<uintptr_t>(&ex.tail.fald[1]) - base) == 464 + 16 + 128);
     CHECK(sizeof(DwmHookFaldTuning) == 128);
