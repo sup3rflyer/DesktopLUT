@@ -392,6 +392,9 @@ void ImGui_ImplDX11_UpdateTexture(ImTextureData* tex)
         subResource.SysMemSlicePitch = 0;
         bd->pd3dDevice->CreateTexture2D(&desc, &subResource, &backend_tex->pTexture);
         IM_ASSERT(backend_tex->pTexture != nullptr && "Backend failed to create texture!");
+        // DesktopLUT: a removed device (driver restart) creates nothing; a view of a null texture crashes in
+        // d3d11. The texture stays WantCreate, the frame draws without it and Present reports the loss.
+        if (backend_tex->pTexture == nullptr) { IM_DELETE(backend_tex); return; }
 
         // Create texture view
         D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc;
@@ -402,6 +405,7 @@ void ImGui_ImplDX11_UpdateTexture(ImTextureData* tex)
         srvDesc.Texture2D.MostDetailedMip = 0;
         bd->pd3dDevice->CreateShaderResourceView(backend_tex->pTexture, &srvDesc, &backend_tex->pTextureView);
         IM_ASSERT(backend_tex->pTextureView != nullptr && "Backend failed to create texture!");
+        if (backend_tex->pTextureView == nullptr) { backend_tex->pTexture->Release(); IM_DELETE(backend_tex); return; }   // DesktopLUT: as above
 
         // Store identifiers
         tex->SetTexID((ImTextureID)(intptr_t)backend_tex->pTextureView);

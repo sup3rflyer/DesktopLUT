@@ -20,6 +20,9 @@ public:
     void BeginFrame(const float clearRgba[4]);
     // Presents with vsync. Returns false when the device was lost (caller re-creates next frame).
     bool Present();
+    // The device is gone (driver restart, TDR). Asked BEFORE a frame: resource creation on a removed device
+    // fails, and the ImGui backend's texture upload then hands D3D a null texture (crash 2026-12-06).
+    bool DeviceLost() const { return m_device && m_device->GetDeviceRemovedReason() != S_OK; }
 
     ID3D11Device* Device() const { return m_device; }
     ID3D11DeviceContext* Context() const { return m_context; }

@@ -200,6 +200,13 @@ void RenderFrame() {
         ScheduleDeviceRetry();
         return;
     }
+    if (g_present.DeviceLost()) {
+        // Not one more frame on a removed device: Present would report it only after the backend has
+        // already uploaded this frame's textures.
+        ReleaseImGui();
+        ScheduleDeviceRetry();
+        return;
+    }
     g_inFrame = true;
     try {
         TakeSnapshot(g_snap);
