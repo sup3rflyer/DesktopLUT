@@ -326,6 +326,16 @@ class MeasureLoopConfig:
     # pass; the owner had already flagged the "redundant 3× stable reads"). Disagreeing reads keep
     # reading to the floor and beyond exactly as before. 0 ⇒ always take the full floor.
     dark_agree_reads: int = 2
+    # WHERE the dark floor applies. Its product, a level's read-to-read chromaticity spread, is kept
+    # for GREY levels only (``<ti3>.noise.json`` → mhc_cube.dark_trust_weights; the count-lattice
+    # learner groups reads by stimulus and learns from the bright ones), so by default the floor is
+    # taken on the neutral axis. Off it the second read fed nothing but the mean, which it moved by
+    # a twentieth of a just-visible step at most (PA32UCXR 2026-12-14, HDR post-MHC pass: 186 of the
+    # 202 dark second reads were off the axis, 20.9 min of 114; read 2 against read 1 differed by
+    # 0.07 % in light at the median, 0.55 % at most; the learned count lattice is identical without
+    # them). The DIP still asks for more reads wherever its measured noise needs them. True takes
+    # the floor on every dark near-neutral patch, as before.
+    dark_floor_off_axis: bool = False
 
     # Luminance-jump settle bump (gs-wb outside-in ordering, D4) ------------
     # The outside-in alternating orders swing dark↔bright on nearly every transition. A local-
@@ -340,6 +350,20 @@ class MeasureLoopConfig:
     jump_settle_s: float = 1.0
     jump_settle_ratio: float = 8.0
     jump_settle_floor_nits: float = 10.0
+    # ... unless the panel's own dark step was MEASURED clean. A characterize run steps from full
+    # white to a dark grey and records how far the first read after the step sat from the settled
+    # ones, in light (DIP ``settle_first_read``). That is the worst drop the panel can show, so what
+    # it left behind, in nits, bounds what any patch of a run leaves on the next. Where that residue
+    # is within ``jump_settle_clean_rel`` of the patch about to be read, the presentation keeps only
+    # ``jump_settle_clean_s``: the 0.5 s a characterize run presents at, less the 0.2 s floor a
+    # characterized run presents at, so the read starts no sooner after the drop than the one that
+    # was measured. 2 % is under a third of the just-visible luminance step at 0.05 nit (6.9 %,
+    # docs/practical-thresholds.md), and the step only grows below that. No recorded step, a step
+    # shallower than ``jump_settle_ratio``, or a patch dark enough for the residue to matter: the
+    # full ``jump_settle_s``, as before. (PA32UCXR 2026-12-14: first dark read −0.11 % HDR, +0.05 %
+    # SDR after full white; 0.00007 nit.)
+    jump_settle_clean_s: float = 0.3
+    jump_settle_clean_rel: float = 0.02
 
     plausible_luminance_floor_nits: float = 1.0
     plausible_luminance_reference_floor_fraction: float = 0.04
@@ -1111,6 +1135,7 @@ class _Loop:
         # presentations carried the bump.
         self._last_presented: Optional[tuple[str, float]] = None
         self.jump_settles = 0
+        self.jump_settles_clean = 0     # ... of which kept only the clean dwell (DIP-measured dark step)
         # Meter health (the read guard in _instrument): the run-stopper latch + its evidence,
         # the current streaks, and the evidence packets (failures / self-heal restarts) the
         # check-ins and the digest carry for the LLM.
@@ -1444,6 +1469,14 @@ class _Loop:
         if prev_nits < cfg.jump_settle_ratio * max(expected, 1e-6):
             return 0.0
         self.jump_settles += 1
+        # The panel's measured dark step (DIP): where what a full white left behind is within
+        # tolerance of this patch, the clean dwell is enough.
+        residue = (self.dip.dark_step_residual_nits(min_step_ratio=cfg.jump_settle_ratio)
+                   if self.dip is not None else None)
+        if (residue is not None and cfg.jump_settle_clean_s < cfg.jump_settle_s
+                and residue <= cfg.jump_settle_clean_rel * max(expected, 1e-6)):
+            self.jump_settles_clean += 1
+            return max(0.0, cfg.jump_settle_clean_s)
         return cfg.jump_settle_s
 
     def _present_and_measure(self, patch: MeasurePatch) -> tuple[Reading, float]:
@@ -2319,17 +2352,29 @@ class _Loop:
             if self.cfg.neutral_min_reads > floor and nits >= self.cfg.neutral_floor_min_nits:
                 floor = self.cfg.neutral_min_reads
             # Dark near-neutral floor (estimate the CHROMA spread that drives dark-level trust) —
-            # only where the caller did not set this patch's read count.
-            if not requested and self.cfg.dark_min_reads > floor and nits <= self.cfg.dark_floor_max_nits:
+            # only where the caller did not set this patch's read count, and only where the estimate
+            # is kept (the neutral axis, unless ``dark_floor_off_axis``).
+            if (not requested and self.cfg.dark_min_reads > floor and nits <= self.cfg.dark_floor_max_nits
+                    and self._dark_floor_covers(patch)):
                 floor = self.cfg.dark_min_reads
         return max(floor, requested)
+
+    def _dark_floor_covers(self, patch: MeasurePatch) -> bool:
+        """Whether the dark read floor is taken on this (dark, near-neutral) patch: on a grey, whose
+        chromaticity spread the noise sidecar keeps (the same test :func:`_write_noise_sidecar`
+        applies), or anywhere near neutral when ``dark_floor_off_axis`` asks for it."""
+        if self.cfg.dark_floor_off_axis:
+            return True
+        s = patch.signal
+        return abs(s[0] - s[1]) < 1e-6 and abs(s[1] - s[2]) < 1e-6
 
     def _dark_floor_binds(self, patch: MeasurePatch) -> bool:
         """True when the DARK read floor is what raised this patch's read count above the global
         minimum — the only floor ``dark_agree_reads`` may satisfy early (the bright near-neutral
         floor averages for SNR and is never shortened). Never for a patch with a caller-set read
         count: that count replaces the dark floor (:meth:`_read_floor_for`)."""
-        if int(patch.min_reads or 0) > 0 or not self._is_near_neutral(patch):
+        if (int(patch.min_reads or 0) > 0 or not self._is_near_neutral(patch)
+                or not self._dark_floor_covers(patch)):
             return False
         nits = self._expected_patch_nits(patch)
         if not (self.cfg.dark_min_reads > self.cfg.min_reads and nits <= self.cfg.dark_floor_max_nits):
@@ -3574,6 +3619,8 @@ def run_measure_loop(
         "immediate_remeasures": immediate,
         "appended_remeasures": appended,
         "jump_settles": loop.jump_settles,
+        # ... of which kept only the clean dwell, on the DIP's measured dark step (said when any did)
+        **({"jump_settles_clean": loop.jump_settles_clean} if loop.jump_settles_clean else {}),
         "remeasure_cap": cfg.remeasure_cap,
         "remeasure_budget_remaining": max(0, loop.remeasure_budget),
         "remeasure_budget_exceeded": loop.remeasure_budget_exceeded,

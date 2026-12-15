@@ -616,10 +616,12 @@ class _Characterizer:
         cfg = self.cfg
         out: dict[str, float] = {}
         observed: dict[str, dict[str, Any]] = {}
+        first_read: dict[str, dict[str, float]] = {}
         for name, level in cfg.settle_levels.items():
             from_level = 0.0 if level >= 0.5 else 1.0
-            self._read(self._patch(from_level, label=f"settle_{name}_from", role="characterize"),
-                       phase="char:settle", read_index=-1, note="transition-from")
+            from_reading, _ = self._read(
+                self._patch(from_level, label=f"settle_{name}_from", role="characterize"),
+                phase="char:settle", read_index=-1, note="transition-from")
             patch = self._patch(level, label=f"settle_{name}", role="characterize")
             t_trans = self.clock()                       # the step happens at the first target read's show
             samples: list[tuple[float, tuple[float, float, float]]] = []   # (t_start, xyz)
@@ -655,6 +657,17 @@ class _Characterizer:
             if reached and settle_t is not None:
                 out[name] = settle_t
                 observed[name] = {"settled": True, "settle_seconds": settle_t, "reads": len(samples)}
+                # The same step in LIGHT: the first read after it against the settled tail. The ΔE
+                # test above is anchored to white, so near black it passes a read that is tens of
+                # percent off; this ratio is what tells a clean first dark read from one that still
+                # carries the bright patch before it.
+                later = [s[1][1] for s in samples[1:]][-cfg.settle_required:]   # never the first read itself
+                tail_y = sum(later) / len(later) if later else 0.0
+                if tail_y > 0 and len(later) >= 2 and from_reading.xyz is not None:
+                    first_read[name] = {"rel_y": round(samples[0][1][1] / tail_y - 1.0, 6),
+                                        "from_nits": round(float(from_reading.xyz[1]), 6),
+                                        "to_nits": round(float(tail_y), 6)}
+                    observed[name]["first_read_rel_y"] = first_read[name]["rel_y"]
             else:
                 observed[name] = {"settled": False, "reads": len(samples)}
                 self.flags.append(f"{name} settle did not stabilize within {cfg.settle_observe_reads} reads "
@@ -664,7 +677,8 @@ class _Characterizer:
                              reads=len(samples))
         # The conservative worst case is what calibration should wait out.
         settle_seconds = max(out.values()) if out else None
-        return {"settle_seconds": settle_seconds, "settle_by_level": (out or None), "observed": observed}
+        return {"settle_seconds": settle_seconds, "settle_by_level": (out or None), "observed": observed,
+                "settle_first_read": (first_read or None)}
 
     # -- drift: post-warm creep ------------------------------------------
     def creep(self) -> dict[str, Any]:
@@ -793,6 +807,7 @@ def run_characterization(
         read_overhead_s=noise.get("read_overhead_s"),
         settle_seconds=settle.get("settle_seconds"),
         settle_by_level=settle.get("settle_by_level"),
+        settle_first_read=settle.get("settle_first_read"),
         native_white_xy=native.get("white_xy"),
         native_white_nits=native.get("white_nits"),
         sustained_peak_nits=sustained["nits"],
@@ -848,6 +863,7 @@ def run_characterization(
         "eotf_points": eotf.get("points"),
         "settle_seconds": dip.settle_seconds,
         "settle_by_level": dip.settle_by_level,
+        "settle_first_read": dip.settle_first_read,
         "creep_rate_de_per_min": dip.creep_rate_de_per_min,
         "recommended_neutral_interval": dip.recommended_neutral_interval,
         "recommended_drift_threshold": dip.recommended_drift_threshold,

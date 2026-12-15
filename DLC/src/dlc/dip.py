@@ -312,6 +312,11 @@ class DisplayInstrumentProfile:
     # -- display axis -----------------------------------------------------
     settle_seconds: Optional[float] = None       # measured step-response settle (the conservative worst case)
     settle_by_level: Optional[dict[str, float]] = None   # {"bright": s, "dark": s}
+    settle_first_read: Optional[dict[str, dict[str, float]]] = None   # per settle level: {"rel_y": the
+    #   first read after the step against the settled tail (Y ratio - 1), "from_nits", "to_nits"}. The
+    #   settle seconds above are judged in ΔE against white, which says little about a dark level; this
+    #   is the same step in light. The dark entry bounds what a bright patch leaves behind on the next
+    #   dark read (measure_loop's jump dwell). Additive 2026-12-15; None = an older record.
     native_white_xy: Optional[list[float]] = None
     native_white_nits: Optional[float] = None     # brief full-field peak (the absolute clip ceiling)
     sustained_peak_nits: Optional[float] = None   # HDR: the peak the panel HOLDS under a maintained
@@ -385,6 +390,8 @@ class DisplayInstrumentProfile:
             d.pop("measured_refresh")
         if self.sustained_peak_evidence is None:
             d.pop("sustained_peak_evidence")     # older records are written exactly as before
+        if self.settle_first_read is None:
+            d.pop("settle_first_read")
         if self.peak_by_window is None:
             d.pop("peak_by_window")
         else:
@@ -418,6 +425,7 @@ class DisplayInstrumentProfile:
             read_overhead_s=_opt_float(d.get("read_overhead_s")),
             settle_seconds=_opt_float(d.get("settle_seconds")),
             settle_by_level=(dict(d["settle_by_level"]) if d.get("settle_by_level") else None),
+            settle_first_read=_settle_first_read(d.get("settle_first_read")),
             native_white_xy=_opt_xy(d.get("native_white_xy")),
             native_white_nits=_opt_float(d.get("native_white_nits")),
             sustained_peak_nits=_opt_float(d.get("sustained_peak_nits")),
@@ -484,6 +492,19 @@ class DisplayInstrumentProfile:
             return 1
         need = (sigma / tolerance_de) ** 2
         return max(1, math.ceil(need))
+
+    def dark_step_residual_nits(self, *, min_step_ratio: float = 1.0) -> Optional[float]:
+        """The light a bright patch left on the first dark read after it, in nits, as measured:
+        ``|rel_y| x to_nits`` of the ``dark`` settle step (:attr:`settle_first_read`). It is an upper
+        bound for every dimmer starting patch. ``None`` when the step was not recorded, or was not
+        at least ``min_step_ratio`` deep (then it says nothing about a drop that sharp)."""
+        step = (self.settle_first_read or {}).get("dark")
+        if not step:
+            return None
+        to_nits, from_nits = step.get("to_nits"), step.get("from_nits")
+        if not to_nits or to_nits <= 0 or not from_nits or from_nits < min_step_ratio * to_nits:
+            return None
+        return abs(step.get("rel_y", 0.0)) * to_nits
 
     def is_stale(self, today_iso: str, *, default_max_age_days: int = 180) -> bool:
         """True if older than ``max_age_days`` (this record's, else the default). A DIP
@@ -657,6 +678,19 @@ def _opt_float(v: Any) -> Optional[float]:
 
 def _opt_xy(v: Any) -> Optional[list[float]]:
     return [float(v[0]), float(v[1])] if v else None
+
+
+def _settle_first_read(v: Any) -> Optional[dict[str, dict[str, float]]]:
+    """``settle_first_read`` as stored: levels whose three numbers all read back; None when none do."""
+    if not isinstance(v, dict):
+        return None
+    out: dict[str, dict[str, float]] = {}
+    for level, rec in v.items():
+        try:
+            out[str(level)] = {k: float(rec[k]) for k in ("rel_y", "from_nits", "to_nits")}
+        except (TypeError, KeyError, ValueError):
+            continue
+    return out or None
 
 
 # ----------------------------------------------------------------------------- a DIP change that could not be written
