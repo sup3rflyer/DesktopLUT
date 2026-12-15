@@ -1263,6 +1263,9 @@ def test_verify_mhc_fallback_shape_on_a_foreign_store():
     assert ctrl.verify_mhc(0, "HDR")["fallback"] is None             # SDR only
     body = _cpp_handler_bodies().get("maintenance.verify_mhc", "")
     assert set(re.findall(r'fbj\.set\("([^"]+)"', body)) == _FALLBACK_KEYS
+    # `shown` is asked of the hook at verify time (the decision's cached value lags mhc.apply by the ack poll).
+    assert "DwmHookMhcStandingShown(mon, false)" in body
+    assert body.index("DwmHookMhcStandingShown(mon, false)") < body.index('fbj.set("shown"')
     spec = _spec_methods()["maintenance.verify_mhc"]["result"]["fallback"]
     assert all(k in spec for k in _FALLBACK_KEYS)
 
@@ -1285,6 +1288,7 @@ def test_install_mhc_reads_the_software_fallback(tmp_path, monkeypatch, fallback
     ctx = create_run("SDR", display="test", run_dir=tmp_path / "run")
     _seed_mhc_params(ctx)
     monkeypatch.setattr(_common, "make_controller", lambda args, ctx: ctrl)
+    monkeypatch.setattr(install_mhc, "_sleep", lambda s: None)   # "software, not shown" re-asks: no real wait
     result = install_mhc.build(_install_args(ctx), ctx)
     assert result.metrics["applied"] is True and result.metrics["verified"] is False
     assert result.metrics["fallback"] == fallback
@@ -1295,6 +1299,103 @@ def test_install_mhc_reads_the_software_fallback(tmp_path, monkeypatch, fallback
         assert fallback["state"] in codes[code].detail
     else:
         assert result.metrics["applied_by"] == "dwm_hook" and codes[code].severity == "medium"
+
+
+def _flip_shown_after(ctrl, n_calls: int, key: str = "0:SDR"):
+    """Wrap ctrl.verify_mhc: the hook acknowledges the stage (fallback.shown -> True) after `n_calls` reads, as the
+    C++ does a frame or two after mhc.apply (kAckPollMs). Returns the list of results read."""
+    reads: list = []
+    real = ctrl.verify_mhc
+    state = ctrl.client.transport.server.state
+
+    def verify(mon, mode):
+        out = real(mon, mode)
+        reads.append(out)
+        if len(reads) >= n_calls and key in state.mhc_fallback:
+            state.mhc_fallback[key]["shown"] = True
+        return out
+
+    ctrl.verify_mhc = verify
+    return reads
+
+
+def test_install_mhc_waits_briefly_for_the_hook_to_draw(tmp_path, monkeypatch):
+    """mhc.apply publishes the stage before dwm.exe has presented a frame with it: the first verify reads
+    `software, shown: false`. The stage re-asks (bounded, sleep injected) and records the hook as the applier
+    instead of a high-severity verify failure."""
+    from dlc.runs import create_run
+    from dlc.stages import _common, install_mhc
+
+    ctrl = CalibrationController.mock()
+    ctrl.client.transport.server.state.mhc_fallback["0:SDR"] = {
+        "state": "software", "why": "", "shown": False, "hardware_profile": None}
+    reads = _flip_shown_after(ctrl, 2)
+    sleeps: list = []
+    monkeypatch.setattr(install_mhc, "_sleep", sleeps.append)
+    ctx = create_run("SDR", display="test", run_dir=tmp_path / "run")
+    _seed_mhc_params(ctx)
+    monkeypatch.setattr(_common, "make_controller", lambda args, ctx: ctrl)
+    result = install_mhc.build(_install_args(ctx), ctx)
+    assert len(reads) == 3                      # not shown, not shown, shown: stops at the first drawn read
+    assert sleeps == [install_mhc.SHOWN_POLL_INTERVAL_S] * 2
+    assert result.metrics["applied_by"] == "dwm_hook" and result.metrics["fallback"]["shown"] is True
+    codes = {a.code for a in result.anomalies}
+    assert "applied_by_hook" in codes and "verify_failed" not in codes
+    assert result.advice["default_policy_verdict"] == "measure_post_mhc"
+
+
+def test_settle_verify_is_bounded_and_touches_nothing_else():
+    """Only "software, not shown" is re-read, at most SHOWN_POLL_ATTEMPTS times (about half a second in all); a
+    verified profile, an absent fallback or any other fallback state costs no pipe call and no sleep."""
+    from dlc.stages import install_mhc
+
+    class Ctrl:
+        def __init__(self, result):
+            self.result, self.calls = result, 0
+
+        def verify_mhc(self, mon, mode):
+            self.calls += 1
+            return self.result
+
+    waiting = {"verified": False, "fallback": {"state": "software", "why": "", "shown": False}}
+    sleeps: list = []
+    c = Ctrl(waiting)
+    assert install_mhc.settle_verify(c, 0, "SDR", waiting, sleep=sleeps.append) is waiting
+    assert c.calls == install_mhc.SHOWN_POLL_ATTEMPTS
+    assert sum(sleeps) == pytest.approx(install_mhc.SHOWN_POLL_ATTEMPTS * install_mhc.SHOWN_POLL_INTERVAL_S)
+    assert sum(sleeps) <= 0.5 + 1e-9
+    for done in ({"verified": True, "fallback": None},
+                 {"verified": False, "fallback": None},
+                 {"verified": False, "fallback": {"state": "software", "shown": True}},
+                 {"verified": False, "fallback": {"state": "not_applied", "why": "hook_down", "shown": False}},
+                 {"verified": False, "fallback": {"state": "stale", "shown": False}},
+                 None):
+        c, sleeps = Ctrl(done), []
+        assert install_mhc.settle_verify(c, 0, "SDR", done, sleep=sleeps.append) is done
+        assert c.calls == 0 and sleeps == []
+
+
+def test_calibrate_install_digest_records_the_hook_as_applier(tmp_path, monkeypatch):
+    """calibrate.py's build-install-mhc digest says who applied the profile when the software fallback is in play
+    (after the same brief re-ask as the stage), and a normal run's digest keeps its shape (no new keys)."""
+    from test_calibrate import _make
+    from dlc.stages import install_mhc
+
+    monkeypatch.setattr(install_mhc, "_sleep", lambda s: None)
+    calib = _make(tmp_path, "fb_hook")
+    state = calib.controller.client.transport.server.state
+    state.mhc_fallback["0:SDR"] = {"state": "software", "why": "", "shown": False, "hardware_profile": None}
+    _flip_shown_after(calib.controller, 2)
+    calib.run("full")
+    digest = calib.calib["stages"]["build-install-mhc"]["digest"]
+    assert digest["verified"] is False
+    assert digest["applied_by"] == "dwm_hook" and digest["fallback"]["state"] == "software"
+    assert digest["fallback"]["shown"] is True
+
+    plain = _make(tmp_path, "plain")
+    plain.run("full")
+    d = plain.calib["stages"]["build-install-mhc"]["digest"]
+    assert d["verified"] is True and "fallback" not in d and "applied_by" not in d
 
 
 _PANEL_HINT_KEYS = ("refresh_hz", "refresh_rational", "edid_luminance", "dxgi_luminance")

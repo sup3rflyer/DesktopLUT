@@ -2711,3 +2711,57 @@ TEST_CASE("MHC lumi: full-frame luminance, the bypass keeps the reported peak, u
     tags(sdr, lumi, maxCll, after);
     CHECK(lumi == doctest::Approx(80.0f).epsilon(1e-4));
 }
+
+// The identity profile DesktopLUT leaves associated after a Remove (gui_mhc.cpp EngageIdentityForDisplay) carried the
+// peak in lumi while the display's own HDR profiles carry its full-frame luminance: an OLED (1000 peak / 250 EDID
+// frame-average) read MaxFullFrameLuminance 1000 for good after a Remove. The stand-in differs from
+// BuildIdentityMHC2Params in the lumi value only (the curves, matrix, MHC2 peak and every other tag stay identical);
+// SDR and an undeclared frame-average are BuildIdentityMHC2Params exactly.
+TEST_CASE("MHC identity stand-in: lumi carries the full-frame luminance, nothing else moves") {
+    auto lumiOf = [](const std::vector<uint8_t>& data, uint32_t& off, uint32_t& size) {
+        REQUIRE(tFindTag(data, "lumi", off, size));
+        return ReadS15Fixed16(data.data() + off + 12);
+    };
+    // Bytes that differ between two generations of the same params: creation date/time (24..35), profile ID (84..99).
+    auto volatileHeader = [](size_t i) { return (i >= 24 && i < 36) || (i >= 84 && i < 100); };
+
+    const MHC2ProfileParams id = BuildIdentityMHC2Params(true, 1000.0f, L"OLED (identity)");
+    const MHC2ProfileParams oled = BuildIdentityStandInMHC2Params(true, 1000.0f, 250.0f, L"OLED (identity)");
+    CHECK(oled.fullFrameNits == 250.0f);
+    CHECK(MhcLumiNits(oled) == 250.0f);
+    CHECK(oled.peakNits == id.peakNits);
+    std::vector<uint8_t> a, b;
+    REQUIRE(GenerateMHC2Profile(id, a));
+    REQUIRE(GenerateMHC2Profile(oled, b));
+    REQUIRE(a.size() == b.size());
+    uint32_t off = 0, size = 0;
+    CHECK(lumiOf(a, off, size) == doctest::Approx(1000.0f).epsilon(1e-4));
+    CHECK(lumiOf(b, off, size) == doctest::Approx(250.0f).epsilon(1e-4));
+    uint32_t mOff = 0, mSize = 0;
+    REQUIRE(tFindTag(b, "MHC2", mOff, mSize));
+    CHECK(ReadS15Fixed16(b.data() + mOff + 16) == doctest::Approx(1000.0f).epsilon(1e-4));   // the peak stays in MHC2
+    size_t outside = 0;
+    for (size_t i = 0; i < a.size(); i++)
+        if (a[i] != b[i] && !volatileHeader(i) && !(i >= off && i < off + size)) outside++;
+    CHECK(outside == 0);
+
+    // Undeclared (0), unreadable (NaN) and SDR: the identity profile's bytes, as before.
+    for (const MHC2ProfileParams& same : { BuildIdentityStandInMHC2Params(true, 1000.0f, 0.0f, L"OLED (identity)"),
+                                           BuildIdentityStandInMHC2Params(true, 1000.0f, NAN, L"OLED (identity)") }) {
+        std::vector<uint8_t> c;
+        REQUIRE(GenerateMHC2Profile(same, c));
+        REQUIRE(c.size() == a.size());
+        size_t diff = 0;
+        for (size_t i = 0; i < a.size(); i++) diff += a[i] != c[i] && !volatileHeader(i);
+        CHECK(diff == 0);
+    }
+    const MHC2ProfileParams sdr = BuildIdentityStandInMHC2Params(false, 1000.0f, 250.0f, L"SDR (identity)");
+    CHECK(sdr.fullFrameNits == 0.0f);
+    std::vector<uint8_t> s0, s1;
+    REQUIRE(GenerateMHC2Profile(BuildIdentityMHC2Params(false, 1000.0f, L"SDR (identity)"), s0));
+    REQUIRE(GenerateMHC2Profile(sdr, s1));
+    REQUIRE(s0.size() == s1.size());
+    size_t sdrDiff = 0;
+    for (size_t i = 0; i < s0.size(); i++) sdrDiff += s0[i] != s1[i] && !volatileHeader(i);
+    CHECK(sdrDiff == 0);
+}

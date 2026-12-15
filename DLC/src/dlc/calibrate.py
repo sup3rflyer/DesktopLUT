@@ -5356,12 +5356,20 @@ class Calibration:
             self._state["mhc_params"] = params
             _common.save_dlc_state(self.ctx, self._state)
             profile_name = applied.get("profile_name") if isinstance(applied, dict) else None
-            verify_ok = bool(verified.get("verified")) if isinstance(verified, dict) else False
+            from .stages import install_mhc as _install_mhc
+            # A display whose colour store is another monitor's: the DWM hook draws the profile (C++
+            # src/mhc_fallback.h), acknowledged a frame or two after mhc.apply — re-ask briefly, then record who
+            # applied it (only then: a normal run's digest keeps its shape).
+            verified = _install_mhc.settle_verify(self.controller, self.monitor, self.mode, verified)
+            verify_ok, fallback, _via_hook, applied_by = _install_mhc.applied_by(verified)
             digest = {"primaries": params["primaries"], "white_xy": [wx, wy],
                       "white_provenance": white.provenance,
                       "measured_white": params.get("measured_white"),
                       "white_de_vs_d65": derive.metrics.get("measured_white_de2000_vs_d65"),
                       "profile_name": profile_name, "verified": verify_ok}
+            if fallback is not None:
+                digest["fallback"] = fallback
+                digest["applied_by"] = applied_by
             if spec.is_hdr and params.get("peak_chroma"):
                 # Standalone-D65 evidence: the cold-channel-limited Peak-Chroma luminance the
                 # closed-loop refine will hold D65 to (see stage_refine_mhc_cube). Carries the
@@ -10717,13 +10725,18 @@ class Calibration:
             self._state["mhc_params"] = params
             _common.save_dlc_state(self.ctx, self._state)
             profile_name = applied.get("profile_name") if isinstance(applied, dict) else None
-            verify_ok = bool(verified.get("verified")) if isinstance(verified, dict) else False
+            from .stages import install_mhc as _install_mhc
+            verified = _install_mhc.settle_verify(self.controller, self.monitor, self.mode, verified)
+            verify_ok, fallback, _via_hook, applied_by = _install_mhc.applied_by(verified)
             digest = {"primaries": params["primaries"], "white_xy": [wx, wy],
                       "white_provenance": white.provenance,
                       "measured_white": params.get("measured_white"),
                       "base_cube": (params.get("base_lut") or {}).get("cube_path"),
                       "profile_name": profile_name, "verified": verify_ok,
                       "seeded_from": params.get("seeded_from")}
+            if fallback is not None:
+                digest["fallback"] = fallback
+                digest["applied_by"] = applied_by
             if params.get("dark_floor"):
                 digest["dark_floor"] = params["dark_floor"]
             sanity = self._mhc_foundation_sanity_check()

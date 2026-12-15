@@ -979,7 +979,9 @@ static std::wstring EngageIdentityForDisplay(int monitorIndex, bool isHDR, float
         if (monitorIndex >= 0 && monitorIndex < (int)g_gui.monitorNames.size())
             monitorName = g_gui.monitorNames[monitorIndex];
     }
-    MHC2ProfileParams params = BuildIdentityMHC2Params(isHDR, peakNits, monitorName + L" (identity)");
+    // The display's full-frame luminance in lumi, as its HDR profiles carry it (BuildMHC2ParamsForPerm).
+    MHC2ProfileParams params = BuildIdentityStandInMHC2Params(
+        isHDR, peakNits, isHDR ? MhcEdidFullFrameNits(monitorIndex) : 0.0f, monitorName + L" (identity)");
 
     std::vector<uint8_t> profileData;
     if (!GenerateMHC2Profile(params, profileData)) return L"";

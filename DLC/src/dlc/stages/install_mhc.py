@@ -9,10 +9,56 @@ install/verify outcome; the assistant judges whether to proceed to measurement.
 from __future__ import annotations
 
 import sys
+import time
+from typing import Any, Callable, Optional
 
 from ..runs import RunContext
 from ..stage import StageResult
 from . import _common
+
+# The DWM hook acknowledges a freshly published standing stage (C++ src/mhc_fallback.h) only once dwm.exe has
+# presented a frame with it, so a maintenance.verify_mhc straight after mhc.apply can read `fallback.shown: false`
+# for a profile that is on screen a frame or two later. While the report is "software, not shown yet", re-ask a few
+# times (about half a second in all) before calling it a verify failure. Module-level so tests stay instant.
+SHOWN_POLL_INTERVAL_S = 0.1
+SHOWN_POLL_ATTEMPTS = 5
+_sleep: Callable[[float], None] = time.sleep
+
+
+def _awaiting_hook(verified: Any) -> bool:
+    """Windows did not verify, and the software fallback says the hook has the stage but has not drawn it yet."""
+    if not isinstance(verified, dict) or verified.get("verified"):
+        return False
+    fallback = verified.get("fallback")
+    return isinstance(fallback, dict) and fallback.get("state") == "software" and fallback.get("shown") is not True
+
+
+def settle_verify(controller, monitor: int, mode: str, verified: Any, *,
+                  sleep: Optional[Callable[[float], None]] = None,
+                  attempts: Optional[int] = None, interval_s: Optional[float] = None) -> Any:
+    """``verified`` (a ``maintenance.verify_mhc`` result), re-read while the hook has yet to draw the profile
+    (bounded: ``attempts`` × ``interval_s``). Any other result comes back unchanged without a pipe call."""
+    sleep = sleep if sleep is not None else _sleep
+    attempts = SHOWN_POLL_ATTEMPTS if attempts is None else attempts
+    interval_s = SHOWN_POLL_INTERVAL_S if interval_s is None else interval_s
+    for _ in range(max(0, attempts)):
+        if not _awaiting_hook(verified):
+            break
+        sleep(interval_s)
+        verified = controller.verify_mhc(monitor, mode)
+    return verified
+
+
+def applied_by(verified: Any) -> tuple[bool, Optional[dict], bool, Optional[str]]:
+    """``(verify_ok, fallback, via_hook, applied_by)`` from a ``maintenance.verify_mhc`` result. Windows never
+    verifies a profile on a display whose colour store is another monitor's (a standby TV listed first): DesktopLUT's
+    DWM hook then draws it (C++ src/mhc_fallback.h). Drawn = the meter sees the profile."""
+    verify_ok = bool(verified.get("verified")) if isinstance(verified, dict) else False
+    fallback = verified.get("fallback") if isinstance(verified, dict) else None
+    fallback = fallback if isinstance(fallback, dict) else None
+    via_hook = (not verify_ok and fallback is not None and fallback.get("state") == "software"
+                and fallback.get("shown") is True)
+    return verify_ok, fallback, via_hook, ("windows" if verify_ok else ("dwm_hook" if via_hook else None))
 
 
 def build(args, ctx: RunContext) -> StageResult:
@@ -85,7 +131,7 @@ def build(args, ctx: RunContext) -> StageResult:
             result.action(f"pushed base grayscale ({base['point_count']} points)")
         applied = controller.apply_mhc(monitor, mode)
         result.action("applied MHC (GenerateAndInstallMhcProfile)")
-        verified = controller.verify_mhc(monitor, mode)
+        verified = settle_verify(controller, monitor, mode, controller.verify_mhc(monitor, mode))
         result.action("verified MHC association")
     except Exception as exc:  # noqa: BLE001
         result.fail("apply_error", f"MHC push/apply failed: {type(exc).__name__}: {exc}")
@@ -107,13 +153,7 @@ def build(args, ctx: RunContext) -> StageResult:
     if not install_ok:
         result.anomaly("apply_unconfirmed",
                        "mhc.apply returned ok but did not confirm an applied profile", "high")
-    verify_ok = bool(verified.get("verified")) if isinstance(verified, dict) else False
-    # Windows never verifies a profile on a display whose colour store is another monitor's (a standby TV listed
-    # first): DesktopLUT's DWM hook then draws it (C++ src/mhc_fallback.h). Drawn = the meter sees the profile.
-    fallback = verified.get("fallback") if isinstance(verified, dict) else None
-    fallback = fallback if isinstance(fallback, dict) else None
-    via_hook = (not verify_ok and fallback is not None and fallback.get("state") == "software"
-                and fallback.get("shown") is True)
+    verify_ok, fallback, via_hook, applied_by_who = applied_by(verified)
     if via_hook:
         result.anomaly("applied_by_hook",
                        "Windows cannot reach this display's hardware (its colour store is another monitor's); "
@@ -132,7 +172,7 @@ def build(args, ctx: RunContext) -> StageResult:
         "profile_name": profile_name,
         "applied": install_ok,
         "verified": verify_ok,
-        "applied_by": "windows" if verify_ok else ("dwm_hook" if via_hook else None),
+        "applied_by": applied_by_who,
         "fallback": fallback,
         "base_grayscale_points": base["point_count"],
     }

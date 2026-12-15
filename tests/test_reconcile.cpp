@@ -536,3 +536,27 @@ TEST_CASE("analysis: overlay mode restarts the overlay for another display set, 
     CHECK_FALSE(AnalysisNeedsOverlayRestart(false, true, true, false));   // nothing needed any more: the reconcile stops
     CHECK_FALSE(AnalysisNeedsOverlayRestart(true, true, true, true));     // hook mode: the analysis-only thread
 }
+
+// mhc.apply during a calibration session for a display the hook stands in for (mhc_fallback.h): the pipeline already
+// runs for another display's overlay work, and the hook is idle (the start had no hook work, or the watchdog stood
+// down). DesiredDwmHookStagingSet then lists the display by position alone. The pipe's bring-up
+// (BringUpMhcFallbackHookForPipe) restarts exactly when this is stale; a resident hook serves the stage through the
+// shared memory, and a hook lost while it had work stays the watchdog's.
+TEST_CASE("hook staging: an MHC fallback stage on an idle running pipeline needs the hook injected") {
+    const DwmHookMonitorLUT kBenqStage = Entry(kTv);   // no files: the standing stage rides the shared memory
+    HookStaging idle;
+    idle.hookActive = false;
+    idle.hookIdle = true;
+    idle.restartInjects = true;   // MhcFallbackWantsLiveLayers is a live-layer need
+    idle.identified = { kPa, kTv };
+    idle.desired = { kBenqStage };
+    CHECK(DecideHookStale(idle));
+    CHECK_FALSE(DecideHookStale(AfterReinject(idle)));
+
+    HookStaging watchdogs = idle;   // lost while it had work: the watchdog re-injects (or its give-up stands)
+    watchdogs.hookIdle = false;
+    CHECK_FALSE(DecideHookStale(watchdogs));
+
+    // Resident for nothing in particular (injected with the stage's position earlier): serves it as it is.
+    CHECK_FALSE(DecideHookStale(Resident({ kBenqStage }, { kBenqStage }, { kPa, kTv })));
+}

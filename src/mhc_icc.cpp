@@ -1276,6 +1276,13 @@ MHC2ProfileParams BuildIdentityMHC2Params(bool isHDR, float peakNits, const std:
     return params;
 }
 
+MHC2ProfileParams BuildIdentityStandInMHC2Params(bool isHDR, float peakNits, float fullFrameNits,
+                                                 const std::wstring& monitorName) {
+    MHC2ProfileParams params = BuildIdentityMHC2Params(isHDR, peakNits, monitorName);
+    params.fullFrameNits = isHDR ? fullFrameNits : 0.0f;   // MhcLumiNits refuses a bad number / one above the peak
+    return params;
+}
+
 bool WriteMHC2Profile(const std::vector<uint8_t>& data, const std::wstring& filePath) {
     std::ofstream file(filePath, std::ios::binary);
     if (!file.is_open()) {

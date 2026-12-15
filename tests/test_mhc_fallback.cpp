@@ -326,3 +326,15 @@ TEST_CASE("mhc fallback: a standing stage follows its display, never the index, 
     CHECK(ResolveMhcStandingDisplay(2, L"", { pa32, benq }) == -1);
     CHECK(ResolveMhcStandingDisplay(-1, L"", { pa32 }) == -1);
 }
+
+// maintenance.verify_mhc straight after mhc.apply (C++ DoVerifyMhc): the decision ran before dwm.exe presented the new
+// stage and cached "not shown" until the acknowledgement poll. The verify asks the hook again, for Software only.
+TEST_CASE("mhc fallback: verify reads the hook's acknowledgement live, for a display the hook stands in for only") {
+    CHECK(MhcFallbackShownNow(MhcFallbackState::Software, false, true));     // drawn since the decision ran
+    CHECK(MhcFallbackShownNow(MhcFallbackState::Software, true, false));     // the decision saw it drawn
+    CHECK_FALSE(MhcFallbackShownNow(MhcFallbackState::Software, false, false));   // not drawn yet: still pending
+    for (MhcFallbackState s : { MhcFallbackState::Off, MhcFallbackState::Hardware, MhcFallbackState::NotApplied,
+                                MhcFallbackState::Stale }) {
+        CHECK_FALSE(MhcFallbackShownNow(s, false, true));   // an acknowledgement never makes another state "drawn"
+    }
+}

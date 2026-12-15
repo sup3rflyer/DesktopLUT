@@ -1754,6 +1754,11 @@ void DoMhcSetBaseLut(const JsonValue& p, JsonValue& result, std::string& error) 
 // applies to a display Windows cannot reach (mhc_fallback.h: the DWM hook stands in) waited there unseen, and the
 // session measured the bare panel as the calibrated one. The pipe brings the hook up itself, as ReapplyProcessing does
 // for every other layer it applies; a user Suspend gives way to it, visibly. Outside a session the reconcile does it.
+// Running already is not enough: a pipeline that runs for another display's overlay work with no hook work anywhere
+// started idle (no injection) or stood the watchdog down (DwmHookIdle), and nothing re-injects for this stage while
+// the session holds the reconcile. act::HookStale is the reconcile's own test for exactly that (idle, and a restart
+// would inject: DesiredDwmHookStagingSet lists this display); a hook that is resident serves the stage through the
+// shared memory, and one lost while it had work is the watchdog's (both: not stale, nothing to do here).
 static void BringUpMhcFallbackHookForPipe(int mon, const char* why) {
     if (!IsCalibrationOrLiveEditActive() || !g_dwmHookMode.load()) return;
     MhcFallbackReport r;
@@ -1763,8 +1768,9 @@ static void BringUpMhcFallbackHookForPipe(int mon, const char* why) {
         act::ResumeLiveLayersForPipe();
         ReconcileMhcFallback(why);   // not suspended any more: the display's stage is a live-layer need
     }
-    if (!MhcFallbackWantsLiveLayers(mon) || g_gui.isRunning) return;   // running: a start / the watchdog owns the hook
-    ReapplyProcessing();             // starts the live layers; the injection carries the stage
+    if (!MhcFallbackWantsLiveLayers(mon)) return;
+    if (g_gui.isRunning && !act::HookStale()) return;   // running with the hook resident, or the watchdog's to bring back
+    ReapplyProcessing();             // (re)starts the live layers; the injection carries the stage
     ReconcileMhcFallback(why);
 }
 
@@ -1919,6 +1925,12 @@ void DoVerifyMhc(const JsonValue& p, JsonValue& result, std::string& error) {
     // Software fallback state (mhc_fallback.h, SDR only): null when off or HDR.
     MhcFallbackReport fb;
     if (!isHDR && MhcFallbackReportFor(mon, fb) && fb.state != MhcFallbackState::Off) {
+        // The decision reads the hook's acknowledgement when it runs: mhc.apply runs it before dwm.exe has presented
+        // the new stage, and the next read is the acknowledgement poll (kAckPollMs) — a verify in between read a
+        // stale "not shown" for a profile on screen. Ask the hook now. Only g_dwmInjectMutex is taken (this thread
+        // holds no lock here); the decision's own state is left to the poll.
+        if (fb.state == MhcFallbackState::Software && !fb.shown)
+            fb.shown = MhcFallbackShownNow(fb.state, fb.shown, DwmHookMhcStandingShown(mon, false));
         JsonValue fbj = JObj();
         fbj.set("state", JStr(MhcFallbackStateName(fb.state)));
         fbj.set("why", JStr(MhcFallbackWhyName(fb.why)));

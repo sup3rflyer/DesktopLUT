@@ -153,6 +153,12 @@ bool IsMhcIdentityProfileName(const std::wstring& name, bool* outIsHDR = nullptr
 // 1D-cube / WB / DG / correction-GS all off (identity LUTs), isHDR + peakNits carried so the lumi
 // tag and MHC2 MinCLL/MaxCLL match what the mode's normal profile carries.
 MHC2ProfileParams BuildIdentityMHC2Params(bool isHDR, float peakNits, const std::wstring& monitorName);
+// The identity profile DesktopLUT associates on a display (Remove, disable, calibration.enter: it stays associated with
+// nothing of ours running): BuildIdentityMHC2Params plus, in HDR, the display's max full-frame luminance for the lumi
+// tag (MhcLumiNits), as its own HDR profiles carry it — an OLED (1000 peak / 250 frame-average) must not read 1000 as
+// its full-frame luminance after a Remove. Only the lumi value differs; 0 / SDR = BuildIdentityMHC2Params exactly.
+MHC2ProfileParams BuildIdentityStandInMHC2Params(bool isHDR, float peakNits, float fullFrameNits,
+                                                 const std::wstring& monitorName);
 
 // ============================================================================
 // MHC Profile State

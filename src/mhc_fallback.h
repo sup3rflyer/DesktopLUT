@@ -199,6 +199,13 @@ inline ULONGLONG NextMhcFallbackStagedTick(bool prevStaged, MhcFallbackState pre
     return prevTick;
 }
 
+// maintenance.verify_mhc's `shown`: the last decision's, or, for a display the hook stands in for, what the hook has
+// acknowledged by now (the decision reads the acknowledgement only when it runs: mhc.apply runs it before dwm.exe
+// has presented the new stage). Never makes a display that is not in Software read as drawn.
+inline bool MhcFallbackShownNow(MhcFallbackState state, bool decidedShown, bool hookAcknowledged) {
+    return state == MhcFallbackState::Software && (decidedShown || hookAcknowledged);
+}
+
 // ---- Windows part ----
 
 struct MhcFallbackReport {
