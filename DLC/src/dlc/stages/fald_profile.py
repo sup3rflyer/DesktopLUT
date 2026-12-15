@@ -696,12 +696,23 @@ SEAM_OPTIONS = ("abort", "proceed")
 LOCAL_DIMMING_TECH_WORDS = ("mini", "fald", "local", "zone")
 
 
-def panel_class_concern(tech: Optional[str], zones: Any) -> Optional[str]:
+def panel_class_concern(tech: Optional[str], zones: Any, emission: Optional[str] = None) -> Optional[str]:
     """Why the FALD profiling flow should NOT run on this panel unasked, from the profile's ``panel`` record (mechanical
-    string / number tests only — the decision is the LLM's): ``"oled"`` (``panel.tech`` names OLED: ~40 min of static
-    windows, a placement aid held for minutes and full-white peak windows — burn-in / retention risk, and no backlight
-    zones to model), ``"no_local_dimming"`` (no ``backlight_zones`` and a tech naming none of mini / FALD / local /
-    zone), or ``None`` (a zone-dimmed panel — the PA32UCXR's "mini-LED IPS" with 2304 zones)."""
+    string / number tests only — the decision is the LLM's): ``"oled"`` (~40 min of static windows, a placement aid held
+    for minutes and full-white peak windows — burn-in / retention risk, and no backlight zones to model),
+    ``"no_local_dimming"``, or ``None`` (a zone-dimmed panel — the PA32UCXR's "mini-LED IPS" with 2304 zones).
+
+    A stated ``panel.emission`` (``emission``: ``oled`` / ``backlight_global`` / ``backlight_local``) IS the class:
+    the owner's word outranks what the tech string seems to say (a "mini-LED" whose dimming is off and stated
+    ``backlight_global`` has no zones to model; an oddly named panel stated ``backlight_local`` passes). Without one:
+    ``panel.tech`` naming OLED, else no ``backlight_zones`` and a tech naming none of mini / FALD / local / zone."""
+    stated = str(emission or "").strip().lower().replace("-", "_")
+    if stated == "oled":
+        return "oled"
+    if stated == "backlight_global":
+        return "no_local_dimming"
+    if stated == "backlight_local":
+        return None
     t = str(tech or "").lower()
     if "oled" in t:
         return "oled"
@@ -711,7 +722,8 @@ def panel_class_concern(tech: Optional[str], zones: Any) -> Optional[str]:
 
 
 def _target_panel(args) -> dict[str, Any]:
-    """The run's display as the profile records it: ``{display, tech, backlight_zones, source[, error]}``. ``--simulate``
+    """The run's display as the profile records it: ``{display, tech, backlight_zones, emission, source[, error]}``
+    (``emission`` = the STATED ``panel.emission``, None when the profile does not state one). ``--simulate``
     without ``--profile`` is the synthetic rehearsal display (:meth:`Profile.synthetic` — the mini-LED the synthetic
     FALD panel models); a profile that cannot be read, or has no display on the monitor, leaves the class unknown."""
     from .. import calibration_profile as cp
@@ -721,14 +733,15 @@ def _target_panel(args) -> dict[str, Any]:
         try:
             profile, source = cp.load_profile(getattr(args, "profile", None)), "profile"
         except Exception as exc:  # noqa: BLE001 - an unreadable profile is evidence for the seam, not a crash
-            return {"display": None, "tech": None, "backlight_zones": None, "source": "unavailable",
+            return {"display": None, "tech": None, "backlight_zones": None, "emission": None, "source": "unavailable",
                     "error": f"{type(exc).__name__}: {exc}"}
     try:
         disp = profile.display_for(args.monitor)
     except KeyError as exc:
-        return {"display": None, "tech": None, "backlight_zones": None, "source": source,
+        return {"display": None, "tech": None, "backlight_zones": None, "emission": None, "source": source,
                 "error": str(exc.args[0] if exc.args else exc)}
-    return {"display": disp.name, "tech": disp.panel.tech, "backlight_zones": disp.panel.backlight_zones, "source": source}
+    return {"display": disp.name, "tech": disp.panel.tech, "backlight_zones": disp.panel.backlight_zones,
+            "emission": disp.panel.emission, "source": source}
 
 
 def _decide_args(args) -> tuple[dict[str, tuple[str, Optional[str]]], list[str]]:
@@ -790,7 +803,8 @@ def _panel_class_gate(args, st: dict[str, Any], result: StageResult) -> bool:
     """Seam ``fald_profile:panel_class`` BEFORE anything is entered or shown: an OLED, a panel without local dimming
     on record, or an unknown panel. True = carry on (a zone-dimmed panel passes silently)."""
     panel = _target_panel(args)
-    concern = panel_class_concern(panel["tech"], panel["backlight_zones"])
+    emission = panel.get("emission")
+    concern = panel_class_concern(panel["tech"], panel["backlight_zones"], emission)
     if concern is None:
         return True
     if panel.get("error"):
@@ -806,11 +820,17 @@ def _panel_class_gate(args, st: dict[str, Any], result: StageResult) -> bool:
            "unknown_panel": (f"a panel the profile does not describe ({panel.get('error')}): whether it is a zone-dimmed "
                              "LCD, an OLED (burn-in risk) or a panel without local dimming cannot be told")}[concern]
     fix = ("do not profile an OLED with this flow" if concern == "oled"
-           else "set panel.tech / panel.backlight_zones for this display in the profile")
-    question = (f"{name} (panel.tech {tech!r}, backlight_zones {zones!r}) is {why}. abort = stop now — nothing has been "
-                f"entered or shown ({fix}); proceed = run the FALD profiling flow on it anyway.")
+           else "set panel.emission / panel.tech / panel.backlight_zones for this display in the profile")
+    stated = f", panel.emission {emission!r}" if emission else ""
+    question = (f"{name} (panel.tech {tech!r}, backlight_zones {zones!r}{stated}) is {why}. abort = stop now — nothing "
+                f"has been entered or shown ({fix}); proceed = run the FALD profiling flow on it anyway.")
+    # The stated class joins the evidence only when the profile states one: a decision recorded for a profile
+    # without the field replays as before, and stating (or changing) the class re-opens the seam.
+    evidence = {"monitor": args.monitor, "display": panel["display"], "tech": tech, "backlight_zones": zones}
+    if emission:
+        evidence["emission"] = emission
     return _seam(args, st, result, key=SEAM_PANEL_CLASS, question=question, recommendation="abort",
-                 evidence={"monitor": args.monitor, "display": panel["display"], "tech": tech, "backlight_zones": zones},
+                 evidence=evidence,
                  digest={"concern": concern, "profile_source": panel["source"], "error": panel.get("error"),
                          "local_dimming_words": list(LOCAL_DIMMING_TECH_WORDS)}) == "proceed"
 

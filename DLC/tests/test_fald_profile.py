@@ -432,6 +432,44 @@ def test_panel_class_concern_matrix():
     assert c("QD-OLED", None) == "oled" and c("WOLED", None) == "oled" and c("OLED", 100) == "oled"
     assert c("IPS", None) == "no_local_dimming" and c("IPS", 0) == "no_local_dimming"
     assert c(None, None) == "no_local_dimming"
+    # a stated panel.emission IS the class, whatever the tech string and the zone count seem to say
+    assert c("mini-LED IPS", 2304, "backlight_global") == "no_local_dimming"     # dimming off / not zone-dimmed
+    assert c("IPS", None, "backlight_local") is None and c(None, None, "backlight-local") is None
+    assert c("mini-LED IPS", 2304, "oled") == "oled" and c("IPS", None, "OLED") == "oled"
+    assert c("WOLED", None, "backlight_local") is None                           # the owner's word
+    assert c("mini-LED IPS", 2304, None) is None and c("IPS", None, "") == "no_local_dimming"   # unstated: as before
+
+
+def test_preflight_panel_class_seam_honours_the_profiles_stated_emission(tmp_path, monkeypatch):
+    from dataclasses import replace as _replace
+    from dlc import calibration_profile as cp
+
+    def profile(emission, *, tech="mini-LED IPS", zones=2304):
+        base = cp.Profile.synthetic(monitor=1)
+        disp = _replace(base.displays[0], name="Test panel",
+                        panel=cp.PanelInfo(tech=tech, backlight_zones=zones, emission=emission))
+        prof = _replace(base, displays=(disp,))
+        monkeypatch.setattr(cp, "load_profile", lambda path=None: prof)
+        return "test_profile.yaml"
+
+    # a mini-LED the profile states as a global backlight: the seam, with the stated class as evidence
+    ctx = create_run("SDR", display="sim", run_dir=tmp_path / "global")
+    res = _run(ctx, "preflight", profile=profile("backlight_global"))
+    assert res.status == "blocked" and res.anomalies[0].code == "panel_class", res.as_dict()
+    seam = res.raw["seam"]
+    assert seam["digest"]["concern"] == "no_local_dimming" and "panel.emission 'backlight_global'" in seam["question"]
+    assert seam["digest"]["evidence"] == {"monitor": 1, "display": "Test panel", "tech": "mini-LED IPS",
+                                          "backlight_zones": 2304, "emission": "backlight_global"}
+    assert _nothing_entered(ctx)
+    # an OLED by statement, on a tech string that does not say so
+    ctx = create_run("SDR", display="sim", run_dir=tmp_path / "oled")
+    res = _run(ctx, "preflight", profile=profile("oled", tech="Some panel", zones=None))
+    assert res.status == "blocked" and res.raw["seam"]["digest"]["concern"] == "oled" and _nothing_entered(ctx)
+    # a panel stated zone-dimmed passes the class gate although its tech names no local dimming
+    ctx = create_run("SDR", display="sim", run_dir=tmp_path / "local")
+    res = _run(ctx, "preflight", profile=profile("backlight_local", tech="IPS", zones=None))
+    assert not any(a.code.startswith("panel_class") for a in res.anomalies), res.as_dict()
+    assert fald_profile.SEAM_PANEL_CLASS not in (res.raw.get("seams") or {}) and "seam" not in res.raw
 
 
 def _profile_with_panel(monkeypatch, *, tech, zones, monitor=1):

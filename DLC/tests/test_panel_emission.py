@@ -18,13 +18,58 @@ def _display(**panel):
     return SimpleNamespace(panel=SimpleNamespace(**panel))
 
 
-def test_a_profile_without_the_new_fields_is_unknown_and_runs_as_before():
-    for display in (None, object(), {}, _display(), _display(tech="mini-LED IPS"), {"panel": {"tech": "IPS"}}):
+def test_a_profile_without_the_new_fields_runs_as_before():
+    # Nothing names a technology: unknown. A backlit technology is read from the tech string (below);
+    # either way the run's thermal handling is what it was before the class existed.
+    for display, emission in ((None, "unknown"), (object(), "unknown"), ({}, "unknown"), (_display(), "unknown"),
+                              (_display(tech="Nova panel"), "unknown"), (_display(tech="mini-LED IPS"), "local"),
+                              ({"panel": {"tech": "IPS"}}, "global")):
         cls = panel_class(display)
-        assert cls.emission == "unknown" and not cls.is_emissive and not cls.has_power_limiter
+        assert cls.emission == emission and not cls.is_emissive and not cls.has_power_limiter
         policy = thermal_policy(cls, k_start=1.6)
         assert policy.allow_soak and policy.k_start == 1.6 and not policy.soak_own_content
         assert policy.drift_luminance is None and policy.park == "mid" and policy.window_area_pct is None
+
+
+@pytest.mark.parametrize("panel, emission, subpixel, source", [
+    ({"tech": "White-LED IPS"}, "global", "rgb", "panel.tech"),
+    ({"tech": "VA"}, "global", "rgb", "panel.tech"),
+    ({"tech": "mini-LED IPS"}, "local", "rgb", "panel.tech"),
+    ({"tech": "IPS", "backlight_zones": 1152}, "local", "rgb", "backlight_zones"),
+    ({"tech": "IPS FALD"}, "local", "rgb", "panel.tech"),
+    ({"tech": "WOLED"}, "emissive", "rgbw", "panel.tech"),
+    ({"tech": "QD-OLED"}, "emissive", "rgb", "panel.tech"),
+    ({"tech": "Nova panel"}, "unknown", None, "default"),        # "va" inside a word is not VA
+])
+def test_the_class_is_the_profiles_own_reading_of_the_tech_for_an_object_and_a_mapping(panel, emission, subpixel,
+                                                                                       source):
+    """Red-team 2026-12-15: the profile read "White-LED IPS" as a global backlight while this module
+    called it unknown, so the two disagreed about one display. One inference now, for the profile's
+    own display object, a duck-typed one and a plain mapping."""
+    from dlc import calibration_profile as cp
+
+    profile_display = cp.DisplayConfig(name="Panel", desktoplut_monitor=0, argyll_display=1,
+                                       panel=cp.PanelInfo(**panel))
+    stamped = cp.panel_class(profile_display)["emission"]
+    assert {"backlight_local": "local", "backlight_global": "global", "oled": "emissive", None: "unknown"}[
+        stamped] == emission
+    for display in (profile_display, _display(**panel), {"panel": dict(panel)}):
+        cls = panel_class(display)
+        assert (cls.emission, cls.subpixel, cls.source) == (emission, subpixel, source)
+    assert panel_class(profile_display).is_emissive == profile_display.is_emissive
+
+
+def test_a_global_backlight_read_from_the_tech_is_refused_the_viewing_model():
+    cls = panel_class({"panel": {"tech": "White-LED IPS"}})
+    why = viewing_law_refusal(cls, fitted_for_display=False, basis="a fit of one mini-LED panel")
+    assert why and "global backlight" in why
+    assert viewing_law_refusal(cls, fitted_for_display=True, basis="a fit of this display") is None
+    # the owner's stated class outranks the tech string, both ways
+    stated_local = panel_class({"panel": {"tech": "White-LED IPS", "emission": "backlight_local"}})
+    assert viewing_law_refusal(stated_local, fitted_for_display=False, basis="x") is None
+    stated_global = panel_class({"panel": {"tech": "mini-LED IPS", "backlight_zones": 2304,
+                                           "emission": "backlight_global"}})
+    assert stated_global.emission == "global" and stated_global.source == "panel.emission"
 
 
 @pytest.mark.parametrize("stated, expected", [
@@ -42,9 +87,13 @@ def test_the_stated_emission_wins(stated, expected):
 def test_the_older_hints_still_name_an_oled():
     cls = panel_class(_display(tech="WOLED"))
     assert cls.is_emissive and cls.source == "panel.tech" and cls.subpixel == "rgbw"
-    assert panel_class(_display(tech="QD-OLED")).subpixel is None            # not stated, not guessed
+    assert panel_class(_display(tech="QD-OLED")).subpixel == "rgb"           # the profile's reading of the tech
+    assert panel_class(_display(tech="OLED")).subpixel is None               # an OLED of no named kind: not guessed
     assert panel_class(SimpleNamespace(panel=None, is_emissive=True)).source == "is_emissive"
+    # the hint outranks a zone count, as it did
+    assert panel_class(SimpleNamespace(panel=SimpleNamespace(backlight_zones=2304), is_emissive=True)).is_emissive
     assert panel_class(_display(backlight_zones=2304)).emission == "local"
+    assert panel_class(_display(backlight_zones=2304)).source == "backlight_zones"
     assert panel_class(_display(backlight_zones=1)).emission == "global"
     assert panel_class(_display(backlight_zones="many")).emission == "unknown"
 

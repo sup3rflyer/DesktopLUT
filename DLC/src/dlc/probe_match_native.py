@@ -32,8 +32,11 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -43,13 +46,16 @@ from .engine.patches import Transfer, to_signal
 from .measure_loop import MeasureFn, MeasurePatch, Reading
 
 __all__ = ["NativeRead", "Spectrum", "CaptureError", "native_patches", "capture", "ti3_text", "write_ti3",
-           "read_ti3", "ccxxmake_argv", "run_ccxxmake", "build_correction", "instrument_agreement",
-           "read_ccmx", "compare_ccmx", "base_display_id", "file_sha256", "PATCH_ORDER", "DEFAULT_SIGNAL",
+           "read_ti3", "ccxxmake_argv", "run_ccxxmake", "build_in", "build_correction", "instrument_agreement",
+           "read_ccmx", "compare_ccmx", "base_display_id", "resolve_base_id", "display_refresh", "file_sha256",
+           "PATCH_ORDER", "DEFAULT_SIGNAL", "WHITE_LABEL",
            "NativeBuild", "NativeProbeSeams", "live_seams", "record_correction_file"]
 
 # White first, then the primaries: the order of Argyll's own ``ref/ccxx.ti1``.
 PATCH_ORDER: tuple[tuple[str, tuple[int, int, int]], ...] = (
     ("white", (1, 1, 1)), ("red", (1, 0, 0)), ("green", (0, 1, 0)), ("blue", (0, 0, 1)))
+# The label of the white patch (:func:`native_patches`): its spectrum is the display's white SPD.
+WHITE_LABEL = "probe-white"
 
 # The signal the patches are shown at, per mode: the levels of the lab's RGBW set (dlc.dogegen:
 # 242 of 255 in SDR, 712 of 1023 in HDR, about 600 nits of PQ). A correction is a match of spectra:
@@ -61,6 +67,22 @@ DEFAULT_SIGNAL: dict[str, float] = {"SDR": 242.0 / 255.0, "HDR": 712.0 / 1023.0}
 # refuses to guess). The corrections ccxxmake wrote on this rig carry "1" for ``-y n``.
 _BASE_ID_BY_TYPE: dict[str, int] = {"n": 1, "l": 1, "r": 2, "c": 2}
 _REFRESH_TYPES = frozenset({"r", "c"})
+_NON_REFRESH_TYPES = frozenset({"n", "l"})
+# The base calibration an instrument reads with when no ``-y`` type is given: Argyll's
+# doc/instruments.html marks the non-refresh type "[Default, CB1]" for the i1 DisplayPro (and
+# for the Spyders and the DTP94).
+_DEFAULT_BASE_ID = 1
+# ccxxmake's display technology ids (``-t``) that name a refresh display: CRT, plasma, OLED,
+# WOLED, DLP (doc/ccxxmake.html; "typically only LCD displays have a non-refresh nature"). The ids
+# are case-sensitive. Three letters stand for two technologies each in that list (a = LCD White LED
+# TFT / AMOLED, h = LCD RG Phosphor / DLP with an RGB wheel, i = LCD GB-R Phosphor / DLP with an
+# RGBW wheel): nothing is concluded from those, nor from "u" (unknown). Every other id is an LCD.
+_REFRESH_TECHS = frozenset({"c", "m", "o", "w", "p"})
+_UNDECIDED_TECHS = frozenset({"", "u", "a", "h", "i"})
+# What ccxxmake prints when it could not write its result. It still EXITS WITH 0 then (Argyll
+# 3.3.0), so the exit code alone says nothing about the file.
+_WRITE_FAILED = re.compile(r"Writing\s+CC(?:MX|SS)\s+file\b.*\bfailed with\b[^\r\n]*", re.IGNORECASE)
+_BUILT_STEM = "probe_match_built"
 
 
 class CaptureError(RuntimeError):
@@ -213,11 +235,74 @@ def capture(measure: MeasureFn, patches: Sequence[MeasurePatch], *, max_cv: int,
 
 def base_display_id(display_type: Optional[str], given: Optional[int] = None) -> Optional[int]:
     """The ``DISPLAY_TYPE_BASE_ID`` of a colorimeter file: ``given`` when stated, else the i1
-    DisplayPro's id for the generic types (``n``/``l`` = 1, ``r``/``c`` = 2), else None (the keyword
-    is then left out and ``ccxxmake`` decides)."""
+    DisplayPro's id for the generic types (``n``/``l`` = 1, ``r``/``c`` = 2), else None: not known
+    from the type alone (:func:`resolve_base_id` is what a CCMX build asks)."""
     if given is not None:
         return int(given)
     return _BASE_ID_BY_TYPE.get(str(display_type or "").strip().lower()[:1])
+
+
+def display_refresh(display_type: Optional[str] = None, display_tech: Optional[str] = None,
+                    known: Optional[bool] = None) -> Optional[bool]:
+    """Whether the display is one a colorimeter reads in refresh mode, or None when nothing says.
+
+    The colorimeter's stated ``-y`` type decides when it is a generic one (``r``/``c`` refresh,
+    ``n``/``l`` not): it is how the runs read this display. Otherwise what the caller ``known``s
+    about the panel (an emissive panel is a refresh one), then ccxxmake's technology id ``-t``."""
+    kind = str(display_type or "").strip().lower()[:1]
+    if kind in _REFRESH_TYPES:
+        return True
+    if kind in _NON_REFRESH_TYPES:
+        return False
+    if known is not None:
+        return bool(known)
+    tech = str(display_tech or "").strip()
+    if tech in _REFRESH_TECHS:
+        return True
+    if tech in _UNDECIDED_TECHS:
+        return None
+    return False
+
+
+def resolve_base_id(display_type: Optional[str], given: Optional[int] = None, *,
+                    display_tech: Optional[str] = None, display_refresh_known: Optional[bool] = None) -> int:
+    """The ``DISPLAY_TYPE_BASE_ID`` a CCMX's colorimeter file MUST carry: ``ccxxmake -f`` ends with
+    "The calibration base display mode not specified" without it (Argyll 3.3.0). It names the base
+    calibration the colorimeter's reads were taken with, so it is never made up:
+
+    * ``given`` (the profile's ``quirks.probe_match_base_id``) when stated;
+    * the generic types' id (``n``/``l`` = 1, ``r``/``c`` = 2) for a stated ``-y`` type;
+    * no ``-y`` type on a display known not to be a refresh one: the instrument's default
+      calibration, 1 (the reads were taken without ``-y``).
+
+    Everything else raises ``ValueError`` naming the profile field to set: a ``-y`` type whose base
+    is not known, no type on a refresh display (the reads would be taken in the non-refresh mode
+    and the correction would say so on a display that needs the other), no type on a display whose
+    technology says nothing."""
+    by_type = base_display_id(display_type, given)
+    if by_type is not None:
+        return by_type
+    stated = str(display_type or "").strip()
+    if stated:
+        raise ValueError(
+            f"the colorimeter's base calibration for display type -y {stated!r} is not known (only "
+            "n / l = 1 and r / c = 2 are): a CCMX cannot be built without it. Set "
+            "quirks.probe_match_base_id for this display in the profile (the CB number `spotread -?` "
+            f"lists beside the type {stated!r} is built on).")
+    refresh = display_refresh(None, display_tech, display_refresh_known)
+    if refresh is False:
+        return _DEFAULT_BASE_ID
+    if refresh:
+        raise ValueError(
+            "this display is a refresh-type one (an emissive panel, a CRT, a plasma, a projector) and "
+            "probe_match.colorimeter_display_type is not set: the colorimeter would be read in its "
+            "non-refresh mode and the CCMX would carry that base. Set probe_match.colorimeter_display_type: "
+            "r for this display in the profile.")
+    raise ValueError(
+        "probe_match.colorimeter_display_type is not set and probe_match.display_tech "
+        f"({str(display_tech or '')!r}) does not say whether this is a refresh display: a CCMX needs the "
+        "colorimeter's base calibration (DISPLAY_TYPE_BASE_ID). Set probe_match.colorimeter_display_type "
+        "for this display in the profile (n = non-refresh, an LCD; r = refresh, an OLED / CRT / plasma).")
 
 
 def _fmt(v: float) -> str:
@@ -226,11 +311,15 @@ def _fmt(v: float) -> str:
 
 def ti3_text(reads: Sequence[NativeRead], *, instrument: str, spectral: bool, display_type: Optional[str] = None,
              base_id: Optional[int] = None, descriptor: str = "DLC native probe-match patches",
-             created: Optional[str] = None) -> str:
+             created: Optional[str] = None, refresh: Optional[bool] = None) -> str:
     """The ``.ti3`` of one instrument's reads. Device values in percent, XYZ absolute
     (``NORMALIZED_TO_Y_100 "NO"``, with the white's ``LUMINANCE_XYZ_CDM2``). ``spectral`` marks
     the instrument (``INSTRUMENT_TYPE_SPECTRAL``) and adds the ``SPEC_nnn`` fields: every read
-    must then carry a spectrum on one wavelength axis."""
+    must then carry a spectrum on one wavelength axis.
+
+    ``DISPLAY_TYPE_REFRESH`` is ``refresh`` when given, else what ``display_type`` says. It matters
+    in the REFERENCE file too: ccxxmake copies it into a ``.ccss``, and ``spotread -X file.ccss``
+    then sets the colorimeter's refresh mode from the file, after and over its ``-y``."""
     if not reads:
         raise ValueError("a .ti3 needs at least one patch")
     spec0: Optional[Spectrum] = None
@@ -242,7 +331,8 @@ def ti3_text(reads: Sequence[NativeRead], *, instrument: str, spectral: bool, di
                != (spec0.bands, spec0.start_nm, spec0.end_nm) for r in reads):
             raise ValueError("the patches' spectra are on different wavelength axes")
     white = max(reads, key=lambda r: r.xyz[1])
-    refresh = str(display_type or "").strip().lower()[:1] in _REFRESH_TYPES
+    if refresh is None:
+        refresh = str(display_type or "").strip().lower()[:1] in _REFRESH_TYPES
     created = created or datetime.now().strftime("%a %b %d %H:%M:%S %Y")
 
     def kw(name: str, value: str, *, standard: bool = False) -> list[str]:
@@ -357,6 +447,59 @@ def run_ccxxmake(argv: Sequence[str], *, cwd: Optional[Path | str] = None, timeo
             "error": None if done.returncode == 0 else f"ccxxmake exited with {done.returncode}"}
 
 
+def build_in(work_dir: Path | str, *, ccxxmake: Path | str, kind: str, reference_name: str,
+             target_name: Optional[str] = None, output: Path | str, runner: Optional[Callable[..., Any]] = None,
+             **argv_kw: Any) -> tuple[list[str], dict[str, Any], Optional[str]]:
+    """Run ``ccxxmake -f`` inside ``work_dir`` on the ``.ti3`` files there and put what it built at
+    ``output``. Returns ``(argv, run result, error)``; ``error`` None means ``output`` IS this
+    build's file.
+
+    Two properties of ``ccxxmake`` (Argyll 3.3.0) shape this:
+
+    * it splits the ``-f`` argument at every comma, so a path with a comma in it is read as two
+      files: the files are named relative to ``work_dir`` (the working directory), never by path;
+    * it exits with 0 when it could not WRITE its result (it only prints "Writing CCMX file ...
+      failed with ..."), so an earlier correction still lying at ``output`` would pass for the new
+      one. It therefore writes a fresh file in ``work_dir`` (any old one is removed first), that
+      file must exist, be non-empty and not be disowned by such a line, and only then is it copied
+      beside ``output`` and moved onto it in one step. A failed build leaves ``output`` untouched.
+    """
+    work, output = Path(work_dir), Path(output)
+    kind = str(kind).lower()
+    for name in (reference_name, target_name):
+        if name and ("," in name or Path(name).name != name):
+            raise ValueError(f"{name!r}: ccxxmake -f takes plain file names in its working directory")
+    built = work / f"{_BUILT_STEM}.{kind}"
+    argv = ccxxmake_argv(ccxxmake, kind=kind, reference_ti3=reference_name, target_ti3=target_name,
+                         output=built.name, **argv_kw)
+    try:
+        built.unlink(missing_ok=True)
+    except OSError as exc:
+        return argv, {"returncode": None, "stdout": "", "stderr": "", "error": None}, (
+            f"an earlier build's {built} could not be removed ({exc}): nothing was built")
+    done = run_ccxxmake(argv, cwd=work, runner=runner)
+    error = done.get("error")
+    if error is None:
+        said = _WRITE_FAILED.search((done.get("stdout") or "") + "\n" + (done.get("stderr") or ""))
+        if said:
+            error = f"ccxxmake could not write the correction (it exits with 0 all the same): {said.group(0).strip()}"
+        elif not built.exists() or built.stat().st_size == 0:
+            error = f"ccxxmake reported success but wrote no correction at {built}"
+    if error is None:
+        staged = output.with_name(f".{output.name}.{os.getpid()}.tmp")
+        try:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(built, staged)
+            os.replace(staged, output)
+        except OSError as exc:
+            error = f"the correction was built ({built}) but could not be put at {output}: {exc}"
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return argv, done, error
+
+
 def _xy(xyz: Sequence[float]) -> tuple[float, float]:
     s = float(sum(xyz))
     return (xyz[0] / s, xyz[1] / s) if s > 0 else (0.0, 0.0)
@@ -433,6 +576,9 @@ class NativeBuild:
     agreement: Optional[dict[str, Any]] = None
     log: Optional[str] = None
     notes: list[str] = field(default_factory=list)
+    cwd: Optional[str] = None                 # the directory ``argv`` ran in (its file names are relative to it)
+    refresh: Optional[bool] = None            # the DISPLAY_TYPE_REFRESH the files say
+    base_id: Optional[int] = None             # the DISPLAY_TYPE_BASE_ID of the colorimeter's file (CCMX)
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -444,52 +590,62 @@ def build_correction(*, ccxxmake: Path | str, kind: str, out_dir: Path | str, ou
                      colorimeter_display_type: Optional[str] = None, colorimeter_base_id: Optional[int] = None,
                      display_tech: str = "u", display_name: Optional[str] = None,
                      description: Optional[str] = None, observer: Optional[str] = None,
-                     runner: Optional[Callable[..., Any]] = None, created: Optional[str] = None) -> NativeBuild:
-    """Write the ``.ti3`` file(s) into ``out_dir`` and run ``ccxxmake -f``. A CCSS needs only the
-    reference (with spectra); a CCMX needs both. The output is checked to exist and to be
-    non-empty; nothing is recorded anywhere (the caller ingests a build that is ``ok``)."""
+                     runner: Optional[Callable[..., Any]] = None, created: Optional[str] = None,
+                     display_refresh_known: Optional[bool] = None) -> NativeBuild:
+    """Write the ``.ti3`` file(s) into ``out_dir`` and run ``ccxxmake -f`` there
+    (:func:`build_in`: a fresh file, checked, then moved onto ``output``; a build that fails leaves
+    whatever was at ``output`` alone). A CCSS needs only the reference (with spectra); a CCMX needs
+    both, and the colorimeter's base calibration (:func:`resolve_base_id`; a build without one is
+    not attempted and says which profile field to set). Both files carry the same
+    ``DISPLAY_TYPE_REFRESH`` (:func:`display_refresh`; ``display_refresh_known`` is what the caller
+    knows about the panel, True for an emissive one). Nothing is recorded anywhere (the caller
+    ingests a build that is ``ok``)."""
     kind = str(kind).lower()
     out_dir, output = Path(out_dir), Path(output)
+    refresh = bool(display_refresh(colorimeter_display_type, display_tech, display_refresh_known))
     ref_path = write_ti3(out_dir / "probe_match_reference.ti3", reference, instrument=reference_instrument,
                          spectral=(kind == "ccss" or all(r.spectrum is not None for r in reference)),
-                         descriptor="DLC native probe-match patches: reference instrument", created=created)
+                         descriptor="DLC native probe-match patches: reference instrument", created=created,
+                         refresh=refresh)
     tgt_path: Optional[Path] = None
     notes: list[str] = []
     agreement = None
+    base_id: Optional[int] = None
     if kind == "ccmx":
         if not target:
             raise ValueError("a CCMX needs the colorimeter's reads as well as the reference's")
-        base_id = base_display_id(colorimeter_display_type, colorimeter_base_id)
-        if base_id is None:
-            notes.append("the colorimeter's base display type is not stated (no -y type, no base id): "
-                         "DISPLAY_TYPE_BASE_ID is left out of the target file")
+        try:
+            base_id = resolve_base_id(colorimeter_display_type, colorimeter_base_id, display_tech=display_tech,
+                                      display_refresh_known=display_refresh_known)
+        except ValueError as exc:
+            return NativeBuild(kind=kind, output=str(output), reference_ti3=str(ref_path), target_ti3=None,
+                               argv=[], ok=False, error=str(exc), cwd=str(out_dir), refresh=refresh)
+        if not str(colorimeter_display_type or "").strip() and colorimeter_base_id is None:
+            notes.append("no colorimeter display type is stated: DISPLAY_TYPE_BASE_ID is the instrument's "
+                         f"default calibration ({base_id}), which is what a read without -y uses")
         tgt_path = write_ti3(out_dir / "probe_match_target.ti3", target,
                              instrument=target_instrument or "colorimeter", spectral=False,
                              display_type=colorimeter_display_type, base_id=base_id,
                              descriptor="DLC native probe-match patches: colorimeter, uncorrected",
-                             created=created)
+                             created=created, refresh=refresh)
         agreement = instrument_agreement(reference, target)
         if agreement["matched"] != len(reference) or len(target) != len(reference):
             raise ValueError("the reference and the target reads are not the same patches")
-    argv = ccxxmake_argv(ccxxmake, kind=kind, reference_ti3=ref_path, target_ti3=tgt_path, output=output,
-                         display_tech=display_tech, display_name=display_name, description=description,
-                         observer=observer)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    done = run_ccxxmake(argv, cwd=out_dir, runner=runner)
+    argv, done, error = build_in(out_dir, ccxxmake=ccxxmake, kind=kind, reference_name=ref_path.name,
+                                 target_name=tgt_path.name if tgt_path else None, output=output, runner=runner,
+                                 display_tech=display_tech, display_name=display_name, description=description,
+                                 observer=observer)
     log_path = out_dir / "probe_match_ccxxmake.log"
     try:
         log_path.write_text((done.get("stdout") or "") + "\n--- stderr ---\n" + (done.get("stderr") or ""),
                             encoding="utf-8")
     except OSError:
         pass
-    error = done.get("error")
-    if error is None and (not output.exists() or output.stat().st_size == 0):
-        error = f"ccxxmake reported success but wrote no correction at {output}"
     return NativeBuild(kind=kind, output=str(output), reference_ti3=str(ref_path),
                        target_ti3=str(tgt_path) if tgt_path else None, argv=[str(a) for a in argv],
                        ok=error is None, error=error, returncode=done.get("returncode"),
                        sha256=file_sha256(output) if error is None else None, agreement=agreement,
-                       log=str(log_path), notes=notes)
+                       log=str(log_path), notes=notes, cwd=str(out_dir), refresh=refresh, base_id=base_id)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -668,12 +824,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         diff = compare_ccmx(args.a, args.b)
         print(json.dumps(diff if diff is not None else {"error": "one of the files holds no 3x3 matrix"}, indent=2))
         return 0 if diff is not None else 1
-    cmd = ccxxmake_argv(args.ccxxmake, kind=args.kind, reference_ti3=args.reference, target_ti3=args.target,
-                        output=args.output, display_tech=args.display_tech, display_name=args.display_name,
-                        description=args.description, observer=args.observer)
-    done = run_ccxxmake(cmd)
-    ok = done["error"] is None and Path(args.output).exists()
-    print(json.dumps({"argv": cmd, "ok": ok, "error": done["error"], "output": args.output,
+    if args.kind == "ccmx" and not args.target:
+        print(json.dumps({"error": "a CCMX needs --target (the colorimeter's .ti3) as well as --reference"}, indent=2))
+        return 1
+    # The files are copied into a working directory of their own and named from there: ccxxmake
+    # splits -f at every comma, and it writes a fresh file there (see build_in).
+    with tempfile.TemporaryDirectory(prefix="dlc_probe_match_") as tmp:
+        names: dict[str, Optional[str]] = {"reference": None, "target": None}
+        try:
+            for role, src in (("reference", args.reference), ("target", args.target if args.kind == "ccmx" else None)):
+                if src:
+                    names[role] = f"probe_match_{role}.ti3"
+                    shutil.copyfile(src, Path(tmp) / names[role])
+        except OSError as exc:
+            print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}, indent=2))
+            return 1
+        cmd, done, error = build_in(tmp, ccxxmake=args.ccxxmake, kind=args.kind, reference_name=names["reference"],
+                                    target_name=names["target"], output=args.output,
+                                    display_tech=args.display_tech, display_name=args.display_name,
+                                    description=args.description, observer=args.observer)
+    ok = error is None
+    print(json.dumps({"argv": cmd, "ok": ok, "error": error, "output": args.output,
                       "sha256": file_sha256(args.output) if ok else None,
                       "stderr_tail": (done["stderr"] or "")[-600:]}, indent=2))
     return 0 if ok else 1

@@ -12,12 +12,15 @@ where its light comes from:
                limiter (ABL) dims the whole picture by how much of it is lit, a static picture is
                dimmed after a while, and light is wear: there is no such thing as a harmless soak.
 * ``unknown``  nothing says. Treated as ``local`` (the behaviour before this module), so a profile
-               without the new fields runs exactly as it did.
+               that names no technology runs exactly as it did.
 
-The class is read from the profile's display entry without importing its schema: ``panel.emission``
-(``backlight_local`` / ``backlight_global`` / ``oled`` ...), ``panel.subpixel`` (``rgb`` / ``rgbw``)
-and ``panel.abl`` when the profile carries them, else the older hints (``panel.tech`` naming an
-OLED, ``is_emissive``, ``backlight_zones``). Attribute or mapping access, every field optional.
+The class is read from the profile's display entry, an object or a mapping, every field optional:
+``panel.emission`` (``backlight_local`` / ``backlight_global`` / ``oled`` ...), ``panel.subpixel``
+(``rgb`` / ``rgbw``) and ``panel.abl`` when the profile carries them. Where ``panel.emission`` is
+not stated the class is the ONE inference of the harness, :func:`dlc.calibration_profile.panel_class`
+(``panel.tech`` by whole words, the zone count): what the profile stamps on a digest is what a run
+acts on. A tech naming an LCD family without local dimming ("White-LED IPS") is therefore a
+``global`` backlight here too, and the viewing-state model is refused for it.
 
 Everything a run derives from the class is in :class:`ThermalPolicy` and :func:`load_fraction`, so
 the rule for a class is written once and each consumer (the soak, the characterize thermal phase,
@@ -27,12 +30,18 @@ the drift watch, the viewing model, the idle park) asks for it.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from types import SimpleNamespace
 from typing import Any, Mapping, Optional, Sequence
+
+from .calibration_profile import panel_class as _profile_panel_class
 
 __all__ = ["PanelClass", "ThermalPolicy", "panel_class", "thermal_policy", "load_fraction",
            "soak_content", "viewing_law_refusal", "EMISSIVE_DRIFT_LUMINANCE", "EMISSIVE_WINDOW_AREA_PCT"]
 
 LOCAL, GLOBAL, EMISSIVE, UNKNOWN = "local", "global", "emissive", "unknown"
+# The profile's emission classes (dlc.calibration_profile.PANEL_EMISSION_CLASSES) as the classes here.
+_EMISSION_BY_PROFILE_CLASS: dict[Optional[str], str] = {
+    "backlight_local": LOCAL, "backlight_global": GLOBAL, "oled": EMISSIVE, None: UNKNOWN}
 
 # An emissive panel's light drifts in LUMINANCE (heat, the limiter, static dimming), which a
 # channel-balance watch cannot see. The watch trips when the neutral reference has moved by this
@@ -102,22 +111,17 @@ def _subpixel_from_text(text: Any) -> Optional[str]:
 
 def panel_class(display: Any) -> PanelClass:
     """The :class:`PanelClass` of a profile's display entry (an object or a mapping; ``None`` and
-    anything unreadable give the ``unknown`` class)."""
+    anything unreadable give the ``unknown`` class).
+
+    A stated ``panel.emission`` wins. Without one the class is the profile's own reading of
+    ``panel.tech`` and the zone count (:func:`dlc.calibration_profile.panel_class`, whole words of
+    the tech string), for an object and a mapping alike, so "White-LED IPS" is a global backlight
+    here exactly as it is in the profile's digest stamp; then the older ``is_emissive`` hint; then
+    a zone count of one or none (one backlight)."""
     panel = _field(display, "panel")
     abl = _field(panel, "abl")
     abl = bool(abl) if isinstance(abl, (bool, int)) and abl is not None else None
     tech = _field(panel, "tech")
-    subpixel = _subpixel_from_text(_field(panel, "subpixel"))
-    if subpixel is None and "woled" in str(tech or "").lower().replace("-", ""):
-        subpixel = "rgbw"
-
-    stated = _emission_from_text(_field(panel, "emission"))
-    if stated is not None:
-        return PanelClass(emission=stated, subpixel=subpixel, abl=abl, source="panel.emission")
-    if "oled" in str(tech or "").lower():
-        return PanelClass(emission=EMISSIVE, subpixel=subpixel, abl=abl, source="panel.tech")
-    if _field(display, "is_emissive") is True:
-        return PanelClass(emission=EMISSIVE, subpixel=subpixel, abl=abl, source="is_emissive")
     zones = _field(panel, "backlight_zones")
     if zones is None:
         zones = _field(display, "backlight_zones")
@@ -125,9 +129,26 @@ def panel_class(display: Any) -> PanelClass:
         zones_n = int(zones) if zones is not None else None
     except (TypeError, ValueError):
         zones_n = None
-    if zones_n is not None:
-        return PanelClass(emission=LOCAL if zones_n > 1 else GLOBAL, subpixel=subpixel, abl=abl,
-                          source="backlight_zones")
+    # The profile's inference, asked for the tech and the zone count only (the stated values are
+    # read here, more tolerantly than the loaded schema needs).
+    inferred = _profile_panel_class(SimpleNamespace(panel=SimpleNamespace(
+        tech=tech, backlight_zones=zones_n, emission=None, subpixel=None, abl=None)))
+    subpixel = _subpixel_from_text(_field(panel, "subpixel")) or inferred["subpixel"]
+    by_profile = _EMISSION_BY_PROFILE_CLASS[inferred["emission"]]
+
+    stated = _emission_from_text(_field(panel, "emission"))
+    if stated is not None:
+        return PanelClass(emission=stated, subpixel=subpixel, abl=abl, source="panel.emission")
+    if by_profile == EMISSIVE:
+        return PanelClass(emission=EMISSIVE, subpixel=subpixel, abl=abl, source="panel.tech")
+    if _field(display, "is_emissive") is True:
+        return PanelClass(emission=EMISSIVE, subpixel=subpixel, abl=abl, source="is_emissive")
+    if by_profile != UNKNOWN:
+        zoned = by_profile == LOCAL and zones_n is not None and zones_n > 1
+        return PanelClass(emission=by_profile, subpixel=subpixel, abl=abl,
+                          source="backlight_zones" if zoned else "panel.tech")
+    if zones_n is not None:                                  # a count of one (or none): one backlight
+        return PanelClass(emission=GLOBAL, subpixel=subpixel, abl=abl, source="backlight_zones")
     return PanelClass(subpixel=subpixel, abl=abl)
 
 

@@ -311,6 +311,29 @@ def test_transport_tell_warns_for_8bit_3dlut_on_a_10bit_minisled_panel(tmp_path:
     assert gw._transport_tell()["checked"] is False
 
 
+def test_transport_tell_reads_local_dimming_from_the_profiles_panel_class(tmp_path: Path):
+    """Local dimming is the profile's panel class (a stated ``panel.emission``, else its reading of the
+    tech string and the zone count), not a substring test of this function's own."""
+    import dataclasses as dc
+
+    def tell(name: str, **panel) -> dict:
+        calib = _make(tmp_path, name, bit_depth=8)
+        calib.calib["flow"] = "full"
+        calib.display = dc.replace(calib.display, panel=dc.replace(calib.display.panel, bit_depth=8, **panel))
+        return calib._transport_tell()
+
+    for name, panel in (("minitech", {"tech": "mini-LED IPS"}), ("zones", {"tech": "IPS", "backlight_zones": 1152}),
+                        ("stated", {"tech": "White-LED IPS", "emission": "backlight_local"})):
+        got = tell(name, **panel)
+        assert got["local_dimming"] is True and "local dimming contaminates" in got["warning"], name
+    # an 8-bit panel that does not dim locally has nothing to warn about
+    for name, panel in (("wled", {"tech": "White-LED IPS"}), ("onezone", {"tech": "IPS", "backlight_zones": 1}),
+                        ("off", {"tech": "mini-LED IPS", "backlight_zones": 2304, "emission": "backlight_global"}),
+                        ("nothing", {"tech": None})):
+        got = tell(name, **panel)
+        assert got["local_dimming"] is False and "warning" not in got, name
+
+
 def _inject_dip(calib, **fields):
     """Persist a DIP for the run's display (keyed display:mode) so the preflight tells read it."""
     calib._dip_store().record(DisplayInstrumentProfile(

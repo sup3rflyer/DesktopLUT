@@ -3112,8 +3112,9 @@ class Calibration:
             return out
         panel = self.display.panel
         panel_bits = int(link_bpc) if link_bpc else (panel.bit_depth or 8)
-        tech = (panel.tech or "").lower()
-        local_dimming = bool(panel.backlight_zones) or any(t in tech for t in ("mini", "fald", "local"))
+        # The profile's panel class (stated ``panel.emission``, else read from tech / zone count):
+        # one reading of it for the whole harness, not a substring test of its own here.
+        local_dimming = cp.panel_emission_class(self.display) == "backlight_local"
         guard: dict[str, Any] = {"checked": True, "bit_depth": self.bit_depth,
                                  "panel_bit_depth": panel_bits,
                                  "panel_bit_depth_source": "link" if link_bpc else "profile",
@@ -4147,6 +4148,7 @@ class Calibration:
             patches = probe_match_native.native_patches(
                 transfer, self.mode, signal=self.display.quirks.get("probe_match_signal"))
             live = self.liveness
+            spectral_files: dict[str, str] = {}      # the .sp file of each patch's last good read
 
             def instrumented(patch: MeasurePatch) -> Reading:
                 live.activity(key)
@@ -4154,6 +4156,9 @@ class Calibration:
                 reading = measure(patch)
                 if reading.ok:
                     live.progress(key)
+                    sp = reading.raw.get("spectral_file") if isinstance(reading.raw, Mapping) else None
+                    if sp:
+                        spectral_files[patch.label] = str(sp)
                 self.runlog.patch_read(key, seq=0, role=f"probe-{role}", label=patch.label,
                                        rgb=list(patch.rgb), signal=[round(float(c), 5) for c in patch.signal],
                                        Y=(round(reading.xyz[1], 4) if reading.ok and reading.xyz else None),
@@ -4178,7 +4183,8 @@ class Calibration:
                                                  "nits": round(r.xyz[1], 3),
                                                  "spectrum_bands": r.spectrum.bands if r.spectrum else None}
                                                 for r in reads]}
-            return StageOutcome(key, "done", digest=digest, data={"reads": rows})
+            return StageOutcome(key, "done", digest=digest,
+                                data={"reads": rows, "spectral_files": spectral_files})
         return self._stage(key, run)
 
     @staticmethod
@@ -4214,6 +4220,26 @@ class Calibration:
         tgt_name = getattr(seams, "target_instrument", None) or self.profile.meter.model or "colorimeter"
         base = {"capture": "native-patches", "kind": kind, "mode": self.mode, "ccmx_out": cmds["ccmx_out"],
                 "window": {k: window.get(k) for k in ("known", "area_pct", "patch_size_pct", "emissive", "reasons")}}
+        # What this process knows of the panel beyond the recipe: an emissive one is read in refresh mode.
+        refresh_known = True if self.display.is_emissive else None
+        if kind != "ccss":
+            # A CCMX cannot be built without the colorimeter's base calibration (ccxxmake -f ends
+            # on its absence): said now, before anyone places an instrument.
+            try:
+                probe_match_native.resolve_base_id(
+                    pm.colorimeter_display_type, self.display.quirks.get("probe_match_base_id"),
+                    display_tech=pm.display_tech, display_refresh_known=refresh_known)
+            except ValueError as exc:
+                raise CalibrationAborted(StageOutcome(
+                    "probe-match", "aborted",
+                    digest={"message": f"native CCMX build for {self.display.name}: {exc}"}))
+        # The spectrometer is read with its stored calibration (spotread -N): the one-shot command
+        # that makes that calibration is part of what the operator is asked to do here.
+        calibrate_hint = str(getattr(seams, "calibrate_hint", None) or "").strip()
+        if calibrate_hint:
+            base["calibrate_hint"] = calibrate_hint
+        hint_note = (f" The spectrometer is then read with its stored calibration, so calibrate it once first "
+                     f"with: {calibrate_hint}" if calibrate_hint else "")
         # 1. the spectrometer is on the patch window (and the window is right for this panel)
         window_note = (f" The patch window needs a decision first: {window['question']}" if window.get("seam") else "")
         self._abort_if(self.adjudicate(AdjudicationRequest(
@@ -4221,7 +4247,7 @@ class Calibration:
             question=(f"Native correction build for {self.display.name} ({self.mode}, {kind.upper()}): the patch "
                       f"generator will show white, red, green and blue. Calibrate the spectrometer ({ref_name}) "
                       f"on its tile, set it to measure, and place it flat on the patch window on monitor "
-                      f"{self.monitor}. Resume =ready when it is in place." + window_note),
+                      f"{self.monitor}. Resume =ready when it is in place." + hint_note + window_note),
             options=("ready", "abort"),
             recommendation=("abort" if window.get("seam") and window.get("recommendation") == "abort" else "ready"),
             digest=base)), stage="probe-match", message="aborted before the reference capture")
@@ -4251,7 +4277,7 @@ class Calibration:
                 colorimeter_base_id=self.display.quirks.get("probe_match_base_id"),
                 display_tech=pm.display_tech, display_name=name,
                 description=f"DLC {name} {self.mode} {kind.upper()} (native patches: {ref_name} x {tgt_name})",
-                runner=getattr(seams, "runner", None))
+                runner=getattr(seams, "runner", None), display_refresh_known=refresh_known)
             if not built.ok:
                 raise CalibrationAborted(StageOutcome(
                     "probe-match", "aborted",
@@ -4262,9 +4288,13 @@ class Calibration:
                       "target": target.digest if target is not None else None,
                       "hardware_note": "native capture has not been compared against a ccxxmake window build on "
                                        "this rig: compare the first one (python -m dlc.probe_match_native compare)"}
+            # The spectrometer's read of the white patch is the display's white spectrum (the SPD
+            # double-duty a window build gets from its own white capture). Named here, kept at ingest.
+            white_capture = str(((reference.data or {}).get("spectral_files") or {})
+                                .get(probe_match_native.WHITE_LABEL) or "")
             return StageOutcome("probe-match", "done", digest=digest,
                                 data={"ccmx_out": cmds["ccmx_out"], "white_sp": "", "capture": "native-patches",
-                                      "reference_instrument": ref_name})
+                                      "reference_instrument": ref_name, "white_sp_capture": white_capture})
 
         outcome = self._stage("probe-match", run)
         agreement = ((outcome.digest.get("build") or {}).get("agreement") or {})
@@ -4282,8 +4312,30 @@ class Calibration:
             options=("done", "skip", "abort"), recommendation=("skip" if suspicious else "done"),
             digest=outcome.digest)), stage="probe-match", message="aborted at the correction build")
         if decision.choice == "done":
-            self._ingest_correction(outcome.data or outcome.digest)
+            data = dict(outcome.data or outcome.digest)
+            data["white_sp"] = self._keep_native_white_spd(data.get("white_sp_capture"), cmds["white_sp"])
+            self._ingest_correction(data)
         return outcome
+
+    def _keep_native_white_spd(self, captured: Any, durable: str) -> str:
+        """The native capture's white spectrum, copied from the run folder to where a window build
+        keeps its white SPD (beside the correction, so it outlives a prune of ``runs/``). Returns
+        that path for :meth:`_ingest_correction`, or ``""`` when the capture left no usable file
+        (injected instruments, a missing or empty ``.sp``, a copy that failed): the store then keeps
+        the SPD it had. Done only when the build is accepted, so a skipped build changes nothing."""
+        src = Path(str(captured)) if captured else None
+        try:
+            if src is None or not src.is_file() or src.stat().st_size == 0:
+                return ""
+            dst = Path(durable)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            staged = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+            shutil.copyfile(src, staged)
+            os.replace(staged, dst)
+        except OSError as exc:
+            self.ctx.log(f"white SPD {src} of the native capture could not be kept at {durable} ({exc}); ignoring")
+            return ""
+        return str(dst)
 
     def _default_launch_ccxxmake(self, cmds: dict[str, Any]) -> dict[str, Any]:
         """Launch Argyll ``ccxxmake`` in its OWN console window so the operator interacts with

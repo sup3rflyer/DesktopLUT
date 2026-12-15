@@ -276,6 +276,34 @@ def test_the_viewing_state_model_is_refused_on_an_emissive_panel(tmp_path: Path)
     _calibration(tmp_path, "lcd", tech="mini-LED IPS", thermal_state="viewing")      # as before
 
 
+def test_the_viewing_state_model_is_refused_on_a_global_backlight_named_only_by_its_tech(tmp_path: Path):
+    """Red-team 2026-12-15: the profile read ``tech: "White-LED IPS"`` as a global backlight while the
+    run's own class called it unknown, so ``--thermal-state viewing`` ran a mini-LED's fitted law on a
+    panel with no content-driven thermal load at all."""
+    def with_panel(name: str, **panel) -> Calibration:
+        base = cp.Profile.synthetic(output_dir=str(tmp_path / "results"))
+        display = base.displays[0]
+        profile = replace(base, displays=(replace(display, panel=replace(display.panel, **panel)),))
+        ctx = create_run("SDR", display="synthetic", run_dir=tmp_path / name)
+        return Calibration(ctx=ctx, profile=profile, monitor=0, mode="SDR", controller=CalibrationController.mock(),
+                           adjudicator=AutoAdjudicator(), run_date=datetime.date(2026, 12, 15),
+                           measure=SyntheticPanel(transfer=SDR, start_temp=1.0, cold_blue_gain=1.0),
+                           thermal_state="viewing")
+
+    for name, tech in (("wled", "White-LED IPS"), ("va", "VA"), ("lcd", "LCD")):
+        with pytest.raises(ValueError, match="not available for .* global backlight .* no law has been fitted"):
+            with_panel(name, tech=tech)
+    with pytest.raises(ValueError, match="global backlight"):                       # stated, over a tech that says otherwise
+        with_panel("stated_global", tech="mini-LED IPS", backlight_zones=2304, emission="backlight_global")
+    # zone-dimmed by its zone count or by the owner's statement, and a panel nothing describes: as before
+    with_panel("zones", tech="IPS", backlight_zones=1152)
+    with_panel("stated_local", tech="White-LED IPS", emission="backlight_local")
+    with_panel("nothing", tech=None)
+    # the same display, without the viewing state, runs as it always did
+    plain = _calibration(tmp_path, "plain", tech="White-LED IPS")
+    assert plain._panel_thermal_overrides() == {}
+
+
 # ---------------------------------------------------------------------------------------------
 # O-F6: nothing is left on an emissive panel while the run computes
 # ---------------------------------------------------------------------------------------------
