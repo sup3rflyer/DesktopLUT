@@ -147,7 +147,9 @@ def undershoot_gain(eotf_undershoot: Optional[float], *,
 def choose_peak_nits(*, native_white_nits: Optional[float] = None,
                      sustained_peak_nits: Optional[float] = None,
                      pinned_peak_nits: Optional[float] = None,
-                     default: float = DEFAULT_TARGET_PEAK_NITS) -> tuple[float, dict[str, Any]]:
+                     default: float = DEFAULT_TARGET_PEAK_NITS,
+                     sustained_evidence: Optional[dict[str, Any]] = None,
+                     ) -> tuple[float, dict[str, Any]]:
     """Pick the **calibration peak = the panel's MAX-SUSTAINED peak** + explain it
     (hdr-target-design.md §1; owner decision 2026-06-24).
 
@@ -168,6 +170,11 @@ def choose_peak_nits(*, native_white_nits: Optional[float] = None,
 
     The provenance always carries ``sustained_unknown`` (is the peak a flash, not a held value?)
     and ``grounded`` (does it rest on a real measurement?). Returns ``(peak_nits, provenance)``.
+
+    ``sustained_evidence`` is the DIP's ``sustained_peak_evidence`` (how characterize read the
+    held white, or why it recorded none). It changes no number: it lets the provenance say
+    ``sustained_settling`` when the held white was still moving at the end of its hold, and
+    ``capture_missing_because`` when a characterize run looked and could not record a value.
     """
     # Normalize away non-positive / non-finite / None inputs uniformly: a 0, negative, NaN
     # or infinite peak is invalid (e.g. an unfilled ``peak_luminance_nits: 0`` in the YAML,
@@ -186,6 +193,7 @@ def choose_peak_nits(*, native_white_nits: Optional[float] = None,
     pinned = _valid(pinned_peak_nits)
     sustained = _valid(sustained_peak_nits)
     native = _valid(native_white_nits)
+    evidence = sustained_evidence if isinstance(sustained_evidence, dict) else {}
 
     # 1. Explicit override (deliberate / tests) — verbatim, never above the measured ceiling.
     if pinned is not None:
@@ -199,17 +207,25 @@ def choose_peak_nits(*, native_white_nits: Optional[float] = None,
     if sustained is not None:
         peak = min(sustained, native) if native else sustained
         clamped = native is not None and peak < sustained
-        return peak, {"source": "sustained", "sustained_unknown": False, "grounded": True,
-                      "note": f"calibrated to the max-sustained peak {sustained:g} nits"
-                              + (f", clamped to the measured native ceiling {native:g}" if clamped else "")}
+        prov = {"source": "sustained", "sustained_unknown": False, "grounded": True,
+                "note": f"calibrated to the max-sustained peak {sustained:g} nits"
+                        + (f", clamped to the measured native ceiling {native:g}" if clamped else "")}
+        if evidence.get("settled") is False:
+            # The hold ended before the light did: the value is a bound, and the plan seam says so.
+            prov["sustained_settling"] = True
+            prov["note"] += f" ({evidence.get('why') or 'white was still moving at the end of the hold'})"
+        return peak, prov
 
     # 3. Only a brief/native ceiling — no warm capture yet: use it but FLAG it (may not hold).
     if native is not None:
-        return native, {"source": "native_ceiling", "sustained_unknown": True, "grounded": True,
-                        "note": (f"no warm/sustained DIP capture — calibrating to the measured raw "
-                                 f"ceiling {native:g} nits (a brief full-field peak the panel may not "
-                                 f"hold under sustained load; capture a warm sustained_peak_nits to "
-                                 f"confirm it holds, else the un-held headroom bakes in error)")}
+        prov = {"source": "native_ceiling", "sustained_unknown": True, "grounded": True,
+                "note": (f"no warm/sustained DIP capture — calibrating to the measured raw "
+                         f"ceiling {native:g} nits (a brief full-field peak the panel may not "
+                         f"hold under sustained load; capture a warm sustained_peak_nits to "
+                         f"confirm it holds, else the un-held headroom bakes in error)")}
+        if evidence.get("why"):
+            prov["capture_missing_because"] = str(evidence["why"])
+        return native, prov
 
     # 4. Nothing measured (cold start, pre-characterize) — last-resort placeholder.
     return default, {"source": "cold_start_placeholder", "sustained_unknown": True, "grounded": False,
@@ -222,7 +238,8 @@ def resolve_hdr_target(*, white_xy: tuple[float, float],
                        sustained_peak_nits: Optional[float] = None,
                        pinned_peak_nits: Optional[float] = None,
                        eotf_undershoot: Optional[float] = None,
-                       default_peak_nits: float = DEFAULT_TARGET_PEAK_NITS) -> HdrTarget:
+                       default_peak_nits: float = DEFAULT_TARGET_PEAK_NITS,
+                       sustained_evidence: Optional[dict[str, Any]] = None) -> HdrTarget:
     """Resolve a chosen :class:`HdrTarget` from a fixed white + the measured panel
     behaviour. Pure function of its inputs; see the module docstring for the policy.
 
@@ -236,7 +253,8 @@ def resolve_hdr_target(*, white_xy: tuple[float, float],
     """
     peak, peak_prov = choose_peak_nits(
         native_white_nits=native_white_nits, sustained_peak_nits=sustained_peak_nits,
-        pinned_peak_nits=pinned_peak_nits, default=default_peak_nits)
+        pinned_peak_nits=pinned_peak_nits, default=default_peak_nits,
+        sustained_evidence=sustained_evidence)
     gain = undershoot_gain(eotf_undershoot)
     # Was the gain CLAMPED (the "clamp and flag" policy on MAX_UNDERSHOOT_GAIN)? A raw
     # boost above the cap — or a non-positive denominator — means the characterization,
@@ -305,7 +323,8 @@ def resolve_from_dip(dip: Any, *, white_xy: tuple[float, float],
     native = getattr(dip, "native_white_nits", None) if dip is not None else None
     undershoot = getattr(dip, "eotf_undershoot", None) if dip is not None else None
     sustained = getattr(dip, "sustained_peak_nits", None) if dip is not None else None
+    evidence = getattr(dip, "sustained_peak_evidence", None) if dip is not None else None
     return resolve_hdr_target(
         white_xy=white_xy, native_white_nits=native, sustained_peak_nits=sustained,
         pinned_peak_nits=pinned_peak_nits, eotf_undershoot=undershoot,
-        default_peak_nits=default_peak_nits)
+        default_peak_nits=default_peak_nits, sustained_evidence=evidence)

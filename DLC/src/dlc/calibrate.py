@@ -3757,11 +3757,10 @@ class Calibration:
                 # verify-source seam's business. Grounding warnings are for a build, not here.
                 digest["hdr_peak_note"] = (f"HDR peak {hdr.peak_nits:g} nits = the source run's scored "
                                            "peak (adopted for a like-for-like verify)")
-            if (prov.get("peak") or {}).get("sustained_unknown") and not adopted_peak:
-                plan_warnings.append(
-                    "the target peak rests on no warm/sustained capture "
-                    f"({(prov.get('peak') or {}).get('source', 'unknown source')}) — a peak the "
-                    "panel cannot hold bakes in error; a characterize run grounds it")
+            peak_warning = (None if adopted_peak
+                            else hdr_peak_grounding_warning(prov.get("peak") or {}, hdr.peak_nits))
+            if peak_warning:
+                plan_warnings.append(peak_warning)
             if flow in self._FLOWS_KEEPING_MHC:
                 stack = self.calib.get("installed_stack") or {}
                 digest["installed_stack"] = stack
@@ -13410,6 +13409,35 @@ def _ccxxmake_settle_command(settle_seconds: float) -> str:
     loopback echo fails; ``>nul 2>&1`` keeps the measurement console clean."""
     pings = max(2, int(round(float(settle_seconds))) + 1)
     return f"ping -n {pings} -w 1000 127.0.0.1 >nul 2>&1 & rem"
+
+
+def hdr_peak_grounding_warning(peak_prov: dict[str, Any], peak_nits: float) -> Optional[str]:
+    """The plan seam's sentence about what the HDR target peak rests on, or ``None`` when it rests
+    on a held-white capture that had settled.
+
+    A characterize run is recommended ONLY when nothing has measured the panel
+    (``cold_start_placeholder``). With a measured ceiling but no held-white capture the sentence
+    says what is known and why the capture is missing: the 2026-12-14 run told the owner "a
+    characterize run grounds it" minutes after a characterize run, which could not have helped
+    (nothing wrote the capture then)."""
+    source = peak_prov.get("source", "unknown source")
+    if peak_prov.get("sustained_unknown"):
+        if source == "cold_start_placeholder":
+            return ("the target peak rests on no warm/sustained capture "
+                    f"({source}) — a peak the panel cannot hold bakes in error; "
+                    "a characterize run grounds it")
+        because = peak_prov.get("capture_missing_because")
+        return (f"the target peak {float(peak_nits):.0f} nits is the brief full-field white on this "
+                f"display's record ({source}); the record has no held-white capture ("
+                + (str(because) if because else "it was made before characterize recorded one")
+                + "), so whether the panel holds that level is unverified — if it dims under a "
+                "held load, the top of the range is calibrated to light it cannot hold")
+    if peak_prov.get("sustained_settling"):
+        return (f"the target peak {float(peak_nits):.0f} nits is a held-white capture that had not "
+                "settled when its hold ended ("
+                + str(peak_prov.get("note") or "white was still moving") + ") — the level the "
+                "panel holds may differ; the top of the range carries that uncertainty")
+    return None
 
 
 # A patch this far from its target is not a calibration error: the measurement path is broken

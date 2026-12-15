@@ -63,7 +63,8 @@ from .measure_loop import (
 )
 from .metrics import delta_e2000, xyz_to_lab
 
-__all__ = ["CharacterizeConfig", "CharacterizeResult", "run_characterization"]
+__all__ = ["CharacterizeConfig", "CharacterizeResult", "run_characterization",
+           "sustained_peak_from_hold"]
 
 # A monotonic wall-clock seam (seconds). Real runs use ``time.monotonic``; tests inject
 # a deterministic fake so settle / creep timing is reproducible without sleeping.
@@ -220,6 +221,67 @@ def _noise_floor_nits(bands: Sequence[NoiseBand], tolerance_de: float,
 
 
 # ---------------------------------------------------------------------------
+# The sustained peak: where a held warm white ends up
+# ---------------------------------------------------------------------------
+
+# The held white needs this many reads before its tail says where the light holds.
+SUSTAINED_MIN_READS = 9
+# The last third of the hold against the third before it: a change beyond this (in %) means the
+# light was still moving when the hold ended. Well under what a viewer sees (about 1.4 % at
+# 100 nits and less above, docs/practical-thresholds.md), so "settled" errs on the strict side.
+SUSTAINED_SETTLED_PCT = 0.5
+# Thermal regimes in which the panel sits at its operating load when white is read.
+_WARM_REGIMES = ("convergent", "fluctuating")
+
+
+def sustained_peak_from_hold(reads: Sequence[tuple[float, float]], *,
+                             thermal_regime: Optional[str]) -> dict[str, Any]:
+    """The level a held full white ends at, from the reads the noise phase already takes.
+
+    ``reads`` = ``(seconds since the white appeared, nits)`` in read order: the 20 back-to-back
+    reads of the brightest noise level, taken straight after the thermal phase. That is the one
+    place in a characterize run where a warm panel holds white for a while (about 17 s on the
+    i1D3), so it shows what the brief ``native_white_nits`` cannot: how far the light sags under
+    a held load (a backlight folding back, an OLED's limiter). Nothing is added to the run: no
+    longer hold, no extra white. A panel that needs minutes to show its limit is not chased.
+
+    ``nits`` is the mean of the last third of the hold, or ``None`` when the reads cannot carry
+    it: fewer than ``SUSTAINED_MIN_READS``, or a panel that was not at its operating load
+    (thermal phase skipped, or still warming at its bound). ``settled`` says whether the tail had
+    stopped moving (``SUSTAINED_SETTLED_PCT``); an unsettled tail is still recorded, as the upper
+    bound it is, and named in ``why``."""
+    usable = [(float(t), float(y)) for t, y in reads if y is not None and y > 0 and math.isfinite(y)]
+    out: dict[str, Any] = {"nits": None, "reads": len(usable), "hold_s": None, "first_nits": None,
+                           "tail_nits": None, "tail_change_pct": None, "settled": None,
+                           "thermal_regime": thermal_regime, "why": None}
+    if usable:
+        out["first_nits"] = round(usable[0][1], 4)
+        out["hold_s"] = round(usable[-1][0], 2)
+    if len(usable) < SUSTAINED_MIN_READS:
+        out["why"] = (f"the held white has {len(usable)} usable reads; "
+                      f"{SUSTAINED_MIN_READS} are needed to see where it holds")
+        return out
+    third = len(usable) // 3
+    middle = _mean([y for _t, y in usable[-2 * third:-third]])
+    tail = _mean([y for _t, y in usable[-third:]])
+    change = (tail / middle - 1.0) * 100.0 if middle > 0 else 0.0
+    out["tail_nits"] = round(tail, 4)
+    out["tail_change_pct"] = round(change, 4)
+    out["settled"] = abs(change) <= SUSTAINED_SETTLED_PCT
+    if thermal_regime not in _WARM_REGIMES:
+        out["why"] = ("the panel was not at its operating load when white was held ("
+                      + ("the thermal phase was skipped" if thermal_regime is None
+                         else f"thermal regime '{thermal_regime}'") + ")")
+        return out
+    out["nits"] = round(tail, 4)
+    if not out["settled"]:
+        out["why"] = (f"white was still moving at the end of the {out['hold_s']:g} s hold "
+                      f"({change:+.2f} % over its last third): the level it holds is "
+                      + ("at most" if change < 0 else "at least") + f" {tail:.1f} nits")
+    return out
+
+
+# ---------------------------------------------------------------------------
 # The characterizer
 # ---------------------------------------------------------------------------
 
@@ -237,6 +299,8 @@ class _Characterizer:
         self.cold_channel = cold_channel
         self.white_xyz: Optional[tuple[float, float, float]] = None
         self.balance_noise: Optional[float] = None   # channel-balance read noise at white (held stimulus)
+        self.held_white: list[tuple[float, float]] = []   # (s since white appeared, nits): the noise
+        #   phase's hold of full white, straight after the thermal phase (sustained_peak_from_hold)
         self.flags: list[str] = []
         self._seq = 0
 
@@ -410,6 +474,8 @@ class _Characterizer:
         levels = sorted(set(cfg.noise_levels), reverse=True)   # brightest first → white anchor
         for li, level in enumerate(levels):
             patch = self._patch(level, label=f"noise_{level:.3f}", role="characterize")
+            full_white = li == 0 and level >= 1.0 - 1e-9
+            shown_at = self.clock()
             # Discard the post-transition settle read(s), then hold the stimulus and read.
             for d in range(max(0, cfg.settle_discard)):
                 self._read(patch, phase="char:noise", read_index=-(d + 1), note="settle-discard")
@@ -420,6 +486,8 @@ class _Characterizer:
                     reads.append(reading.xyz)
                     if li == 0:
                         read_times_bright.append(dt)
+                    if full_white:
+                        self.held_white.append((self.clock() - shown_at, reading.xyz[1]))
             if not reads:
                 self.flags.append(f"no usable read at signal {level:.3f} during noise characterization")
                 continue
@@ -711,6 +779,12 @@ def run_characterization(
                        thermal_regime=thermal.get("regime"))
 
     noise_floor = _noise_floor_nits(bands, cfg.read_tolerance_de, native.get("black_nits"))
+    # The sustained peak: where the noise phase's held warm white ended (no extra stimulus).
+    sustained = sustained_peak_from_hold(
+        ch.held_white, thermal_regime=(None if thermal.get("skipped") else thermal.get("regime")))
+    notes = list(ch.flags)
+    if sustained["nits"] is not None and sustained["why"]:
+        notes.append("sustained peak: " + sustained["why"])
 
     dip = DisplayInstrumentProfile(
         display=display,
@@ -721,6 +795,8 @@ def run_characterization(
         settle_by_level=settle.get("settle_by_level"),
         native_white_xy=native.get("white_xy"),
         native_white_nits=native.get("white_nits"),
+        sustained_peak_nits=sustained["nits"],
+        sustained_peak_evidence=sustained,
         native_black_nits=native.get("black_nits"),
         native_primaries=native.get("primaries"),
         eotf_undershoot=eotf.get("eotf_undershoot"),
@@ -737,7 +813,7 @@ def run_characterization(
         recommended_neutral_interval=rec.get("recommended_neutral_interval"),
         recommended_drift_threshold=(rec.get("recommended_drift_threshold")
                                      or thermal.get("drift_threshold")),
-        notes=list(ch.flags),
+        notes=notes,
     )
 
     needs = bool(ch.flags)
@@ -763,6 +839,8 @@ def run_characterization(
         "read_overhead_s": dip.read_overhead_s,
         "native_white_xy": dip.native_white_xy,
         "native_white_nits": dip.native_white_nits,
+        "sustained_peak_nits": dip.sustained_peak_nits,
+        "sustained_peak": sustained,
         "native_black_nits": dip.native_black_nits,
         "native_primaries": dip.native_primaries,
         "eotf_undershoot": dip.eotf_undershoot,

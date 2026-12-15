@@ -317,7 +317,11 @@ class DisplayInstrumentProfile:
     sustained_peak_nits: Optional[float] = None   # HDR: the peak the panel HOLDS under a maintained
     #   thermal load (warm capture) — the DLC calibration peak (hdr_target.choose_peak_nits). Below
     #   native_white_nits (the brief flash eats headroom under sustained load). None until a warm
-    #   capture lands → choose_peak_nits falls back to native_white_nits and flags it.
+    #   capture lands → choose_peak_nits falls back to native_white_nits and flags it. Written by
+    #   characterize from the held white of its noise phase (characterize.sustained_peak_from_hold).
+    sustained_peak_evidence: Optional[dict[str, Any]] = None   # how that value was read: reads, hold
+    #   seconds, first / tail nits, whether the tail had settled, and why no value was recorded when
+    #   there is none (additive 2026-12-15; None = an older record, which never had the capture)
     native_black_nits: Optional[float] = None
     native_primaries: Optional[dict[str, list[float]]] = None    # {"R":[x,y],"G":..,"B":..}
     refresh_response: Optional[RefreshResponse] = None   # the light at other refresh rates vs the reference (above)
@@ -379,6 +383,8 @@ class DisplayInstrumentProfile:
             d["refresh_response"] = self.refresh_response.as_dict()
         if self.measured_refresh is None:
             d.pop("measured_refresh")
+        if self.sustained_peak_evidence is None:
+            d.pop("sustained_peak_evidence")     # older records are written exactly as before
         if self.peak_by_window is None:
             d.pop("peak_by_window")
         else:
@@ -415,6 +421,8 @@ class DisplayInstrumentProfile:
             native_white_xy=_opt_xy(d.get("native_white_xy")),
             native_white_nits=_opt_float(d.get("native_white_nits")),
             sustained_peak_nits=_opt_float(d.get("sustained_peak_nits")),
+            sustained_peak_evidence=(dict(d["sustained_peak_evidence"])
+                                     if isinstance(d.get("sustained_peak_evidence"), dict) else None),
             native_black_nits=_opt_float(d.get("native_black_nits")),
             native_primaries=(dict(d["native_primaries"]) if d.get("native_primaries") else None),
             refresh_response=refresh,
