@@ -562,9 +562,11 @@ TEST_CASE("ui shots: every theme, page and scale renders offscreen (DLUT_UI_SHOT
         { "mhceditnarrow", ui::Page::Pipeline, ui::StageId::Primaries, 0, false, -1, -1, 920, 520, 6 },
         { "notrunning", ui::Page::Pipeline, ui::StageId::ToneMap, 0, false, -1, -1, 1180, 760, 8 },
         { "wtmpanel", ui::Page::Pipeline, ui::StageId::ToneMap, 0, false, -1, -1, 1180, 760, 9 },
-        // DLC page: 10 a run measuring the HDR display (Claude drives it), 11 that run waiting at a seam, the BenQ's
-        // record (no run), 13 no DLC folder; the pipeline with the run's badge in the sidebar.
+        // DLC page: 10 a run measuring the HDR display (Claude drives it), 11 that run waiting at a seam, 12 live
+        // 3D-LUT build preview (active BUILD PREVIEW badge + preview score), the BenQ's record (no run), 13 no DLC.
         { "dlclive", ui::Page::Dlc, ui::StageId::ToneMap, 0, false, -1, -1, 1180, 760, 10 },
+        { "dlclivepreview", ui::Page::Dlc, ui::StageId::ToneMap, 0, false, -1, -1, 1180, 760, 12 },
+        { "dlclivepreviewnarrow", ui::Page::Dlc, ui::StageId::ToneMap, 0, false, -1, -1, 920, 520, 12 },
         { "dlcseam", ui::Page::Dlc, ui::StageId::ToneMap, 0, false, -1, -1, 1180, 760, 11 },
         { "dlcrecord", ui::Page::Dlc, ui::StageId::ToneMap, 1, false, -1, -1 },
         { "dlcnarrow", ui::Page::Dlc, ui::StageId::ToneMap, 0, false, -1, -1, 920, 520, 10 },
@@ -755,6 +757,50 @@ TEST_CASE("ui shots: every theme, page and scale renders offscreen (DLUT_UI_SHOT
                 }
                 if (shot.variant == 10 || shot.variant == 11) {
                     snap.run = FakeRun(shot.variant == 11);
+                    snap.live[0].dlcRun = true;
+                } else if (shot.variant == 12) {
+                    auto L = std::make_shared<dlc::Live>(*FakeRun(false));
+                    auto st = std::make_shared<dlc::LiveState>(*L->state);
+                    for (size_t si = 0; si < st->steps.size(); si++)
+                        st->steps[si].status = si < 5 ? dlc::StepStatus::Done : si == 5 ? dlc::StepStatus::Current : dlc::StepStatus::Upcoming;
+                    st->stepIndex = 6;
+                    st->stage = "build-install-3dlut";
+                    st->phase = "build-install-3dlut";
+                    st->patchesDone = 640;
+                    st->patchesTotal = 1100;
+                    L->state = st;
+                    auto ch = std::make_shared<dlc::LiveCharts>(*L->charts);
+                    ch->convergence = {
+                        { 240.0f, 1.38f, 3.80f, false },
+                        { 680.0f, 0.94f, 2.55f, false },
+                        { 1120.0f, 0.78f, 1.92f, false },
+                    };
+                    dlc::BuildPreview& bp = ch->buildPreview;
+                    bp.present = true;
+                    bp.active = true;
+                    bp.stage = "build-install-3dlut";
+                    bp.iterations = 2;
+                    bp.probeIteration = 6;
+                    bp.cie = ch->cie;
+                    std::memcpy(bp.primaries, ch->primaries, sizeof(bp.primaries));
+                    bp.hasMeasuredPrimaries = ch->hasMeasuredPrimaries;
+                    std::memcpy(bp.measuredPrimaries, ch->measuredPrimaries, sizeof(bp.measuredPrimaries));
+                    std::memcpy(bp.white, ch->white, sizeof(bp.white));
+                    bp.gamutLabel = ch->gamutLabel;
+                    bp.coverageTarget = ch->coverageTarget;
+                    bp.coverageP3 = ch->coverageP3;
+                    bp.gray = ch->gray;
+                    bp.eotfKind = ch->eotfKind;
+                    bp.gamma = ch->gamma;
+                    bp.luminance = ch->luminance;
+                    bp.eotfReference = ch->eotfReference;
+                    bp.eotfPoints = ch->eotfPoints;
+                    bp.practical = ch->practical;
+                    bp.practical.score = 0.78f;
+                    bp.practical.n = 1099;
+                    for (dlc::BandRow& b : bp.practical.bands) b.mean *= 0.72f;
+                    L->charts = ch;
+                    snap.run = L;
                     snap.live[0].dlcRun = true;
                 } else if (shot.variant == 67 || shot.variant == 68) {
                     // A probe flow running on the HDR display: the charts.json DLC's own code published (the fixture).

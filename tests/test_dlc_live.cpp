@@ -400,3 +400,101 @@ TEST_CASE("dlc live: tone stages, gamut coverage, drift view, tone and tint read
     CHECK(c.practical.nLight == 7);
     CHECK(c.practical.tintSpread == doctest::Approx(0.799f));
 }
+
+TEST_CASE("dlc live: build_preview parses practical/cie/gray/eotf and ApplyBuildPreview overlays only while active") {
+    const char* json = R"({
+  "live_schema": 1, "seq": 12, "stage": "measure:post-mhc",
+  "cie": {"gamut_label": "Rec.709 / sRGB",
+          "primaries": {"r": [0.64, 0.33], "g": [0.30, 0.60], "b": [0.15, 0.06]},
+          "white": [0.3127, 0.3290],
+          "points": [{"x": 0.31, "y": 0.33, "tx": 0.3127, "ty": 0.329, "de": 1.2}]},
+  "grayscale": [{"signal": 0.25, "Y": 5.5, "tY": 5.6, "dY": -1.8, "de": 1.1},
+                {"signal": 0.50, "Y": 25.2, "tY": 25.6, "dY": -1.6, "de": 1.0},
+                {"signal": 1.00, "Y": 117.0, "tY": 117.4, "dY": -0.3, "de": 0.7}],
+  "eotf": {"kind": "power", "gamma": 2.2, "luminance": 117.4,
+           "reference": [[0.0, 0.0], [1.0, 1.0]],
+           "points": [{"signal": 1.0, "Y": 117.0}]},
+  "stages_tone": [{"stage": "measure:raw", "points": [{"signal": 0.25, "Y": 6.1, "tY": 5.6, "dY": 8.9},
+                                                       {"signal": 0.50, "Y": 27.5, "tY": 25.6, "dY": 7.4},
+                                                       {"signal": 1.00, "Y": 119.0, "tY": 117.4, "dY": 1.4}]},
+                  {"stage": "measure:post-mhc", "points": [{"signal": 0.25, "Y": 5.5, "tY": 5.6, "dY": -1.8},
+                                                            {"signal": 0.50, "Y": 25.2, "tY": 25.6, "dY": -1.6},
+                                                            {"signal": 1.00, "Y": 117.0, "tY": 117.4, "dY": -0.3}]}],
+  "convergence": [{"elapsed_s": 100.0, "avg": 0.9, "max": 2.1, "kind": "build"}],
+  "practical": {"weighting": "survey", "score": 0.497, "n": 1535, "bands": [{"label": "<1", "lo": 0, "hi": 1, "share": 0.33, "n": 100, "mean": 0.55}]},
+  "build_preview": {
+    "active": true, "stage": "build-install-3dlut", "iterations": 2, "probe_iteration": 6,
+    "practical": {"weighting": "survey", "score": 0.441, "offset_L": 0.08, "n": 1099,
+                  "bands": [{"label": "<1", "lo": 0, "hi": 1, "share": 0.33, "n": 286, "mean": 0.304}],
+                  "tone": {"dark": -0.19, "n_dark": 4, "light": -0.08, "n_light": 2, "tint_spread": 0.411},
+                  "limits": {"peak": 117.4, "target_peak": 117.4, "neutral_peak": 117.4,
+                             "white": {"Y": 117.4, "tY": 117.4, "de": 0.41, "cct": 6495.0, "duv": 0.0028, "tw": 0.08, "tm": 0.21, "dY": 0.0}}},
+    "cie": {"gamut_label": "Rec.709 / sRGB",
+            "primaries": {"r": [0.64, 0.33], "g": [0.30, 0.60], "b": [0.15, 0.06]},
+            "coverage": {"target": 98.2, "p3": null},
+            "white": [0.3127, 0.3290],
+            "points": [{"x": 0.3125, "y": 0.3289, "tx": 0.3127, "ty": 0.3290, "de": 0.31, "Y": 117.4, "tY": 117.4},
+                       {"x": 0.638, "y": 0.331, "tx": 0.64, "ty": 0.33, "de": 0.42, "Y": 24.9, "tY": 25.0}]},
+    "grayscale": [{"signal": 0.25, "Y": 5.59, "tY": 5.60, "dY": -0.18, "de": 0.35},
+                  {"signal": 0.50, "Y": 25.58, "tY": 25.60, "dY": -0.08, "de": 0.29},
+                  {"signal": 1.00, "Y": 117.4, "tY": 117.4, "dY": 0.0, "de": 0.41}],
+    "eotf": {"kind": "power", "gamma": 2.2, "luminance": 117.4,
+             "reference": [[0.0, 0.0], [1.0, 1.0]],
+             "points": [{"signal": 0.5, "Y": 25.58}, {"signal": 1.0, "Y": 117.4}]}
+  }
+})";
+    LiveCharts c;
+    REQUIRE(ParseLiveCharts(json, c));
+    REQUIRE(c.buildPreview.present);
+    CHECK(c.buildPreview.active);
+    CHECK(c.buildPreview.stage == "build-install-3dlut");
+    CHECK(c.buildPreview.iterations == 2);
+    CHECK(c.buildPreview.probeIteration == 6);
+    CHECK(c.buildPreview.practical.present);
+    CHECK(c.buildPreview.practical.score == doctest::Approx(0.441f));
+    CHECK(c.buildPreview.practical.n == 1099);
+    CHECK(c.buildPreview.cie.size() == 2);
+    CHECK(c.buildPreview.gray.size() == 3);
+    CHECK(c.buildPreview.eotfPoints.size() == 2);
+    CHECK(c.buildPreview.coverageTarget == doctest::Approx(98.2f));
+
+    // Overlay replaces live practical/cie/gray/eotf and stagesTone tail, keeping stagesTone front & convergence.
+    const LiveCharts eff = ApplyBuildPreview(c);
+    CHECK(eff.stage == "build-install-3dlut");
+    CHECK(eff.practical.score == doctest::Approx(0.441f));
+    CHECK(eff.practical.n == 1099);
+    CHECK(eff.cie.size() == 2);
+    CHECK(eff.gray.size() == 3);
+    CHECK(eff.gray[2].Y == doctest::Approx(117.4f));
+    CHECK(eff.eotfPoints.size() == 2);
+    CHECK(eff.convergence.size() == 1);
+    REQUIRE(eff.stagesTone.size() == 2);
+    CHECK(eff.stagesTone.front().stage == "measure:raw");
+    CHECK(eff.stagesTone.back().stage == "build-install-3dlut");
+
+    // Once verify lands (active == false), ApplyBuildPreview yields back to settled charts untouched.
+    c.buildPreview.active = false;
+    const LiveCharts settled = ApplyBuildPreview(c);
+    CHECK(settled.stage == "measure:post-mhc");
+    CHECK(settled.practical.score == doctest::Approx(0.497f));
+    CHECK(settled.cie.size() == 1);
+}
+
+TEST_CASE("dlc live: replayed build_preview charts.json parses (DLUT_PREVIEW_CHARTS_JSON)") {
+    wchar_t path[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"DLUT_PREVIEW_CHARTS_JSON", path, MAX_PATH) == 0) return;
+    LiveCharts c;
+    REQUIRE(ParseLiveCharts(ReadText(path), c));
+    REQUIRE(c.buildPreview.present);
+    CHECK(c.buildPreview.active);
+    CHECK(c.buildPreview.stage == "build-install-3dlut");
+    CHECK(c.buildPreview.iterations >= 1);
+    CHECK(c.buildPreview.probeIteration >= 1);
+    CHECK(c.buildPreview.practical.present);
+    CHECK(c.buildPreview.practical.n > 100);
+    CHECK(std::isfinite(c.buildPreview.practical.score));
+    const LiveCharts eff = ApplyBuildPreview(c);
+    CHECK(eff.practical.n == c.buildPreview.practical.n);
+    CHECK(eff.practical.score == doctest::Approx(c.buildPreview.practical.score));
+    CHECK(eff.cie.size() == c.buildPreview.cie.size());
+}

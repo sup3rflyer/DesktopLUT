@@ -98,7 +98,8 @@ const DisplayRow* RunRow(const Snapshot& snap) {
 }
 
 std::string DriverTag(const dlc::ActivePointer& a) {
-    if (a.driver == "claude" || a.driver == "llm") return "CLAUDE";
+    if (a.driver == "claude") return "CLAUDE";
+    if (a.driver == "llm") return "ASSISTANT";
     if (a.driver == "desktoplut") return "YOU";
     if (a.driver.empty()) return std::string();
     return Upper(a.driver);
@@ -178,11 +179,11 @@ void RunStrip(const Snapshot& snap, ViewState& vs, const DisplayRow* sel) {
         Control(runDir, paused ? dlc::RunControl::Resume : dlc::RunControl::Pause);
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip(paused ? "Continue the run." : "Hold the run. After 3 minutes DLC rolls it back.");
+        ImGui::SetTooltip(paused ? "Resume the run." : "Pause briefly. After 3 minutes DLC cancels and restores your pre-run display setup.");
     ImGui::SetCursorScreenPos(ImVec2(bx + bw + gap, Snap(cy - Px(kControlH) * 0.5f)));
     ImGui::BeginDisabled(!canCancel || runDir.empty());
     if (Button("##dlc_cancel", "CANCEL", kButtonW))
-        AskConfirm(vs, "CANCEL RUN?", "DLC stops and restores the setup from before the run.", "CANCEL RUN",
+        AskConfirm(vs, "CANCEL RUN?", "Stop the run and restore your pre-run display setup?", "CANCEL RUN",
                    [runDir]() {
                        std::string err;
                        if (!dlc::WriteRunControl(runDir, dlc::RunControl::Cancel, &err))
@@ -192,9 +193,9 @@ void RunStrip(const Snapshot& snap, ViewState& vs, const DisplayRow* sel) {
                    });
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip(L.cancelRequested ? "Cancel requested: DLC stops at its next checkpoint."
-                          : L.phase == dlc::RunPhase::Waiting ? "Stops the run: its next resume restores the setup."
-                                                              : "Stop the run and restore the setup from before it.");
+        ImGui::SetTooltip(L.cancelRequested ? "Cancel requested; DLC will stop at the next checkpoint."
+                          : L.phase == dlc::RunPhase::Waiting ? "Cancel the paused run; the next resume will restore your pre-run setup."
+                                                              : "Stop the run and restore your pre-run display setup.");
 
     // State: light + word.
     const Look look = LookOf(L);
@@ -256,7 +257,9 @@ void RunStrip(const Snapshot& snap, ViewState& vs, const DisplayRow* sel) {
         dl->AddRect(ta, tb, Col(pal::RuleStrong));
         DrawTextIn(dl, Font::Label, 11.0f, ta, tb, pal::Ink, driver.c_str());
         if (ImGui::IsMouseHoveringRect(ta, tb) && ImGui::IsWindowHovered())
-            ImGui::SetTooltip(driver == "CLAUDE" ? "Claude drives this run and decides its seams." : "Who started the run.");
+            ImGui::SetTooltip(driver == "CLAUDE" ? "Claude is driving this run and handling checkpoints."
+                              : driver == "ASSISTANT" ? "Your coding assistant is driving this run and handling checkpoints."
+                                                      : "Started this run.");
         rx = ta.x - Px(14);
     }
     if (roomy) {
@@ -428,9 +431,23 @@ std::vector<Tile> LiveTiles(const dlc::LiveState& st, const dlc::LiveCharts* cha
     t.push_back({ "AVG", N2(avg), live ? (st.liveDe.n > 0 ? std::to_string(st.liveDe.n) + " PATCHES" : std::string()) : std::string("SCORED"),
                   pal::Ink });
     // Weighted by where content lives (the practical view), the max beside it: a max is a trophy, not a verdict.
+    const bool bpActive = charts && charts->present && charts->buildPreview.active;
     const dlc::Practical* pr = charts && charts->present && charts->practical.present ? &charts->practical : nullptr;
-    if (pr) t.push_back({ "SCORE", N2(pr->score), "MAX " + N2(mx), pal::Ink });
-    else t.push_back({ "MAX", N2(mx), std::string(), pal::Ink });
+    if (bpActive && charts->buildPreview.practical.present && charts->buildPreview.practical.n > 0) {
+        const dlc::BuildPreview& bp = charts->buildPreview;
+        std::string sub = "BUILD PREVIEW";
+        if (bp.probeIteration > 0) {
+            sub = "PASS " + std::to_string(bp.probeIteration);
+            if (bp.iterations > 0) sub += " \xC2\xB7 ITER " + std::to_string(bp.iterations);
+        } else if (bp.iterations > 0) {
+            sub = "ITER " + std::to_string(bp.iterations) + " PREVIEW";
+        }
+        t.push_back({ "PREVIEW", N2(bp.practical.score), sub, pal::Ink, 0u, 1.15f });
+    } else if (pr) {
+        t.push_back({ "SCORE", N2(pr->score), "MAX " + N2(mx), pal::Ink });
+    } else {
+        t.push_back({ "MAX", N2(mx), std::string(), pal::Ink });
+    }
     char reads[48];
     snprintf(reads, sizeof(reads), "%d", st.readsOk);
     t.push_back({ "READS", reads, st.readsFailed > 0 ? std::to_string(st.readsFailed) + " FAILED" : std::string(),
@@ -473,7 +490,7 @@ std::vector<Tile> PracticalTiles(const dlc::Practical& pr, const dlc::Report* re
     const bool scored = std::isfinite(pr.contentScore);
     t.push_back({ "SCORE", N2(scored ? pr.contentScore : pr.score),
                   rep ? "P95 " + N2(rep->verification.p95) + "  MAX " + N2(rep->verification.max) : std::string(), pal::Ink, 0u, 1.1f });
-    // Tone: the mean error of the darks and of the lights (signal below / above half), %.
+    // Tone: the median error of the darks and of the lights (signal below / above half), %.
     {
         auto pct = [](float v) { return std::isfinite(v) ? Fmt("%+.1f", v) : std::string("\xE2\x80\x94"); };
         const bool any = std::isfinite(pr.toneDark) || std::isfinite(pr.toneLight);
@@ -516,7 +533,7 @@ std::vector<Tile> PracticalTiles(const dlc::Practical& pr, const dlc::Report* re
 // ones that have data, then the others that do.
 std::array<DlcChart, 4> DefaultTiles(const dlc::LiveCharts& c, bool live) {
     using K = DlcChart;
-    const bool building = c.convergence.size() > 1;
+    const bool building = c.convergence.size() > 1 || c.buildPreview.active;
     std::vector<K> pref;
     if (live) pref = building ? std::vector<K>{ K::Convergence, K::Bands, K::Hues, K::Stability }
                               : std::vector<K>{ K::ToneError, K::GreyTint, K::Stability, K::Bands };
@@ -537,29 +554,72 @@ std::array<DlcChart, 4> DefaultTiles(const dlc::LiveCharts& c, bool live) {
     return out;
 }
 
-// One tile: the chart picker, FULL / TILES, the chart. A double-click on the chart does what FULL / TILES does.
+bool IsPreviewChart(DlcChart k) {
+    return k != DlcChart::Convergence && k != DlcChart::Stability && k != DlcChart::BuildDelta;
+}
+
+// One tile: the chart picker, optional BUILD PREVIEW badge (layout-stable), options, FULL / TILES, the chart.
+// A double-click on the chart does what FULL / TILES does.
 void ChartTile(ViewState& vs, int i, DlcChart k, const dlc::LiveCharts* c, bool hdr, ImVec2 ta, ImVec2 tb, const char* emptyText,
                const ChartContext& ctx) {
     constexpr float kMaxBtnW = 60.0f, kOptBtnW = 28.0f;
-    const float tw = tb.x - ta.x;
     const bool full = vs.dlc.maximized == i;
     const int tileBefore = vs.dlc.tile[i];
     uint8_t optsBefore[kDlcChartMaxOptions];
     std::memcpy(optsBefore, vs.dlc.opt[(int)k], sizeof(optsBefore));
     ImGui::PushID(i);
+    const ImVec2 ob(Snap(tb.x - Px(kMaxBtnW) - Px(6) - Px(kOptBtnW)), ta.y);
+    const char* title = DlcChartTitle(k, hdr);
+    const bool showPreviewBadge = c && c->present && c->buildPreview.active && IsPreviewChart(k);
+    const char* badgeText = "BUILD PREVIEW";
+    float badgeW = 0.0f;
+    const float spanToOpt = ob.x - ta.x;
+    if (showPreviewBadge) {
+        const float fullW = Snap(MeasureInk(Font::Label, 9.5f, "BUILD PREVIEW").advance + Px(8));
+        const float shortW = Snap(MeasureInk(Font::Label, 9.5f, "PREVIEW").advance + Px(8));
+        const float dropChrome = Px(8) + (Shape().bevel ? 2.0f * BevelPx() : 0.0f) + Snap(Px(kControlH)) + Px(2);
+        const float titleNeed = MeasureText(Font::Label, kSizeLabel, title).x + dropChrome;
+        if (spanToOpt - fullW - Px(8) >= titleNeed) {
+            badgeText = "BUILD PREVIEW";
+            badgeW = fullW;
+        } else if (spanToOpt - shortW - Px(8) >= titleNeed) {
+            badgeText = "PREVIEW";
+            badgeW = shortW;
+        }
+    }
     ImGui::SetCursorScreenPos(ta);
-    const float ddW = (tw - Px(kMaxBtnW) - Px(kOptBtnW) - Px(14)) / Dpi();
+    const float ddW = std::max(60.0f, (spanToOpt - (badgeW > 0.0f ? badgeW + Px(8) : Px(8))) / Dpi());
     const int pick = vs.dlc.tile[i];
     const ImVec2 ha(ta.x, ta.y), hb(ta.x + Px(ddW), ta.y + Snap(Px(kTileHeadH)));
     const bool headHover = ImGui::IsMouseHoveringRect(ha, hb) && ImGui::IsWindowHovered();
     int wheel = 0;
-    if (BeginDropdown("##chart", DlcChartTitle(k, hdr), ddW, &wheel)) {
+    if (BeginDropdown("##chart", title, ddW, &wheel)) {
         if (DropdownItem("AUTOMATIC", pick < 0)) vs.dlc.tile[i] = -1;
         for (int j = 0; j < (int)DlcChart::Count; j++)
             if (DropdownItem(DlcChartTitle((DlcChart)j, hdr), pick == j)) vs.dlc.tile[i] = j;
         EndDropdown();
     } else if (headHover) {
         ImGui::SetTooltip("%s", DlcChartTip(k));
+    }
+    if (badgeW > 0.0f) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float cy = ta.y + Snap(Px(kTileHeadH)) * 0.5f;
+        const ImVec2 ba(Snap(ob.x - Px(4) - badgeW), Snap(cy - Px(8))), bb(Snap(ob.x - Px(4)), Snap(cy + Px(8)));
+        dl->AddRect(ba, bb, Col(pal::RuleStrong));
+        DrawTextIn(dl, Font::Label, 9.5f, ba, bb, pal::InkDim, badgeText);
+        if (ImGui::IsMouseHoveringRect(ba, bb) && ImGui::IsWindowHovered()) {
+            const dlc::BuildPreview& bp = c->buildPreview;
+            std::string tip = "Live build preview through the current candidate 3D LUT";
+            if (bp.probeIteration > 0 || bp.iterations > 0) {
+                tip += " (";
+                if (bp.probeIteration > 0) tip += "pass " + std::to_string(bp.probeIteration);
+                if (bp.probeIteration > 0 && bp.iterations > 0) tip += ", ";
+                if (bp.iterations > 0) tip += "iter " + std::to_string(bp.iterations);
+                tip += ")";
+            }
+            tip += ". Switches back automatically once verification starts.";
+            ImGui::SetTooltip("%s", tip.c_str());
+        }
     }
     if (wheel != 0) {   // the list's order: AUTOMATIC on top, then the charts with something to show; the ends stop
         std::vector<int> order{ -1 };
@@ -575,13 +635,12 @@ void ChartTile(ViewState& vs, int i, DlcChart k, const dlc::LiveCharts* c, bool 
     uint8_t* ov = vs.dlc.opt[(int)k];
     bool custom = false;
     for (int o = 0; o < nOpt && o < kDlcChartMaxOptions; o++) custom |= ov[o] != 0;
-    const ImVec2 ob(Snap(tb.x - Px(kMaxBtnW) - Px(6) - Px(kOptBtnW)), ta.y);
     ImGui::SetCursorScreenPos(ob);
     ImGui::BeginDisabled(nOpt == 0);
     if (Button("##opts", "", kOptBtnW) || vs.dlc.openOptions == i) ImGui::OpenPopup("##optmenu");
     if (vs.dlc.openOptions == i) vs.dlc.openOptions = -1;
     ImGui::EndDisabled();
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip(nOpt ? "Show or hide parts of this chart." : "Nothing to set.");
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip(nOpt ? "Chart display options." : "No options for this chart.");
     {   // the mark: three slider lines, their knobs set at different places
         ImDrawList* dl = ImGui::GetWindowDrawList();
         const float cx = ob.x + Px(kOptBtnW) * 0.5f, cy = ob.y + Px(kControlH) * 0.5f, hw = Px(6.0f);
@@ -626,7 +685,7 @@ void ChartTile(ViewState& vs, int i, DlcChart k, const dlc::LiveCharts* c, bool 
     }
     ImGui::SetCursorScreenPos(ImVec2(Snap(tb.x - Px(kMaxBtnW)), ta.y));
     if (Button("##full", full ? "TILES" : "FULL", kMaxBtnW)) vs.dlc.maximized = full ? -1 : i;
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip(full ? "Back to four charts." : "This chart over the whole area.");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip(full ? "Return to 2x2 grid." : "Expand this chart to full width.");
     ImGui::PopID();
     if (vs.dlc.tile[i] != tileBefore || std::memcmp(optsBefore, ov, sizeof(optsBefore)) != 0) vs.dlc.dirty = true;
     const ImVec2 pa(ta.x, ta.y + Snap(Px(kTileHeadH)) + Snap(Px(6))), pb = tb;
@@ -713,7 +772,7 @@ void SeamCard(const dlc::SeamPacket& s, const dlc::ActivePointer& a) {
         for (size_t i = 0; i < s.checklist.size() && i < 8; i++) Wrapped("\xE2\x80\xA2 " + s.checklist[i], pal::InkDim, 3);
     }
     const std::string driver = DriverTag(a);
-    SeamRow("DECIDES", driver.empty() || driver == "CLAUDE" ? std::string("CLAUDE") : driver, pal::Ink, Font::Label);
+    SeamRow("DECIDES", driver.empty() ? std::string("ASSISTANT") : driver, pal::Ink, Font::Label);
 }
 
 void FeedRows(const dlc::LiveState& st) {
@@ -858,7 +917,7 @@ void RecordPanelRows(const Snapshot& snap, const DisplayRow& r, bool showHdr, Vi
         SeamRow("DLC", r.dlcMatch.ambiguous ? "AMBIGUOUS" : "NOT MATCHED", pal::InkFaint, Font::Label);
         // A display DLC has not met: the agent onboards it first (its profile entry), then calibrates.
         StartRow(dlc::OnboardCalibratePrompt(Utf8(r.name), showHdr),
-                 "For Claude Code: it adds this display to DLC, then drives the run and decides its seams.");
+                 "Paste into your coding assistant to add this display to DLC and run calibration.");
         return;
     }
     const dlc::ModeRecord& rec = r.dlcRecord[showHdr ? 1 : 0];
@@ -898,7 +957,7 @@ void RecordPanelRows(const Snapshot& snap, const DisplayRow& r, bool showHdr, Vi
     if (!rec.correctionMade.empty())
         SeamRow("METER", DateAge(rec.correctionMade, rec.correctionDaysAgo), rec.correctionStale ? pal::Alarm : pal::InkDim);
     // Runs are started from Claude Code: the prompt, ready to paste.
-    StartRow(dlc::CalibratePrompt(r.dlcMatch.name, showHdr), "For Claude Code: it drives DLC and decides its seams.");
+    StartRow(dlc::CalibratePrompt(r.dlcMatch.name, showHdr), "Paste into your coding assistant to start and supervise calibration.");
 }
 
 // ---- right column, PANEL view: what DLC has measured about the display (its DIP record), read-only -------------
@@ -1002,7 +1061,8 @@ void PanelCard(const Snapshot& snap, const DisplayRow& r, bool showHdr, ViewStat
     // ---- the record ----
     if (!matched) {
         CardRow("DLC", r.dlcMatch.ambiguous ? "AMBIGUOUS" : "NOT MATCHED", pal::InkFaint, std::string(),
-                r.dlcMatch.ambiguous ? "More than one DLC display fits this one." : "DLC's profile names no display that is this one.",
+                r.dlcMatch.ambiguous ? "More than one entry in calibration_profile.yaml matches this display."
+                                     : "This display is not listed in calibration_profile.yaml.",
                 Font::Label);
     } else {
         CardRow("DLC", r.dlcMatch.name, pal::Ink, std::string(), std::string(), Font::Label);
@@ -1019,19 +1079,19 @@ void PanelCard(const Snapshot& snap, const DisplayRow& r, bool showHdr, ViewStat
             if (stale) value += "  \xC2\xB7  STALE";
             col = stale ? pal::Alarm : pal::Ink;
             f = Font::Mono;
-            tip = "DLC's record of this display in " + std::string(mode) + " (its DIP, " + rec->key + ").";
-            if (!rec->updated.empty()) tip += "\nMade " + (rec->made.empty() ? dash : rec->made) + ", updated " + rec->updated + ".";
-            tip += "\nOlder than " + std::to_string(limit) + " days: DLC asks to characterize again.";
-            if (link.modeless) tip += "\nAn older record without a mode: DLC uses it for SDR and HDR.";
+            tip = "Characterization record (DIP) for " + std::string(mode) + " (" + rec->key + ").";
+            if (!rec->updated.empty()) tip += "\nCreated " + (rec->made.empty() ? dash : rec->made) + ", updated " + rec->updated + ".";
+            tip += "\nAfter " + std::to_string(limit) + " days, DLC prompts to re-characterize.";
+            if (link.modeless) tip += "\nLegacy mode-less record; shared between SDR and HDR.";
         } else if (link.unreadable) {
             value = "UNREADABLE";
             col = pal::Alarm;
-            tip = "DLC's record " + link.key + " does not load: DLC skips it too.\nCharacterizing again replaces it.";
+            tip = "Record " + link.key + " could not be loaded.\nRun characterize again to replace it.";
         } else {
             value = matched ? "NONE" : dash;
-            tip = matched ? "DLC has measured nothing about this display in " + std::string(mode) + ".\n" +
-                                "DLC's characterize flow makes the record."
-                          : std::string("DLC keeps a record per display it knows: onboard this one first.");
+            tip = matched ? "No " + std::string(mode) + " characterization record for this display yet.\n"
+                                "Run DLC's characterize flow to create one."
+                          : std::string("Add this display to calibration_profile.yaml first, then run characterize.");
         }
         CardRow("RECORD", value, col, std::string(), tip, f);
     }
@@ -1073,7 +1133,7 @@ void PanelCard(const Snapshot& snap, const DisplayRow& r, bool showHdr, ViewStat
         std::string tip = "Below this light a single meter read is mostly noise.\n" + measuredBy;
         if (rec && rec->noiseBands > 0) tip += "\nNoise measured at " + std::to_string(rec->noiseBands) + " levels.";
         if (rec && std::isfinite(rec->noiseFloorNits) && rec->noiseFloorNits <= 0.0)
-            tip += "\nRecorded as 0: every level read clean. DLC counts that as no measured floor.";
+            tip += "\nRecorded as 0 (every level read cleanly), so no noise floor is shown.";
         items.push_back({ "NOISE FLOOR", k, k ? Sig(rec->noiseFloorNits, 2, "NIT") : dash, pal::Ink, made, tip });
     }
     {
@@ -1106,8 +1166,8 @@ void PanelCard(const Snapshot& snap, const DisplayRow& r, bool showHdr, ViewStat
     {
         const dlc::DipRefreshSection* s = rec && rec->refresh >= 0 && rec->refresh < (int)d.dip.refresh.size()
                                               ? &d.dip.refresh[(size_t)rec->refresh] : nullptr;
-        std::string tip = "The panel's light at other refresh rates against the reference rate\n"
-                          "(the calibration's). DLC's refresh measurement (dlc.refresh_trim) writes it.";
+        std::string tip = "Luminance at other refresh rates relative to the calibration reference rate.\n"
+                          "Measured by DLC's refresh-response flow.";
         std::string v = dash;
         ImU32 col = pal::Ink;
         if (s && !s->error.empty()) {
@@ -1117,7 +1177,7 @@ void PanelCard(const Snapshot& snap, const DisplayRow& r, bool showHdr, ViewStat
         } else if (s && !s->referenceRecorded) {
             v = "NO REFERENCE";
             col = pal::Alarm;
-            tip += "\nIt names no reference rate: DesktopLUT does not apply it.";
+            tip += "\nMissing reference refresh rate; DesktopLUT skips it.";
         } else if (s && link.refreshOtherPanel) {
             v = "OTHER PANEL";
             col = pal::InkDim;
@@ -1160,19 +1220,19 @@ void PanelCard(const Snapshot& snap, const DisplayRow& r, bool showHdr, ViewStat
     if (showHdr) {
         const bool k = rec && std::isfinite(rec->sustainedPeakNits);
         items.push_back({ "SUSTAINED PEAK", k, k ? Sig(rec->sustainedPeakNits, 3, "NIT") : dash, pal::Ink, made,
-                          "The peak the panel holds under a lasting load.\nNo DLC flow measures it yet." });
+                          "Peak luminance held under sustained load." });
         const dlc::DipPeakByWindow* pbw = rec && rec->peakByWindow.present ? &rec->peakByWindow : nullptr;
-        std::string v = dash, tip = "The light the panel holds per window size (its ABL), charted beside.\n"
-                                    "DLC's peak-window flow measures it.";
+        std::string v = dash, tip = "Peak luminance by window size (ABL), plotted on the left.\n"
+                                    "Measured by DLC's peak-window flow.";
         ImU32 col = pal::Ink;
-        if (pbw && pbw->newer) { v = "NEWER"; col = pal::InkDim; tip += "\nA newer format than this DesktopLUT reads."; }
+        if (pbw && pbw->newer) { v = "NEWER"; col = pal::InkDim; tip += "\nNewer format than this DesktopLUT version supports."; }
         else if (pbw && !pbw->error.empty()) { v = "UNREADABLE"; col = pal::Alarm; tip += "\nNot usable: " + pbw->error + "."; }
         else if (pbw && !pbw->valid) {
             v = "INVALID";
             col = pal::Alarm;
-            tip += "\nThe up and down passes disagree";
-            if (pbw->systematic) tip += " (the panel drifted over the run)";
-            tip += ": DLC's verdict is invalid. The numbers stay shown, faint.";
+            tip += "\nUp and down passes disagreed";
+            if (pbw->systematic) tip += " (the panel drifted during the sweep)";
+            tip += "; marked invalid and shown faded.";
         } else if (pbw) {
             v = std::isfinite(pbw->fullFieldSustainedNits)
                     ? Sig(pbw->plateauNits, 3) + " \xE2\x80\xA6 " + Sig(pbw->fullFieldSustainedNits, 3, "NIT")
@@ -1219,10 +1279,10 @@ void PanelCard(const Snapshot& snap, const DisplayRow& r, bool showHdr, ViewStat
         row.x = row.x0 + Px(kCardLabelW);
         RowText(row, on ? "ON" : "OFF", offWithData ? pal::Ink : on ? pal::InkDim : pal::InkFaint, Font::Label, kSizeLabel);
         if (ImGui::IsMouseHoveringRect(ImVec2(row.x0, row.y0), ImVec2(row.limit, row.y0 + row.h)) && ImGui::IsWindowHovered())
-            ImGui::SetTooltip("%s", offWithData ? "DesktopLUT's refresh-rate trim is off for this display.\n"
-                                                  "It would use the refresh response above. Nothing switches by itself."
-                                                : "DesktopLUT's refresh-rate trim (PIPELINE \xE2\x80\xBA GRAYSCALE, HDR).\n"
-                                                  "It uses the display's refresh response.");
+            ImGui::SetTooltip("%s", offWithData ? "Refresh-rate trim is off for this display.\n"
+                                                  "Enable it under PIPELINE \xE2\x80\xBA GRAYSCALE (HDR) to apply the refresh response above."
+                                                : "Refresh-rate trim (PIPELINE \xE2\x80\xBA GRAYSCALE, HDR).\n"
+                                                  "Applies the measured refresh-rate response above.");
         EndRow(row);
     }
 
@@ -1239,8 +1299,8 @@ void PanelCard(const Snapshot& snap, const DisplayRow& r, bool showHdr, ViewStat
             notify::Post(notify::Sev::Info, -1, L"dlc", L"Prompt copied", Wide(prompt.c_str()));
         }
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s", matched ? "For Claude Code: it runs DLC's characterize flow, which measures the panel and the meter."
-                                            : "For Claude Code: it adds this display to DLC, then runs the characterize flow.");
+            ImGui::SetTooltip("%s", matched ? "Paste into your coding assistant to run DLC's characterize flow (panel + meter profile)."
+                                            : "Paste into your coding assistant to add this display to DLC and run characterize.");
         EndRow(row);
     }
 }
@@ -1401,10 +1461,10 @@ void SetupPanel(const Snapshot& snap) {
     SetupRow("DOES", std::string("MEASURES THE DISPLAY") + dot + "INSTALLS MHC PROFILE + 3D LUT", pal::Ink, Font::Label,
              "DLC, the DesktopLUT Calibrator, measures a display with a colorimeter\n"
              "and installs its MHC profile and 3D LUT, SDR and HDR.");
-    SetupRow("NEEDS", std::string("COLORIMETER") + dot + "PYTHON 3.11+" + dot + "ARGYLLCMS" + dot + "AI CODING AGENT",
+    SetupRow("NEEDS", std::string("COLORIMETER") + dot + "PYTHON 3.11+" + dot + "ARGYLLCMS" + dot + "CODING ASSISTANT",
              pal::Ink, Font::Label,
-             "DLC is developed with the i1Display Pro family.\n"
-             "An AI coding agent, such as Claude Code, runs each calibration with you.");
+             "Tested with the i1Display Pro family.\n"
+             "A coding assistant (such as Claude Code) drives each calibration run with you.");
     SetupRow("GET", "DLC FOLDER OF THE DESKTOPLUT REPOSITORY", pal::Ink, Font::Label,
              std::string("Not in the release zip.\n") + dlc::kRepoUrl);
     if (missing) {
@@ -1422,13 +1482,13 @@ void SetupPanel(const Snapshot& snap) {
     const float gap = Snap(Px(8));
     const ImVec2 p = ImGui::GetCursorScreenPos();
     if (PushButton("##dlc_setup_ask", "SET UP WITH YOUR ASSISTANT", 236, kControlH, true)) CopySetupPrompt();
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Copies a setup request: paste it into your AI coding agent.");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Copies a setup prompt to paste into your coding assistant.");
     ImGui::SetCursorScreenPos(ImVec2(Snap(p.x + Px(236) + gap), p.y));
     if (Button("##dlc_setup_guide", "GUIDE", kButtonW)) OpenGuide();
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("DLC's setup guide on GitHub, in your browser.");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open DLC's setup guide on GitHub.");
     ImGui::SetCursorScreenPos(ImVec2(Snap(p.x + Px(236) + gap + Px(kButtonW) + gap), p.y));
     if (Button("##dlc_setup_folder", "SET FOLDER\xE2\x80\xA6", 116)) BrowseDlcFolder();
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("You have DLC already: pick its folder.");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Select an existing DLC folder.");
     ImGui::Dummy(ImVec2(0, Px(6)));
     EndPanel();
 }
@@ -1665,9 +1725,9 @@ void DrawDlcPage(const Snapshot& snap, ViewState& vs) {
             EndDropdown();
         }
         if (ImGui::IsItemHovered() && stackView)
-            ImGui::SetTooltip("What the display runs now: its layers and the newest verification of them.");
+            ImGui::SetTooltip("Active calibration layers on this display and their latest verification.");
         if (ImGui::IsItemHovered() && panelView)
-            ImGui::SetTooltip("What DLC has measured about the display: its record (DIP).");
+            ImGui::SetTooltip("Display characterization record (DIP): white/black, warm-up, ABL, and refresh response.");
         float x = Snap(p.x + Px(48) + Px(kRunPickerW) + Px(12));
         if (panelView) {   // the record shown
             const dlc::DipRecord* dip = PanelRecord(d, *sel, showHdr);
@@ -1688,7 +1748,7 @@ void DrawDlcPage(const Snapshot& snap, ViewState& vs) {
             if (Button("##dlc_folder", "FOLDER", kButtonW)) Post([dip]() { OpenFolderSelecting(dip); });
             ImGui::EndDisabled();
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                ImGui::SetTooltip(d.dipFound ? "DLC's folder, at its DIP file (dip_store.json)." : "No DIP file in DLC's folder yet.");
+                ImGui::SetTooltip(d.dipFound ? "Open DLC's folder with dip_store.json selected." : "No dip_store.json in the DLC folder yet.");
         } else if (shown >= 0) {
             const char* tag = !stackView && shown == rec.current ? "ON SCREEN" : nullptr;
             if (tag) {
@@ -1698,7 +1758,7 @@ void DrawDlcPage(const Snapshot& snap, ViewState& vs) {
                 dl->AddRect(ta, tb, Col(pal::Good));
                 DrawTextIn(dl, Font::Label, 11.0f, ta, tb, pal::Good, tag);
                 if (ImGui::IsMouseHoveringRect(ta, tb) && ImGui::IsWindowHovered())
-                    ImGui::SetTooltip("This run verified what the display runs now.");
+                    ImGui::SetTooltip("This run verified the calibration currently active on this display.");
             }
             const dlc::Report& rep = d.reports[shown];
             ImGui::SetCursorScreenPos(ImVec2(Snap(p.x + w - Px(kButtonW)), Snap(cy - Px(kControlH) * 0.5f)));
@@ -1745,7 +1805,12 @@ void DrawDlcPage(const Snapshot& snap, ViewState& vs) {
     const bool chartsHdr = liveView ? L.state->hdr : showHdr;
 
     // Readouts: the run's live numbers; a record's practical view (its report's numbers when it has none).
+    dlc::LiveCharts previewOverlay;
     const dlc::LiveCharts* lc = charts && charts->present ? charts.get() : nullptr;
+    if (liveView && lc && lc->buildPreview.active) {
+        previewOverlay = dlc::ApplyBuildPreview(*lc);
+        lc = &previewOverlay;
+    }
     if (liveView) ReadoutRow(LiveTiles(*L.state, lc));
     else if (panelView) ReadoutRow(PanelTiles(PanelRecord(d, *sel, showHdr), showHdr));
     else if (lc && lc->practical.present) ReadoutRow(PracticalTiles(lc->practical, rep, chartsHdr));
@@ -1788,7 +1853,7 @@ void DrawDlcPage(const Snapshot& snap, ViewState& vs) {
         const ImVec2 pa(Snap(ImGui::GetCursorScreenPos().x), Snap(ImGui::GetCursorScreenPos().y));
         PanelCharts(snap, *sel, showHdr, pa, ImVec2(Snap(pa.x + chartsW), Snap(pa.y + (stacked ? Px(440) : colH))));
     } else {
-        ChartTiles(vs, charts.get(), chartsHdr, liveView, ImVec2(chartsW, stacked ? Px(440) : colH), emptyText, ctx);
+        ChartTiles(vs, lc ? lc : charts.get(), chartsHdr, liveView, ImVec2(chartsW, stacked ? Px(440) : colH), emptyText, ctx);
     }
     if (stacked) ImGui::Dummy(ImVec2(0, Px(kPanelGap)));
     else ImGui::SetCursorScreenPos(ImVec2(top.x + chartsW + gutter, top.y));

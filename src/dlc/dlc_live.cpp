@@ -493,6 +493,83 @@ ProbeCharts ProbesFrom(const JsonValue* probes) {
     return out;
 }
 
+void ParseCieObj(const JsonValue& cie, std::vector<CiePoint>& ptsOut, float primaries[3][2],
+                 bool& hasMeasured, float measured[3][2], float white[2], std::string& gamutLabel,
+                 float& covTarget, float& covP3) {
+    gamutLabel = Str(&cie, "gamut_label");
+    Primaries(Obj(&cie, "primaries"), primaries);
+    hasMeasured = Primaries(Obj(&cie, "measured"), measured);
+    if (const JsonValue* cov = Obj(&cie, "coverage")) {
+        covTarget = F(Num(cov, "target"));
+        covP3 = F(Num(cov, "p3"));
+    }
+    Xy(Arr(&cie, "white"), white);
+    if (const JsonValue* pts = Arr(&cie, "points")) {
+        ptsOut.reserve(pts->arr.size());
+        for (const JsonValue& p : pts->arr) {
+            if (p.type != JsonValue::Obj) continue;
+            const double x = Num(&p, "x"), y = Num(&p, "y");
+            if (!std::isfinite(x) || !std::isfinite(y)) continue;
+            CiePoint c{ F(x), F(y), F(Num(&p, "tx")), F(Num(&p, "ty")), F(Num(&p, "de")),
+                        Bool(&p, "carried"), Bool(&p, "neutral"), Str(&p, "label") };
+            c.Y = F(Num(&p, "Y"));
+            c.tY = F(Num(&p, "tY"));
+            c.L = F(Num(&p, "L"));
+            c.C = F(Num(&p, "C"));
+            c.H = F(Num(&p, "H"));
+            c.tw = F(Num(&p, "tw"));
+            c.tm = F(Num(&p, "tm"));
+            c.dY = F(Num(&p, "dY"));
+            c.jnd = F(Num(&p, "jnd"));
+            c.w = F(Num(&p, "w"));
+            c.zone = ZoneOf(Str(&p, "zone"));
+            c.liftIntended = Hex(Str(&p, "lsc"));
+            c.liftMeasured = Hex(Str(&p, "lmc"));
+            c.jncd = F(Num(&p, "jncd"));
+            ptsOut.push_back(std::move(c));
+        }
+    }
+}
+
+void ParseGrayArr(const JsonValue& gray, std::vector<GrayRow>& out) {
+    for (const JsonValue& g : gray.arr) {
+        if (g.type != JsonValue::Obj) continue;
+        const double s = Num(&g, "signal");
+        if (!std::isfinite(s)) continue;
+        GrayRow row{ F(s), F(Num(&g, "Y")), F(Num(&g, "cct")), F(Num(&g, "duv")), F(Num(&g, "de")),
+                     F(Num(&g, "r")), F(Num(&g, "g")), F(Num(&g, "b")), Bool(&g, "dim") };
+        row.tY = F(Num(&g, "tY"));
+        row.dY = F(Num(&g, "dY"));
+        row.jnd = F(Num(&g, "jnd"));
+        row.tw = F(Num(&g, "tw"));
+        row.tm = F(Num(&g, "tm"));
+        row.carried = Bool(&g, "carried");
+        out.push_back(row);
+    }
+    std::sort(out.begin(), out.end(), [](const GrayRow& a, const GrayRow& b) { return a.signal < b.signal; });
+}
+
+void ParseEotfObj(const JsonValue& eotf, std::string& kind, bool& hdr, double& gamma, double& luminance,
+                  std::vector<CurvePoint>& refOut, std::vector<CurvePoint>& ptsOut) {
+    kind = Str(&eotf, "kind");
+    hdr = kind == "pq";
+    gamma = Num(&eotf, "gamma");
+    luminance = Num(&eotf, "luminance");
+    if (const JsonValue* ref = Arr(&eotf, "reference")) {
+        for (const JsonValue& r : ref->arr) {
+            const double s = NumAt(r, 0), y = NumAt(r, 1);
+            if (std::isfinite(s) && std::isfinite(y)) refOut.push_back({ F(s), F(y) });
+        }
+    }
+    if (const JsonValue* pts = Arr(&eotf, "points")) {
+        for (const JsonValue& p : pts->arr) {
+            const double s = Num(&p, "signal"), y = Num(&p, "Y");
+            if (std::isfinite(s) && std::isfinite(y)) ptsOut.push_back({ F(s), F(y) });
+        }
+        std::sort(ptsOut.begin(), ptsOut.end(), [](const CurvePoint& a, const CurvePoint& b) { return a.x < b.x; });
+    }
+}
+
 }  // namespace
 
 ProbeCharts ParseProbeCharts(const std::string& chartsJson) {
@@ -512,77 +589,12 @@ bool ParseLiveCharts(const std::string& json, LiveCharts& out) {
     out.targetDuv = Num(&root, "target_duv");
     out.probes = ProbesFrom(Obj(&root, "probes"));
 
-    if (const JsonValue* cie = Obj(&root, "cie")) {
-        out.gamutLabel = Str(cie, "gamut_label");
-        Primaries(Obj(cie, "primaries"), out.primaries);
-        out.hasMeasuredPrimaries = Primaries(Obj(cie, "measured"), out.measuredPrimaries);
-        if (const JsonValue* cov = Obj(cie, "coverage")) {
-            out.coverageTarget = F(Num(cov, "target"));
-            out.coverageP3 = F(Num(cov, "p3"));
-        }
-        Xy(Arr(cie, "white"), out.white);
-        if (const JsonValue* pts = Arr(cie, "points")) {
-            out.cie.reserve(pts->arr.size());
-            for (const JsonValue& p : pts->arr) {
-                if (p.type != JsonValue::Obj) continue;
-                const double x = Num(&p, "x"), y = Num(&p, "y");
-                if (!std::isfinite(x) || !std::isfinite(y)) continue;
-                CiePoint c{ F(x), F(y), F(Num(&p, "tx")), F(Num(&p, "ty")), F(Num(&p, "de")),
-                            Bool(&p, "carried"), Bool(&p, "neutral"), Str(&p, "label") };
-                c.Y = F(Num(&p, "Y"));
-                c.tY = F(Num(&p, "tY"));
-                c.L = F(Num(&p, "L"));
-                c.C = F(Num(&p, "C"));
-                c.H = F(Num(&p, "H"));
-                c.tw = F(Num(&p, "tw"));
-                c.tm = F(Num(&p, "tm"));
-                c.dY = F(Num(&p, "dY"));
-                c.jnd = F(Num(&p, "jnd"));
-                c.w = F(Num(&p, "w"));
-                c.zone = ZoneOf(Str(&p, "zone"));
-                c.liftIntended = Hex(Str(&p, "lsc"));
-                c.liftMeasured = Hex(Str(&p, "lmc"));
-                c.jncd = F(Num(&p, "jncd"));
-                out.cie.push_back(std::move(c));
-            }
-        }
-    }
-    if (const JsonValue* gray = Arr(&root, "grayscale")) {
-        for (const JsonValue& g : gray->arr) {
-            if (g.type != JsonValue::Obj) continue;
-            const double s = Num(&g, "signal");
-            if (!std::isfinite(s)) continue;
-            GrayRow row{ F(s), F(Num(&g, "Y")), F(Num(&g, "cct")), F(Num(&g, "duv")), F(Num(&g, "de")),
-                         F(Num(&g, "r")), F(Num(&g, "g")), F(Num(&g, "b")), Bool(&g, "dim") };
-            row.tY = F(Num(&g, "tY"));
-            row.dY = F(Num(&g, "dY"));
-            row.jnd = F(Num(&g, "jnd"));
-            row.tw = F(Num(&g, "tw"));
-            row.tm = F(Num(&g, "tm"));
-            row.carried = Bool(&g, "carried");
-            out.gray.push_back(row);
-        }
-        std::sort(out.gray.begin(), out.gray.end(), [](const GrayRow& a, const GrayRow& b) { return a.signal < b.signal; });
-    }
-    if (const JsonValue* eotf = Obj(&root, "eotf")) {
-        out.eotfKind = Str(eotf, "kind");
-        out.hdr = out.eotfKind == "pq";
-        out.gamma = Num(eotf, "gamma");
-        out.luminance = Num(eotf, "luminance");
-        if (const JsonValue* ref = Arr(eotf, "reference")) {
-            for (const JsonValue& r : ref->arr) {
-                const double s = NumAt(r, 0), y = NumAt(r, 1);
-                if (std::isfinite(s) && std::isfinite(y)) out.eotfReference.push_back({ F(s), F(y) });
-            }
-        }
-        if (const JsonValue* pts = Arr(eotf, "points")) {
-            for (const JsonValue& p : pts->arr) {
-                const double s = Num(&p, "signal"), y = Num(&p, "Y");
-                if (std::isfinite(s) && std::isfinite(y)) out.eotfPoints.push_back({ F(s), F(y) });
-            }
-            std::sort(out.eotfPoints.begin(), out.eotfPoints.end(), [](const CurvePoint& a, const CurvePoint& b) { return a.x < b.x; });
-        }
-    }
+    if (const JsonValue* cie = Obj(&root, "cie"))
+        ParseCieObj(*cie, out.cie, out.primaries, out.hasMeasuredPrimaries, out.measuredPrimaries,
+                    out.white, out.gamutLabel, out.coverageTarget, out.coverageP3);
+    if (const JsonValue* gray = Arr(&root, "grayscale")) ParseGrayArr(*gray, out.gray);
+    if (const JsonValue* eotf = Obj(&root, "eotf"))
+        ParseEotfObj(*eotf, out.eotfKind, out.hdr, out.gamma, out.luminance, out.eotfReference, out.eotfPoints);
     if (const JsonValue* conv = Arr(&root, "convergence")) {
         for (const JsonValue& c : conv->arr) {
             if (c.type != JsonValue::Obj) continue;
@@ -639,8 +651,68 @@ bool ParseLiveCharts(const std::string& json, LiveCharts& out) {
             out.stages.push_back(std::move(sp));
         }
     }
+    if (const JsonValue* bp = Obj(&root, "build_preview")) {
+        out.buildPreview.present = true;
+        out.buildPreview.active = Bool(bp, "active");
+        out.buildPreview.stage = Str(bp, "stage");
+        out.buildPreview.iterations = Int(bp, "iterations", 0);
+        out.buildPreview.probeIteration = Int(bp, "probe_iteration", 0);
+        if (const JsonValue* cie = Obj(bp, "cie"))
+            ParseCieObj(*cie, out.buildPreview.cie, out.buildPreview.primaries,
+                        out.buildPreview.hasMeasuredPrimaries, out.buildPreview.measuredPrimaries,
+                        out.buildPreview.white, out.buildPreview.gamutLabel,
+                        out.buildPreview.coverageTarget, out.buildPreview.coverageP3);
+        if (const JsonValue* gray = Arr(bp, "grayscale")) ParseGrayArr(*gray, out.buildPreview.gray);
+        if (const JsonValue* eotf = Obj(bp, "eotf")) {
+            bool bpHdr = out.hdr;
+            ParseEotfObj(*eotf, out.buildPreview.eotfKind, bpHdr, out.buildPreview.gamma,
+                         out.buildPreview.luminance, out.buildPreview.eotfReference,
+                         out.buildPreview.eotfPoints);
+        }
+        if (const JsonValue* pr = Obj(bp, "practical")) ParsePractical(*pr, out.buildPreview.practical);
+    }
     out.present = true;
     return true;
+}
+
+LiveCharts ApplyBuildPreview(const LiveCharts& c) {
+    if (!c.present || !c.buildPreview.active) return c;
+    LiveCharts out = c;
+    const BuildPreview& bp = c.buildPreview;
+    if (!bp.stage.empty()) out.stage = bp.stage;
+    if (!bp.cie.empty()) {
+        out.cie = bp.cie;
+        std::memcpy(out.primaries, bp.primaries, sizeof(out.primaries));
+        out.hasMeasuredPrimaries = bp.hasMeasuredPrimaries;
+        std::memcpy(out.measuredPrimaries, bp.measuredPrimaries, sizeof(out.measuredPrimaries));
+        std::memcpy(out.white, bp.white, sizeof(out.white));
+        if (!bp.gamutLabel.empty()) out.gamutLabel = bp.gamutLabel;
+        if (std::isfinite(bp.coverageTarget)) out.coverageTarget = bp.coverageTarget;
+        if (std::isfinite(bp.coverageP3)) out.coverageP3 = bp.coverageP3;
+    }
+    if (!bp.gray.empty()) {
+        out.gray = bp.gray;
+        StageTone previewTone;
+        previewTone.stage = bp.stage.empty() ? std::string("build_preview") : bp.stage;
+        for (const GrayRow& g : bp.gray) {
+            if (!g.carried && std::isfinite(g.Y))
+                previewTone.points.push_back({ g.signal, g.Y, g.tY, g.dY });
+        }
+        if (previewTone.points.size() >= 3) {
+            if (out.stagesTone.size() >= 2) out.stagesTone.back() = std::move(previewTone);
+            else out.stagesTone.push_back(std::move(previewTone));
+        }
+    }
+    if (!bp.eotfKind.empty()) {
+        out.eotfKind = bp.eotfKind;
+        out.hdr = bp.eotfKind == "pq";
+    }
+    if (std::isfinite(bp.gamma)) out.gamma = bp.gamma;
+    if (std::isfinite(bp.luminance)) out.luminance = bp.luminance;
+    if (!bp.eotfReference.empty()) out.eotfReference = bp.eotfReference;
+    if (!bp.eotfPoints.empty()) out.eotfPoints = bp.eotfPoints;
+    if (bp.practical.present && bp.practical.n > 0) out.practical = bp.practical;
+    return out;
 }
 
 RunPhase DeriveRunPhase(const ActivePointer& active, const LiveState* state, bool processAlive,

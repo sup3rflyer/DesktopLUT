@@ -172,7 +172,7 @@ struct Practical {
     float impactTotal = (float)kNaN;       // the sum of content x error over every core patch (worst rows' share of it)
     PanelLimits limits;
     std::string contentClass;              // e.g. seq_hdr_balanced
-    float toneDark = (float)kNaN, toneLight = (float)kNaN;   // mean tone error %, signal < 0.5 / >= 0.5
+    float toneDark = (float)kNaN, toneLight = (float)kNaN;   // median tone error %, signal < 0.5 / >= 0.5
     int nDark = 0, nLight = 0;
     float tintSpread = (float)kNaN;        // the largest tint difference between two greys >= 1 nit (metric units)
     float contentScore = (float)kNaN;      // DLC's scored content-weighted ΔE
@@ -208,6 +208,27 @@ struct ProbeCharts {
 };
 ProbeCharts ParseProbeCharts(const std::string& chartsJson);   // the "probes" object of a charts.json (tests, tools)
 
+struct BuildPreview {
+    bool present = false;
+    bool active = false;
+    std::string stage;
+    int iterations = 0;                      // completed optimizer iterations
+    int probeIteration = 0;                  // current probe pass (0 = unknown)
+    std::vector<CiePoint> cie;
+    float primaries[3][2] = {};
+    bool hasMeasuredPrimaries = false;
+    float measuredPrimaries[3][2] = {};
+    float white[2] = { 0.3127f, 0.3290f };
+    std::string gamutLabel;
+    float coverageTarget = (float)kNaN, coverageP3 = (float)kNaN;
+    std::vector<GrayRow> gray;
+    std::string eotfKind;
+    double gamma = kNaN, luminance = kNaN;
+    std::vector<CurvePoint> eotfReference;
+    std::vector<CurvePoint> eotfPoints;
+    Practical practical;
+};
+
 struct LiveCharts {
     bool present = false;
     ProbeCharts probes;
@@ -237,8 +258,12 @@ struct LiveCharts {
     std::vector<StageTone> stagesTone;       // the first and the last stage's greys (one entry: one stage)
     float coverageTarget = (float)kNaN, coverageP3 = (float)kNaN;   // % of the target / P3 gamut covered, u'v'
     DriftView driftView;
+    BuildPreview buildPreview;               // live probe preview while 3D-LUT build is running
 };
 bool ParseLiveCharts(const std::string& json, LiveCharts& out);
+// Overlay an active build_preview onto a copy of `c` (cie, gray, eotf, practical, and the live tone curve
+// tail), leaving cross-stage history (convergence, drift, stages) untouched. Inactive: returns `c` unchanged.
+LiveCharts ApplyBuildPreview(const LiveCharts& c);
 
 // ---- the snapshot the page reads -----------------------------------------------------------------
 enum class RunPhase {
