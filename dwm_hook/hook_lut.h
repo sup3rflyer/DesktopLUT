@@ -30,6 +30,8 @@ extern int numLutTargets;
 extern void* lutTargets[MAX_LUT_TARGETS];
 
 // LUT management functions
+// ParseLUT reads the host's binary staged LUT (shared/dwm_hook_lut_bin.h, "<left>_<top>[_hdr].dlut") or, for a
+// file without its magic, a text .cube. On failure the lut is left as it was and nothing is allocated.
 bool ParseLUT(lutData* lut, char* filename);
 bool AddLUTs(char* folder);
 bool IsLUTActive(void* target);

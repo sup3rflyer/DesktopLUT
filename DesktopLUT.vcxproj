@@ -194,6 +194,7 @@
     <ClInclude Include="shared\dwm_hook_host_alive.h" />
     <ClInclude Include="shared\dwm_hook_unload.h" />
     <ClInclude Include="shared\dwm_hook_paths.h" />
+    <ClInclude Include="shared\dwm_hook_lut_bin.h" />
     <ClInclude Include="shared\dwm_hook_security.h" />
     <ClInclude Include="src\windows_tonemap.h" />
     <ClInclude Include="src\refresh_trim.h" />

@@ -2,7 +2,10 @@
 #include "hook_lut.h"
 #include "hook_log.h"
 #include "hook_render.h"
+#include "../shared/dwm_hook_lut_bin.h"
 #include <cmath>
+#include <stdio.h>
+#include <stdlib.h>
 
 extern bool isWindows11_25h2;
 
@@ -18,9 +21,61 @@ unsigned int lut_index(const unsigned int b, const unsigned int g, const unsigne
 	return lut_size * lut_size * 4 * b + lut_size * 4 * g + 4 * r + c;
 }
 
+// The binary staged LUT (shared/dwm_hook_lut_bin.h), its header already read. Exact size, every RGB finite, every
+// alpha 1.0f; on any failure nothing is kept. file is at offset sizeof(DlutBinHeader) on entry.
+static bool ParseBinaryLUT(lutData* lut, FILE* file, const DlutBinHeader& header)
+{
+	if (!DlutBinHeaderValid(&header)) return false;
+	const size_t payload = DlutBinPayloadBytes(header.lutSize);
+	const size_t expected = DlutBinFileBytes(header.lutSize);
+	if (payload == 0 || expected == 0) return false;
+	// Exact length: a truncated or padded file is not one the host wrote.
+	if (_fseeki64(file, 0, SEEK_END) != 0) return false;
+	const __int64 total = _ftelli64(file);
+	if (total < 0 || (unsigned __int64)total != (unsigned __int64)expected) return false;
+	if (_fseeki64(file, (__int64)sizeof(DlutBinHeader), SEEK_SET) != 0) return false;
+
+	float* rawLut = (float*)malloc(payload);
+	if (!rawLut) return false;
+	if (fread(rawLut, 1, payload, file) != payload || fgetc(file) != EOF)
+	{
+		free(rawLut);
+		return false;
+	}
+	const size_t entries = payload / (4 * sizeof(float));
+	for (size_t i = 0; i < entries; i++)
+	{
+		const float* e = rawLut + i * 4;
+		if (!std::isfinite(e[0]) || !std::isfinite(e[1]) || !std::isfinite(e[2]) || e[3] != 1.0f)
+		{
+			free(rawLut);
+			return false;
+		}
+	}
+	lut->size = (int)header.lutSize;
+	lut->rawLut = rawLut;
+	return true;
+}
+
 bool ParseLUT(lutData* lut, char* filename)
 {
 	FILE* file = NULL;
+	// The host stages the binary form; a file without its magic is a text .cube, read below as before.
+	if (fopen_s(&file, filename, "rb") != 0 || file == NULL) return false;
+	{
+		DlutBinHeader header;
+		const size_t got = fread(&header, 1, sizeof(header), file);
+		if (got >= DLUT_BIN_MAGIC_BYTES && DlutBinHasMagic(header.magic))
+		{
+			// The magic commits to the binary form: a bad one is refused, never re-read as text.
+			const bool ok = got == sizeof(header) && ParseBinaryLUT(lut, file, header);
+			fclose(file);
+			return ok;
+		}
+	}
+	// Text: reopened in text mode, so the text parser sees the file exactly as it always has (CRLF folded).
+	fclose(file);
+	file = NULL;
 	if (fopen_s(&file, filename, "r") != 0 || file == NULL) return false;
 
 	char line[256];

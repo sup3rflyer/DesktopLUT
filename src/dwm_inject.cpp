@@ -12,7 +12,8 @@
 #include "mhc_preview.h"   // MhcPreviewHolds
 #include "mhc_fallback.h"  // ResolveMhcStandingDisplay
 #include "fald.h"
-#include "lut.h"   // LoadLUT + WriteCanonicalCube: the staged cube is the host's parse
+#include "lut.h"   // LoadLUT + SerializeBinaryLut: the staged LUT is the host's parse
+#include "../shared/dwm_hook_lut_bin.h"   // the staged LUT's format and name (.dlut)
 #include "dwmcore_scan.h"   // the pre-flight: the hook's anchor patterns in the on-disk dwmcore
 #include "../shared/dwm_hook_paths.h"
 #include "../shared/dwm_hook_security.h"
@@ -1039,18 +1040,19 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
     std::wcout << L"[DWM Hook] DLL staged OK (" << dllBytes.size() << L" bytes)" << std::endl;
 
     // --- Stage LUTs with position-based names ---
-    // Not the user's file: a canonical .cube written from the host's own parse (LoadLUT). The DLL's
-    // parser is stricter (header first, unindented lines, no BOM) and silently skipped files the host
-    // accepts, so an eeColor .txt or an indented .cube showed "Active" and applied nothing (T1.5). This
-    // is also the only place hook mode can reject a file: it is skipped and reported (stagingWarning).
+    // Not the user's file: the host's own parse (LoadLUT), staged as raw floats (shared/dwm_hook_lut_bin.h). The
+    // DLL's text parser is stricter (header first, unindented lines, no BOM) and silently skipped files the host
+    // accepts, so an eeColor .txt or an indented .cube showed "Active" and applied nothing (T1.5); the binary form
+    // also spares dwm.exe a text parse and the host a float-to-text pass, and holds the host's values bit for bit.
+    // This is also the only place hook mode can reject a file: it is skipped and reported (stagingWarning).
     auto stageCube = [&](const std::wstring& src, const std::wstring& destName, const wchar_t* what) -> std::wstring {
         std::wcout << L"[DWM Hook] Staging " << what << L" LUT: " << src << std::endl;
         std::vector<float> data;
         int size = 0;
         if (!LoadLUT(src, data, size))
             return std::wstring(L"The ") + what + L" LUT is not a readable 3D LUT (.cube or eeColor .txt):\n" + src;
-        const std::string text = CanonicalCubeText(data, size);
-        if (text.empty() || WriteNewChildAt(luts.get(), destName, text.data(), text.size()) != 0)
+        const std::vector<unsigned char> bin = SerializeBinaryLut(data, size);
+        if (bin.empty() || WriteNewChildAt(luts.get(), destName, bin.data(), bin.size()) != 0)
             return std::wstring(L"Could not stage the ") + what + L" LUT for the DWM hook: " + src;
         return {};
     };
@@ -1062,7 +1064,7 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
         for (int hdr = 0; hdr < 2; hdr++) {
             const std::wstring& src = hdr ? mon.hdrLutPath : mon.sdrLutPath;
             if (src.empty()) continue;
-            std::wstring stageErr = stageCube(src, posPrefix + (hdr ? L"_hdr.cube" : L".cube"), hdr ? L"HDR" : L"SDR");
+            std::wstring stageErr = stageCube(src, posPrefix + (hdr ? L"_hdr" DLUT_BIN_EXT_W : DLUT_BIN_EXT_W), hdr ? L"HDR" : L"SDR");
             if (!stageErr.empty()) {
                 // Skip just this LUT: the other displays keep their cubes, the tonemapper and FALD
                 // (failing the whole injection took every display's hook work down with one bad file).
@@ -1075,7 +1077,7 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
         }
 
         // FALD panel parameter files go in their OWN subdirectory: AddLUTs hands every
-        // non-directory file named "<int>_<int>..." to the .cube parser, and these are named the
+        // non-directory file named "<int>_<int>..." to the LUT parser, and these are named the
         // same way. The DLL reads them at attach (LoadFaldPanelFiles).
         for (int hdr = 0; hdr < 2 && faldDir.valid(); hdr++) {
             const std::wstring& src = hdr ? mon.hdrFaldPath : mon.sdrFaldPath;

@@ -202,6 +202,7 @@
     <ClCompile Include="tests\test_ipc_pipe.cpp" />
     <ClCompile Include="tests\test_analysis_cs.cpp" />
     <ClCompile Include="tests\test_lut_canonical.cpp" />
+    <ClCompile Include="tests\test_lut_parity.cpp" />
     <ClCompile Include="tests\test_notify.cpp" />
     <ClCompile Include="tests\test_ui_model.cpp" />
     <ClCompile Include="tests\test_ui_gscurve.cpp" />
@@ -260,6 +261,8 @@
     <ClInclude Include="src\globals.h" />
     <ClInclude Include="src\shader.h" />
     <ClInclude Include="src\lut.h" />
+    <ClInclude Include="shared\dwm_hook_lut_bin.h" />
+    <ClInclude Include="tests\lut_legacy_loader.h" />
     <ClInclude Include="src\color.h" />
     <ClInclude Include="src\settings.h" />
     <ClInclude Include="src\ini_file.h" />
