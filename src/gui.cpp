@@ -2059,6 +2059,9 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (g_dwmHookMode.load() && g_gui.isRunning) {
                 StartDwmHookConfigResends(hwnd);
             }
+            // A mode flip changes whether a display reads the SDR list (mhc_fallback.h): re-decide now instead of
+            // waiting for the 15 s verify.
+            RequestMhcFallback();
             return 0;
         }
         if (wParam == DEVICE_CHANGE_TIMER_ID) {
@@ -2068,6 +2071,7 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_forceReinit.store(true);
                 if (g_overlayWakeEvent) SetEvent(g_overlayWakeEvent);
             }
+            RequestMhcFallback();   // a driver restart or hotplug can make a display's store foreign (or its own again)
             return 0;
         }
         if (wParam == DWM_HOOK_WATCHDOG_TIMER_ID) {
@@ -2415,6 +2419,10 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // rate or HDR switch moves nothing and finds nothing to do (act::HookStale).
             SetTimer(hwnd, TOPOLOGY_PIPELINE_TIMER_ID, TOPOLOGY_PIPELINE_SETTLE_MS, nullptr);
         }
+        // Store separation (standby TV turned on/off), newly-foreign store, HDR/SDR flip, or display position move:
+        // reconcile standing MHC stages now — before the +2 s transition burst kicks Calibration Loader — instead of
+        // waiting up to 15 s for MHC_VERIFY_TIMER_ID.
+        RequestMhcFallback();
         return 0;
     }
 
@@ -2650,6 +2658,9 @@ int RunGUI() {
     if (hasAnyCorrection) {
         StartProcessing();
     }
+    // Initialise MHC software-fallback state immediately even when no corrections are enabled yet (avoids a 15 s
+    // blind window until MHC_VERIFY_TIMER_ID on a foreign-store display).
+    RequestMhcFallback();
     // The Calibration Loader kicks of a transition burst (no flicker), for the hardware LUT Windows' own logon
     // loader or a late GPU-panel / driver start can leave stale. (Every start used to get one by accident: the
     // display state Windows reports at registration was taken for a wake.)

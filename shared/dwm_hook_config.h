@@ -331,6 +331,13 @@ static_assert(offsetof(DwmHookMhcStanding, entry) == 16, "DwmHookMhcStanding lay
 static_assert(offsetof(DwmHookMhcStanding, ackGen) == 16 + MAX_DWM_HOOK_MONITORS * sizeof(DwmHookMhcStandingEntry),
               "DwmHookMhcStanding layout");
 
+// Pure gate shared by dwm_hook's attach check and DirectFlip suppression: any staged LUT, active tonemapper,
+// active FALD layer, live-edit MHC preview, or standing MHC fallback stage requires DWM composition and hooks.
+inline bool DwmHookHasActiveWork(int lutCount, bool hasTonemap, bool hasFald,
+                                 uint32_t mhcPreviewGen, uint32_t mhcStandingGen) {
+    return lutCount > 0 || hasTonemap || hasFald || mhcPreviewGen != 0 || mhcStandingGen != 0;
+}
+
 #define DWM_HOOK_TAIL_MAGIC          0x444C4654u   // 'TFLD'
 #define DWM_HOOK_TAIL_LAYOUT_VERSION 1u
 

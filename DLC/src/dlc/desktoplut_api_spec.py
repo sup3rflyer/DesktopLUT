@@ -423,14 +423,16 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
             "maintenance.verify_mhc",
             "Report whether WINDOWS applies DesktopLUT's MHC profile on the target: enabled, a baked "
             "profile_name (staged-but-unapplied params do not verify), Windows' default profile for the "
-            "display/mode equal to it, and the display not yielding a colour-profile store it shares with "
-            "another display (2026-11-17: a TV in standby made Windows apply one display's profile to "
-            "another while this reported verified). store: where Windows files the display's profiles "
-            "(null when unknown).",
+            "display/mode equal to it, the display not yielding a colour-profile store it shares with "
+            "another display, and the store being the display's own (2026-12-06: a standby TV listed "
+            "first under the source means associations there reach no hardware on this display). "
+            "store: where Windows files the display's profiles (null when unknown). "
+            "fallback: SDR software-fallback report when active (null otherwise).",
             {"monitor": _monitor_param(), "mode": _mode_param()},
             {"verified": "boolean", "expected_profile": "string|null", "windows_default": "string|null",
              "store": "object|null {key, device, own, shared, yields (the asked mode's list), yields_sdr, "
-                      "yields_hdr, mode: SDR|HDR|UNKNOWN, shared_with: [monitor]}"},
+                      "yields_hdr, mode: SDR|HDR|UNKNOWN, shared_with: [monitor]}",
+             "fallback": "object|null {state, why, shown, hardware_profile}"},
             mutates_state=False,
             # Served on the pipe thread (Dispatch handles it before the GUI marshal;
             # the settings mutex makes the read safe off-thread; the Windows queries are

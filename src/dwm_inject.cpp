@@ -1891,55 +1891,57 @@ bool CreateDwmHookSharedMemory()
 {
     std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
     EnsureDwmHookFaldStatus();   // the DLL opens it from its present path (not fatal without it: no status shown)
-    if (g_sharedMemPtr) return true;
+    const bool freshMain = !g_sharedMemPtr;
 
-    // dwm.exe runs as Window Manager\DWM-<n>: the Window Manager group maps it READ only; SYSTEM and Administrators
-    // (this process) full; nobody else anything (shared/dwm_hook_security.h). It was a NULL DACL up to 3.0.0: any local
-    // process could rewrite the hook's configuration.
-    // Head + tuning tail (dwm_hook_config.h, DwmHookSharedConfigEx). An older DLL maps only the
-    // 464-byte head of this and is unaffected by the tail.
-    bool preexisting = false;
-    g_sharedMemHandle = CreateHookObject(DwmHookObjectKind::SectionHostWritesDllReads, L"Shared config",
-        [](SECURITY_ATTRIBUTES* sa) {
-            return CreateFileMappingW(INVALID_HANDLE_VALUE, sa, PAGE_READWRITE, 0, sizeof(DwmHookSharedConfigEx),
-                                      DWM_HOOK_CONFIG_NAME);
-        }, &preexisting);
+    if (freshMain) {
+        // dwm.exe runs as Window Manager\DWM-<n>: the Window Manager group maps it READ only; SYSTEM and Administrators
+        // (this process) full; nobody else anything (shared/dwm_hook_security.h). It was a NULL DACL up to 3.0.0: any local
+        // process could rewrite the hook's configuration.
+        // Head + tuning tail (dwm_hook_config.h, DwmHookSharedConfigEx). An older DLL maps only the
+        // 464-byte head of this and is unaffected by the tail.
+        bool preexisting = false;
+        g_sharedMemHandle = CreateHookObject(DwmHookObjectKind::SectionHostWritesDllReads, L"Shared config",
+            [](SECURITY_ATTRIBUTES* sa) {
+                return CreateFileMappingW(INVALID_HANDLE_VALUE, sa, PAGE_READWRITE, 0, sizeof(DwmHookSharedConfigEx),
+                                          DWM_HOOK_CONFIG_NAME);
+            }, &preexisting);
 
-    if (!g_sharedMemHandle) {
-        std::wcerr << L"[DWM Hook] Failed to create shared memory: " << GetLastError() << std::endl;
-        return false;
-    }
+        if (!g_sharedMemHandle) {
+            std::wcerr << L"[DWM Hook] Failed to create shared memory: " << GetLastError() << std::endl;
+            return false;
+        }
 
-    // A mapping of this name that already existed (an older DLL still resident in dwm.exe keeps its
-    // handle open) keeps ITS size — the 464-byte head. Then the full view fails: fall back to the
-    // head and write no tail (that DLL could not read one anyway).
-    g_sharedMemBytes = sizeof(DwmHookSharedConfigEx);
-    g_sharedMemPtr = static_cast<DwmHookSharedConfig*>(
-        MapViewOfFile(g_sharedMemHandle, FILE_MAP_WRITE, 0, 0, g_sharedMemBytes));
-    if (!g_sharedMemPtr && preexisting) {
-        g_sharedMemBytes = sizeof(DwmHookSharedConfig);
+        // A mapping of this name that already existed (an older DLL still resident in dwm.exe keeps its
+        // handle open) keeps ITS size — the 464-byte head. Then the full view fails: fall back to the
+        // head and write no tail (that DLL could not read one anyway).
+        g_sharedMemBytes = sizeof(DwmHookSharedConfigEx);
         g_sharedMemPtr = static_cast<DwmHookSharedConfig*>(
             MapViewOfFile(g_sharedMemHandle, FILE_MAP_WRITE, 0, 0, g_sharedMemBytes));
-        if (g_sharedMemPtr)
-            std::wcout << L"[DWM Hook] Shared memory pre-existed at the old size: FALD tuning tail not written" << std::endl;
-    }
+        if (!g_sharedMemPtr && preexisting) {
+            g_sharedMemBytes = sizeof(DwmHookSharedConfig);
+            g_sharedMemPtr = static_cast<DwmHookSharedConfig*>(
+                MapViewOfFile(g_sharedMemHandle, FILE_MAP_WRITE, 0, 0, g_sharedMemBytes));
+            if (g_sharedMemPtr)
+                std::wcout << L"[DWM Hook] Shared memory pre-existed at the old size: FALD tuning tail not written" << std::endl;
+        }
 
-    if (!g_sharedMemPtr) {
-        std::wcerr << L"[DWM Hook] Failed to map shared memory: " << GetLastError() << std::endl;
-        CloseHandle(g_sharedMemHandle);
-        g_sharedMemHandle = nullptr;
-        return false;
-    }
+        if (!g_sharedMemPtr) {
+            std::wcerr << L"[DWM Hook] Failed to map shared memory: " << GetLastError() << std::endl;
+            CloseHandle(g_sharedMemHandle);
+            g_sharedMemHandle = nullptr;
+            return false;
+        }
 
-    // No memset: a new mapping is zero-filled by the OS, and a PRE-EXISTING one is being read by a
-    // resident DLL — zeroing it outside the seqlock (version back to 0, an "even = complete" value)
-    // let that DLL accept a half-zeroed config. Continue the existing version sequence instead,
-    // rounded up to even (an odd value is a write a previous host never finished), and publish the
-    // first config through the normal odd/even write, which covers every byte after the version.
-    g_sharedMemVersion = 0;
-    if (preexisting) {
-        const uint32_t existing = reinterpret_cast<volatile const DwmHookSharedConfig*>(g_sharedMemPtr)->version;
-        g_sharedMemVersion = (existing + 1u) & ~1u;
+        // No memset: a new mapping is zero-filled by the OS, and a PRE-EXISTING one is being read by a
+        // resident DLL — zeroing it outside the seqlock (version back to 0, an "even = complete" value)
+        // let that DLL accept a half-zeroed config. Continue the existing version sequence instead,
+        // rounded up to even (an odd value is a write a previous host never finished), and publish the
+        // first config through the normal odd/even write, which covers every byte after the version.
+        g_sharedMemVersion = 0;
+        if (preexisting) {
+            const uint32_t existing = reinterpret_cast<volatile const DwmHookSharedConfig*>(g_sharedMemPtr)->version;
+            g_sharedMemVersion = (existing + 1u) & ~1u;
+        }
     }
     // The live edit preview block. Not fatal: without it an edit in hook mode does not start (no acknowledgement).
     if (!g_mhcPreviewPtr) {
@@ -1997,13 +1999,33 @@ bool CreateDwmHookSharedMemory()
         if (!g_mhcStandPtr)
             std::wcerr << L"[DWM Hook] Standing MHC stage block unavailable: " << GetLastError() << std::endl;
     }
+    // A new or re-opened shared-memory session (including watchdog re-injection after a DWM restart, where the
+    // mappings outlived the dead dwm.exe): re-resolve every wanted monitor's current desktop position and bump its
+    // contentGen so WriteWantedMhcStandingBlock writes it and DwmHookMhcStandingShown cannot match a stale ackGen
+    // before the new DLL actually draws the stage.
+    if (g_mhcStandPtr) {
+        std::lock_guard<std::mutex> settingsLock(g_monitorSettingsMutex);
+        for (MhcStandWanted& w : g_mhcStandWanted) {
+            if (!w.used) continue;
+            if (w.stage.monitorIndex >= 0 && w.stage.monitorIndex < (int)g_gui.monitors.size()) {
+                MONITORINFO info = { sizeof(info) };
+                if (GetMonitorInfo(g_gui.monitors[w.stage.monitorIndex], &info)) {
+                    w.left = info.rcMonitor.left;
+                    w.top = info.rcMonitor.top;
+                }
+            }
+            if (++g_mhcStandContentCounter == 0) ++g_mhcStandContentCounter;
+            w.contentGen = g_mhcStandContentCounter;
+        }
+    }
     if (WriteWantedMhcStandingBlock() != 0)
         std::wcout << L"[DWM Hook] Standing MHC stage(s) re-published to the new shared memory" << std::endl;
 
-    UpdateDwmHookSharedConfig();
-    StartFaldSettleKicker();
-
-    std::wcout << L"[DWM Hook] Shared memory created OK" << std::endl;
+    if (freshMain) {
+        UpdateDwmHookSharedConfig();
+        StartFaldSettleKicker();
+        std::wcout << L"[DWM Hook] Shared memory created OK" << std::endl;
+    }
     return true;
 }
 

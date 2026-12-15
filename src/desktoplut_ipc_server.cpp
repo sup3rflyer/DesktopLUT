@@ -29,6 +29,7 @@
 #include "mhc_preview.h"
 #include "mhc.h"
 #include "mhc_store.h"
+#include "mhc_fallback.h"
 #include "fald.h"
 #include "fald_core_status.h"   // the core layer's rate-cap governor's report (state.get)
 #include "../shared/fald_core_mode.h"   // the always-on core's mode name (state.get)
@@ -265,6 +266,7 @@ bool FinishGsLive(int mon, bool isHDR, const GsLiveState& st, bool bake) {
     EndMhcPreview(preview);
     UpdateMhcFlagsLive(mon);
     StopGsLiveProcessing(st.startedForPreview, st.startedOverlayForPreview);
+    if (!isHDR && MhcFallbackEngaged()) ReconcileMhcFallback("grayscale live finish");
     SaveSettings();
     // Desktop gamma waited for the live edit: catch up with the SDR white level (debounced re-check).
     if (g_gui.hwndMain) SetTimer(g_gui.hwndMain, SDR_WHITE_CHECK_TIMER_ID, SDR_WHITE_CHECK_DEBOUNCE_MS, nullptr);
@@ -1010,6 +1012,15 @@ void DoEnterNeutral(const JsonValue& p, JsonValue& result, std::string& error) {
     FaldTrace("EnterNeutral: begin");
     int mon; bool isHDR;
     if (!ParseMonitorMode(p, mon, isHDR, error)) return;
+    // Refuse to claim neutral when Windows cannot reach this display's hardware and hardware holds (or may hold) a
+    // calibration (mhc_fallback.h): otherwise DLC would measure "raw panel" patches on top of a stale LUT.
+    {
+        std::wstring scanoutWhy;
+        if (!MhcCanEditOnScanout(mon, isHDR, &scanoutWhy)) {
+            error = WideToUtf8(scanoutWhy);
+            return;
+        }
+    }
     std::wstring dummy = Utf8ToWide(p.getStr("dummy_icc_path"));
     std::wstring reason = Utf8ToWide(p.getStr("reason"));
 
@@ -1100,6 +1111,9 @@ void DoEnterNeutral(const JsonValue& p, JsonValue& result, std::string& error) {
     SaveSettings();
     FaldTrace("EnterNeutral: UpdateMhcFlagsLive");
     UpdateMhcFlagsLive(mon);
+    // Synchronously clear any standing MHC stage and its live-layer need BEFORE ReapplyProcessing() evaluates
+    // LiveLayersNeeded(), so calibration.enter never leaves or re-injects a standing stage for the neutral display.
+    if (MhcFallbackEngaged()) ReconcileMhcFallback("calibration.enter");
     FaldTrace("EnterNeutral: ReapplyProcessing");
     ReapplyProcessing();
     FaldTrace("EnterNeutral: ReapplyProcessing done");
@@ -1244,9 +1258,11 @@ void DoExitCalibration(const JsonValue& p, JsonValue& result, std::string& /*err
                     if (g_gui.isRunning) StopProcessing();
                 } else {
                     g_userStopped = false;
+                    if (MhcFallbackEngaged()) ReconcileMhcFallback("calibration.exit");
                     ReapplyProcessing();
                 }
             } else {
+                if (MhcFallbackEngaged()) ReconcileMhcFallback("calibration.exit");
                 ReapplyProcessing();
             }
             GuiNotifySettingsChanged(-1);
@@ -1267,9 +1283,10 @@ void DoExitCalibration(const JsonValue& p, JsonValue& result, std::string& /*err
     }
     // Desktop gamma waited for the session: catch up with the SDR white level now (debounced re-check).
     if (g_gui.hwndMain) SetTimer(g_gui.hwndMain, SDR_WHITE_CHECK_TIMER_ID, SDR_WHITE_CHECK_DEBOUNCE_MS, nullptr);
-    // ...and the Windows tone map + refresh trim (both held for the session; restore may have re-installed profiles).
+    // ...and the Windows tone map + refresh trim + MHC software fallback (held/restored for the session).
     RequestWindowsToneMap(true);
     RequestRefreshTrim();
+    RequestMhcFallback();
     if (!restored) GuiNotifySettingsChanged(-1);
     result.set("active", JBool(false));
     result.set("restored", JBool(restored));
@@ -1540,6 +1557,7 @@ void DoDisableAll(const JsonValue& /*p*/, JsonValue& result, std::string& /*erro
         }
     }
     SaveSettings();
+    if (MhcFallbackEngaged()) ReconcileMhcFallback("disable_all");
     ReapplyProcessing();
     RequestWindowsToneMap(false);   // tone mapping went off everywhere: Auto reports the panel's peak
     GuiNotifySettingsChanged(-1);
@@ -1724,6 +1742,7 @@ void DoMhcApply(const JsonValue& p, JsonValue& result, std::string& error) {
     // Pipe handlers run on the GUI thread (WM_CALIB_CMD marshalling): the interface redraws from the settings.
     GuiNotifySettingsChanged(mon);
     UpdateMhcFlagsLive(mon);
+    if (!isHDR) ReconcileMhcFallback("mhc.apply");   // keeps maintenance.verify_mhc's fallback field fresh immediately
     SaveSettings();
     JsonValue m = JObj();
     m.set("applied", JBool(true));
@@ -1757,6 +1776,7 @@ void DoMhcRemove(const JsonValue& p, JsonValue& result, std::string& error) {
     if (!oldName.empty())
         identityName = ReplaceMhcProfileWithIdentity(mon, isHDR, identityPeak, oldName);
     UpdateMhcFlagsLive(mon);
+    if (!isHDR && MhcFallbackEngaged()) ReconcileMhcFallback("mhc.remove");
     SaveSettings();
     GuiNotifySettingsChanged(mon);
     result.set("monitor_mode", JStr(MonitorModeKey(mon, isHDR)));
@@ -1770,9 +1790,14 @@ void DoVerifyMhc(const JsonValue& p, JsonValue& result, std::string& error) {
     // Asks Windows (2026-11-17): it used to read only the settings, and said "verified" while Windows applied
     // another display's profile to this one (a shared colour-profile store, mhc_store.h).
     std::wstring expected;
-    bool enabled;
+    bool enabled = false;
     {
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+        // Re-check bounds after re-acquiring the mutex: DoVerifyMhc runs on the pipe thread concurrently with hotplugs.
+        if (mon < 0 || mon >= (int)g_gui.monitorSettings.size()) {
+            error = "monitor index out of range";
+            return;
+        }
         const MHCSettings& m = isHDR ? g_gui.monitorSettings[mon].hdrMHC : g_gui.monitorSettings[mon].sdrMHC;
         enabled = m.enabled && !m.profileName.empty();
         expected = MhcScanoutName(m);
@@ -1785,8 +1810,11 @@ void DoVerifyMhc(const JsonValue& p, JsonValue& result, std::string& error) {
     int slot = -1;
     if (haveDisplay && SnapshotMhcStores(stores)) slot = stores.Find(di.adapterId, di.sourceId);
     const bool yields = slot >= 0 && stores.plan[slot].Yields(isHDR);   // another display holds this mode's list
+    // When Windows files this display under another monitor's store (e.g. a TV in standby listed first under its
+    // source), associations there reach no hardware on this display (mhc_fallback.h): never report Windows verified.
+    const bool foreign = slot >= 0 && stores.plan[slot].known && stores.plan[slot].foreign;
 
-    const bool verified = enabled && haveDisplay && !expected.empty() && current == expected && !yields;
+    const bool verified = enabled && haveDisplay && !expected.empty() && current == expected && !yields && !foreign;
     result.set("verified", JBool(verified));
     result.set("expected_profile", expected.empty() ? JsonValue() : JStr(WideToUtf8(expected)));
     result.set("windows_default", current.empty() ? JsonValue() : JStr(WideToUtf8(current)));
@@ -1825,6 +1853,18 @@ void DoVerifyMhc(const JsonValue& p, JsonValue& result, std::string& error) {
         store.set("shared_with", with);
     }
     result.set("store", slot >= 0 ? store : JsonValue());
+    // Software fallback state (mhc_fallback.h, SDR only): null when off or HDR.
+    MhcFallbackReport fb;
+    if (!isHDR && MhcFallbackReportFor(mon, fb) && fb.state != MhcFallbackState::Off) {
+        JsonValue fbj = JObj();
+        fbj.set("state", JStr(MhcFallbackStateName(fb.state)));
+        fbj.set("why", JStr(MhcFallbackWhyName(fb.why)));
+        fbj.set("shown", JBool(fb.shown));
+        fbj.set("hardware_profile", fb.hardwareName.empty() ? JsonValue() : JStr(WideToUtf8(fb.hardwareName)));
+        result.set("fallback", std::move(fbj));
+    } else {
+        result.set("fallback", JsonValue());
+    }
 }
 
 // FALD correction layer, per mode (HDR, and SDR under Windows ACM — 2026-09-14, work guide P7).

@@ -59,7 +59,8 @@ struct MhcFallbackInput {
     bool hardwareKnown = false;    // the display's own key was read
     std::wstring hardwareName;     // the calibration its hardware holds ("" = none): MhcHardwareHolds
     bool faldOn = false;           // its FALD layer is switched on in that mode
-    bool hookMode = false;         // DWM HOOK is the engine and the live layers are not suspended
+    bool hookMode = false;         // DWM HOOK is the engine
+    bool suspended = false;        // the live layers are suspended by the user
     bool hookUp = false;           // ...and the hook is attached
 };
 
@@ -97,22 +98,33 @@ inline MhcFallbackVerdict PlanMhcFallback(const MhcFallbackInput& in) {
     v.state = MhcFallbackState::NotApplied;
     if (in.faldOn) { v.why = MhcFallbackWhy::Fald; return v; }
     if (!in.hookMode) { v.why = MhcFallbackWhy::HookOff; return v; }
+    if (in.suspended) { v.why = MhcFallbackWhy::HookDown; return v; }
     v.wantsLiveLayers = true;
     if (!in.hookUp) { v.why = MhcFallbackWhy::HookDown; return v; }
     v.state = MhcFallbackState::Software;
     return v;
 }
 
-// An ICC profile carries a calibration Windows loads into the display: an 'MHC2' tag (matrix + LUT) or a 'vcgt' tag
-// (the legacy ramp). False for anything that is not a profile with a readable tag table.
-inline bool IccHasCalibrationTags(const uint8_t* data, size_t size) {
+// True when `data[0..size)` holds a complete, bounded ICC tag table ('acsp', tag count <= 1024, all tag directory
+// entries inside `size`). Callers treat false as "unreadable / unknown" (fail-closed) rather than "no calibration".
+inline bool IccTagTableReadable(const uint8_t* data, size_t size) {
     if (!data || size < 132) return false;
     auto be32 = [&](size_t at) {
         return ((uint32_t)data[at] << 24) | ((uint32_t)data[at + 1] << 16) | ((uint32_t)data[at + 2] << 8) | data[at + 3];
     };
     if (be32(36) != 0x61637370u) return false;   // 'acsp'
     const uint32_t count = be32(128);
-    if (count > 1024 || 132 + (size_t)count * 12 > size) return false;
+    return count <= 1024 && 132 + (size_t)count * 12 <= size;
+}
+
+// An ICC profile carries a calibration Windows loads into the display: an 'MHC2' tag (matrix + LUT) or a 'vcgt' tag
+// (the legacy ramp). False for anything that is not a profile with a readable tag table.
+inline bool IccHasCalibrationTags(const uint8_t* data, size_t size) {
+    if (!IccTagTableReadable(data, size)) return false;
+    auto be32 = [&](size_t at) {
+        return ((uint32_t)data[at] << 24) | ((uint32_t)data[at + 1] << 16) | ((uint32_t)data[at + 2] << 8) | data[at + 3];
+    };
+    const uint32_t count = be32(128);
     for (uint32_t i = 0; i < count; i++) {
         const uint32_t sig = be32(132 + (size_t)i * 12);
         if (sig == 0x4D484332u || sig == 0x76636774u) return true;   // 'MHC2', 'vcgt'
@@ -128,6 +140,48 @@ inline std::wstring MhcHardwareHolds(const std::wstring& ownDefault, bool fileEx
                                      bool hasCalibrationTags, const std::wstring& everHeld) {
     if (!ownDefault.empty() && fileExists && !isIdentity && hasCalibrationTags) return ownDefault;
     return everHeld;
+}
+
+struct MhcStagedTarget {
+    bool staged = false;
+    bool haveDisplay = false;
+    LUID adapterId = {};
+    UINT32 sourceId = 0;
+    std::wstring ownDevice;
+};
+
+// Finds which staged monitor matches the target being associated: ownDevice (case-insensitive) first so a topology
+// change that renumbered sourceIds still withdraws the standing stage; (adapterId, sourceId) fallback only when at
+// least one side lacks ownDevice (never false-match two known-different physical displays after sourceId renumbering).
+inline int FindStagedMhcFallbackTarget(const std::vector<MhcStagedTarget>& entries, LUID adapterId, UINT32 sourceId,
+                                       const std::wstring& ownDevice) {
+    if (!ownDevice.empty()) {
+        for (size_t i = 0; i < entries.size(); i++)
+            if (entries[i].staged && !entries[i].ownDevice.empty() &&
+                MhcFallbackNameEquals(entries[i].ownDevice, ownDevice))
+                return (int)i;
+    }
+    for (size_t i = 0; i < entries.size(); i++) {
+        if (!entries[i].staged || !entries[i].haveDisplay) continue;
+        if (!ownDevice.empty() && !entries[i].ownDevice.empty()) continue;
+        if (entries[i].adapterId.LowPart == adapterId.LowPart &&
+            entries[i].adapterId.HighPart == adapterId.HighPart && entries[i].sourceId == sourceId)
+            return (int)i;
+    }
+    return -1;
+}
+
+// When `stagedTick` starts counting for the acknowledgement timeout: kept across polls in the same phase (including
+// once HookSilent has latched, so it never flaps), and reset to `now` when first staged or when entering Software from
+// HookDown or a preview hold (so an attach retry or live edit cannot eat the acknowledgement window).
+inline ULONGLONG NextMhcFallbackStagedTick(bool prevStaged, MhcFallbackState prevState, MhcFallbackWhy prevWhy,
+                                           bool prevHeld, MhcFallbackState nextState, ULONGLONG prevTick,
+                                           ULONGLONG now) {
+    if (!prevStaged) return now;
+    if (nextState == MhcFallbackState::Software &&
+        (prevHeld || (prevState == MhcFallbackState::NotApplied && prevWhy == MhcFallbackWhy::HookDown)))
+        return now;
+    return prevTick;
 }
 
 // ---- Windows part ----
@@ -165,9 +219,16 @@ bool MhcFallbackEngaged();
 // stage is withdrawn first (the association reaches the hardware; the hook must not apply it too). Any thread.
 void MhcFallbackBeforeAssociate(LUID adapterId, UINT32 sourceId, bool isHDR);
 
-// Lower-cased profile file names the orphan cleanup must keep: the default of the own key of every display whose
-// store is another monitor's (the only evidence of what its hardware holds).
+// Lower-cased profile file names the orphan cleanup and direct profile deletions must keep: the default of the own key
+// of every display whose store is another monitor's (the only persistent evidence of what its hardware holds).
 void CollectMhcFallbackKeepNames(std::set<std::wstring>& lowerNames);
+bool MhcFallbackKeepsProfileFile(const std::wstring& fileName);
+
+// Live check for operations that rely on Windows swapping the display's scanout to an identity profile (live edit
+// preview, calibration.enter): true when the display's store is its own, or (in SDR) when its hardware is positively
+// known to hold no calibration. False (with a user-facing reason in `why`) when a foreign store blocks replacing a
+// hardware calibration (HDR, unknown own key, or any DesktopLUT / third-party calibration present in hardware).
+bool MhcCanEditOnScanout(int monitorIndex, bool isHDR, std::wstring* why = nullptr);
 
 const char* MhcFallbackStateName(MhcFallbackState s);   // "off" | "hardware" | "software" | "not_applied" | "stale"
 const char* MhcFallbackWhyName(MhcFallbackWhy w);

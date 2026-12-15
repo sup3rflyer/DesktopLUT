@@ -141,14 +141,12 @@ bool BeginMhcPreview(int mon, bool hdr, MhcPreviewSession& s, std::wstring* why,
     // the edit would change on screen, so nothing to preview either.
     if (requireProfile && mhc.profileName.empty()) return fail(L"No MHC profile installed for this mode");
     if (!IsMHC2ApiAvailable()) return fail(L"MHC profiles need Windows 10 21H2 or later");
-    // A display Windows cannot send a calibration to, whose hardware holds one (mhc_fallback.h): the identity profile
-    // below would not reach it either, and the preview would be drawn on top of the calibration it holds.
-    if (!hdr) {
-        MhcFallbackReport rep;
-        if (MhcFallbackReportFor(mon, rep) &&
-            (rep.state == MhcFallbackState::Hardware || rep.state == MhcFallbackState::Stale))
-            return fail(L"Windows cannot change this display's calibration now: turn the display that is in standby on "
-                        L"and back to standby once");
+    // A display Windows cannot send a calibration to (mhc_fallback.h): live check so stale/uninitialized fallback
+    // state, unreadable own keys, third-party hardware calibrations, and HDR on a foreign store are all blocked
+    // instead of drawing the preview on top of a locked hardware calibration.
+    {
+        std::wstring blocked;
+        if (!MhcCanEditOnScanout(mon, hdr, &blocked)) return fail(blocked.c_str());
     }
 
     const MHCSettings& start = work ? *work : mhc;
@@ -339,7 +337,10 @@ void StopMhcPreviewDraw(const MhcPreviewSession& s) {
         std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
         if (s.mon >= 0 && s.mon < (int)g_gui.monitorSettings.size()) MhcOf(s.mon, s.hdr).previewScanoutName.clear();
     }
-    RequestMhcFallback();   // the hook's stand-in for the display's profile returns (mhc_fallback.h)
+    // Synchronously restore any standing MHC stage now that the preview has cleared (avoids a gap with both
+    // mhcPreviewGen == 0 and mhcStandingGen == 0 before WM_MHC_FALLBACK is dequeued).
+    if (MhcFallbackEngaged()) ReconcileMhcFallback("live edit preview end");
+    else RequestMhcFallback();
 }
 
 void EndMhcPreview(MhcPreviewSession& s) {

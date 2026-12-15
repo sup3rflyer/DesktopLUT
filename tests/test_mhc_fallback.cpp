@@ -147,12 +147,21 @@ TEST_CASE("mhc fallback: where the hook cannot stand in, it says why") {
     }
     {
         MhcFallbackInput in = Standing();
-        in.hookMode = false;                     // the overlay is the engine (or the live layers are suspended)
+        in.hookMode = false;                     // the overlay is the engine
         in.hookUp = false;
         const MhcFallbackVerdict v = PlanMhcFallback(in);
         CHECK(v.state == MhcFallbackState::NotApplied);
         CHECK(v.why == MhcFallbackWhy::HookOff);
         CHECK_FALSE(v.wantsLiveLayers);          // never starts the overlay for it
+    }
+    {
+        MhcFallbackInput in = Standing();
+        in.suspended = true;                     // DWM HOOK is the engine, just suspended by the user
+        in.hookUp = false;
+        const MhcFallbackVerdict v = PlanMhcFallback(in);
+        CHECK(v.state == MhcFallbackState::NotApplied);
+        CHECK(v.why == MhcFallbackWhy::HookDown);
+        CHECK_FALSE(v.wantsLiveLayers);          // respects Suspend
     }
     {
         MhcFallbackInput in = Standing();
@@ -208,8 +217,11 @@ TEST_CASE("mhc fallback: a profile carries a calibration when it has an MHC2 or 
     }
     {
         auto d = Icc({ kDesc, kMhc2 });
-        CHECK_FALSE(IccHasCalibrationTags(d.data(), d.size() - 12));   // the tag table runs past the data
-        d[128] = 0xFF;                                                // an absurd tag count
+        CHECK(IccTagTableReadable(d.data(), d.size()));
+        CHECK_FALSE(IccTagTableReadable(d.data(), d.size() - 12));     // truncated tag table fails closed in ProbeProfileFile
+        CHECK_FALSE(IccHasCalibrationTags(d.data(), d.size() - 12));
+        d[128] = 0xFF;                                                 // >1024 tags fails closed too
+        CHECK_FALSE(IccTagTableReadable(d.data(), d.size()));
         CHECK_FALSE(IccHasCalibrationTags(d.data(), d.size()));
     }
     CHECK_FALSE(IccHasCalibrationTags(nullptr, 4096));
@@ -241,4 +253,60 @@ TEST_CASE("mhc fallback: the standing-stage block's layout (shared with the DLL)
     CHECK(offsetof(DwmHookMhcStanding, ackGen) == 16u + sizeof(DwmHookMhcStandingEntry) * MAX_DWM_HOOK_MONITORS);
     CHECK(sizeof(DwmHookMhcStanding) == offsetof(DwmHookMhcStanding, ackGen) + 4u * MAX_DWM_HOOK_MONITORS);
     CHECK(sizeof(DwmHookSharedConfig) == 464u);   // the config grew by nothing: the generation took the reserved word
+}
+
+TEST_CASE("mhc fallback: hook active-work gate covers standing-MHC-only and preview-only setups") {
+    CHECK_FALSE(DwmHookHasActiveWork(0, false, false, 0, 0));
+    CHECK(DwmHookHasActiveWork(1, false, false, 0, 0));
+    CHECK(DwmHookHasActiveWork(0, true, false, 0, 0));
+    CHECK(DwmHookHasActiveWork(0, false, true, 0, 0));
+    // Standing MHC only (no LUT, no tonemap, no FALD): must install hooks and block DirectFlip.
+    CHECK(DwmHookHasActiveWork(0, false, false, 0, 1));
+    // Live edit preview only: same.
+    CHECK(DwmHookHasActiveWork(0, false, false, 1, 0));
+}
+
+TEST_CASE("mhc fallback: before-associate target lookup survives sourceId renumbering via ownDevice") {
+    const LUID kA = { 73575, 0 };
+    const LUID kB = { 99999, 0 };
+    const std::wstring kBenq = L"\\\\?\\DISPLAY#BNQ802E#5&14ca04b&2&UID4355#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+    const std::wstring kBenqLower = L"\\\\?\\display#bnq802e#5&14ca04b&2&uid4355#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+    const std::wstring kPa32 = L"\\\\?\\DISPLAY#AUS322A#5&14ca04b&2&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+
+    std::vector<MhcStagedTarget> entries = {
+        { false, true, kA, 0, kPa32 },
+        { true,  true, kA, 1, kBenq },
+    };
+    // Topology change renumbered BenQ from sourceId 1 -> 2: ownDevice still finds staged monitor 1 (case-insensitive).
+    CHECK(FindStagedMhcFallbackTarget(entries, kA, 2, kBenqLower) == 1);
+    // Topology change gave PA32 BenQ's old sourceId 1: known-different ownDevice must NOT false-match BenQ!
+    CHECK(FindStagedMhcFallbackTarget(entries, kA, 1, kPa32) == -1);
+    // Unstaged monitor is never returned.
+    CHECK(FindStagedMhcFallbackTarget(entries, kA, 0, kPa32) == -1);
+    // Empty ownDevice falls back to (adapterId, sourceId).
+    CHECK(FindStagedMhcFallbackTarget(entries, kA, 1, L"") == 1);
+    CHECK(FindStagedMhcFallbackTarget(entries, kB, 1, L"") == -1);
+    CHECK(FindStagedMhcFallbackTarget(entries, kA, 2, L"") == -1);
+}
+
+TEST_CASE("mhc fallback: acknowledgement timeout resets on HookDown/held -> Software without flapping HookSilent") {
+    const ULONGLONG t0 = 1000, t5 = 6500, t10 = 12000;
+    // First staged: starts now.
+    CHECK(NextMhcFallbackStagedTick(false, MhcFallbackState::Off, MhcFallbackWhy::None, false,
+                                    MhcFallbackState::NotApplied, t0, t5) == t5);
+    // Still waiting for hook attach (HookDown -> HookDown): keeps original tick.
+    CHECK(NextMhcFallbackStagedTick(true, MhcFallbackState::NotApplied, MhcFallbackWhy::HookDown, false,
+                                    MhcFallbackState::NotApplied, t0, t5) == t0);
+    // Hook came up after a 5 s retry (HookDown -> Software): fresh ack window from now.
+    CHECK(NextMhcFallbackStagedTick(true, MhcFallbackState::NotApplied, MhcFallbackWhy::HookDown, false,
+                                    MhcFallbackState::Software, t0, t5) == t5);
+    // Preview hold ended (held -> Software): fresh ack window from now.
+    CHECK(NextMhcFallbackStagedTick(true, MhcFallbackState::Software, MhcFallbackWhy::None, true,
+                                    MhcFallbackState::Software, t0, t5) == t5);
+    // Ongoing Software wait: keeps tick so kAckWaitMs eventually expires.
+    CHECK(NextMhcFallbackStagedTick(true, MhcFallbackState::Software, MhcFallbackWhy::None, false,
+                                    MhcFallbackState::Software, t5, t10) == t5);
+    // Already latched HookSilent: keeps old tick so subsequent verifies do not flap out of HookSilent.
+    CHECK(NextMhcFallbackStagedTick(true, MhcFallbackState::NotApplied, MhcFallbackWhy::HookSilent, false,
+                                    MhcFallbackState::Software, t0, t10) == t0);
 }

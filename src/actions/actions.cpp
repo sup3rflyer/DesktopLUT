@@ -13,6 +13,7 @@
 #include "displayconfig.h"
 #include "fald.h"
 #include "mhc.h"
+#include "mhc_fallback.h"
 #include "desktoplut_ipc_server.h"   // IsCalibrationOrLiveEditActive
 #include "windows_tonemap.h"
 #include "ui/ui_model.h"   // HdrMhcOnlyDesktopGamma (pure)
@@ -455,7 +456,16 @@ Result MhcRemove(int mon, bool hdr) {
     wchar_t sysDir[MAX_PATH];
     GetSystemDirectory(sysDir, MAX_PATH);
     const std::wstring colorDir = std::wstring(sysDir) + L"\\spool\\drivers\\color\\";
-    if (DeleteFileW((colorDir + profileName).c_str()))
+    // Keep any profile still referenced as hardware evidence by a foreign-store display's own key (mhc_fallback.h).
+    std::set<std::wstring> keep;
+    CollectMhcFallbackKeepNames(keep);
+    auto isKept = [&](const std::wstring& name) {
+        if (keep.empty()) return false;
+        std::wstring lo = name;
+        for (auto& c : lo) c = (wchar_t)std::towlower(c);
+        return keep.count(lo) != 0;
+    };
+    if (!isKept(profileName) && DeleteFileW((colorDir + profileName).c_str()))
         std::wcout << L"MHC: Deleted profile file " << profileName << std::endl;
     {
         // DeleteFileW takes no locks, so holding the settings mutex across it is safe.
@@ -464,13 +474,15 @@ Result MhcRemove(int mon, bool hdr) {
             MHCSettings& mhc = MhcOf(g_gui.monitorSettings[mon], hdr);
             for (int k = 0; k < MHCSettings::PERM_COUNT; k++) {
                 if (!mhc.permNames[k].empty()) {
-                    DeleteFileW((colorDir + mhc.permNames[k]).c_str());
+                    if (!isKept(mhc.permNames[k]))
+                        DeleteFileW((colorDir + mhc.permNames[k]).c_str());
                     mhc.permNames[k].clear();
                     mhc.permPaths[k].clear();
                 }
                 mhc.permTrimStamp[k].clear();
             }
-            for (const auto& e : mhc.trimStash) DeleteFileW((colorDir + e.name).c_str());   // the other rates' variants
+            for (const auto& e : mhc.trimStash)
+                if (!isKept(e.name)) DeleteFileW((colorDir + e.name).c_str());   // the other rates' variants
             mhc.trimStash.clear();
             mhc.enabled = false;
             mhc.profilePath.clear();

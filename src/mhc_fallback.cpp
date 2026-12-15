@@ -29,6 +29,7 @@ struct Entry {
     bool haveDisplay = false;
     LUID adapterId = {};
     UINT32 sourceId = 0;
+    std::wstring ownDevice;           // DisplayConfig target path (stable across sourceId renumbering)
     bool staged = false;              // a standing stage is in the wanted set for this display
     ULONGLONG stagedTick = 0;         // when it first was (the acknowledgement's deadline counts from here)
     bool quiet = false;               // the hook is still coming up for it: no notice yet
@@ -50,6 +51,9 @@ std::atomic<uint32_t> s_wantsMask{ 0 };
 std::atomic<bool> s_softwareShown{ false };
 std::atomic<bool> s_requested{ false };
 std::atomic<bool> s_engaged{ false };
+// Incremented whenever MhcFallbackBeforeAssociate withdraws a stage off-thread so an in-flight
+// ReconcileMhcFallback never re-publishes a stale snapshot on top of hardware MHC.
+std::atomic<uint64_t> s_withdrawGen{ 0 };
 
 bool SameLuid(const LUID& a, const LUID& b) { return a.LowPart == b.LowPart && a.HighPart == b.HighPart; }
 
@@ -94,9 +98,8 @@ void ProbeProfileFile(const std::wstring& name, bool& exists, bool& hasCalibrati
     std::vector<uint8_t> head(16 * 1024);   // header (128) + count (4) + up to 1024 tags of 12 bytes
     DWORD got = 0;
     if (ReadFile(f, head.data(), (DWORD)head.size(), &got, nullptr)) {
-        // A profile whose tag table cannot be read is not called empty either.
-        const bool isProfile = got >= 132 && head[36] == 'a' && head[37] == 'c' && head[38] == 's' && head[39] == 'p';
-        hasCalibrationTags = !isProfile || IccHasCalibrationTags(head.data(), got);
+        // A profile whose tag table cannot be read (truncated or >1024 tags) fails closed as carrying a calibration.
+        hasCalibrationTags = !IccTagTableReadable(head.data(), got) || IccHasCalibrationTags(head.data(), got);
     } else {
         hasCalibrationTags = true;
     }
@@ -199,21 +202,31 @@ void OnMhcFallbackTimer(HWND hwnd) {
 
 void MhcFallbackBeforeAssociate(LUID adapterId, UINT32 sourceId, bool isHDR) {
     if (isHDR) return;
-    int mon = -1;
+    std::vector<MhcStagedTarget> targets;
+    bool anyStaged = false;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        for (size_t i = 0; i < s_state.size(); i++)
-            if (s_state[i].staged && s_state[i].haveDisplay && SameLuid(s_state[i].adapterId, adapterId) &&
-                s_state[i].sourceId == sourceId) {
-                mon = (int)i;
-                break;
-            }
+        targets.reserve(s_state.size());
+        for (const Entry& e : s_state) {
+            if (e.staged) anyStaged = true;
+            targets.push_back({ e.staged, e.haveDisplay, e.adapterId, e.sourceId, e.ownDevice });
+        }
     }
-    if (mon < 0) return;
+    if (!anyStaged) return;
     MhcStoreSnapshot snap;
-    if (!SnapshotMhcStores(snap)) return;
-    const int slot = snap.Find(adapterId, sourceId);
-    if (slot < 0 || !snap.plan[slot].known || snap.plan[slot].foreign) return;   // still reaches no hardware
+    std::wstring ownDevice;
+    if (SnapshotMhcStores(snap)) {
+        const int slot = snap.Find(adapterId, sourceId);
+        // Only skip withdrawal when we positively know the store is still foreign (reaches no hardware).
+        // If DisplayConfig/store lookup fails transiently, fail closed and withdraw the standing stage so
+        // the association below can never stack hardware calibration on top of software calibration.
+        if (slot >= 0 && snap.plan[slot].known && snap.plan[slot].foreign) return;
+        if (slot >= 0) ownDevice = snap.slots[slot].ownDevice;
+    }
+    const int mon = FindStagedMhcFallbackTarget(targets, adapterId, sourceId, ownDevice);
+    if (mon < 0) return;
+    s_withdrawGen.fetch_add(1, std::memory_order_acq_rel);
+    if (mon < 32) s_wantsMask.fetch_and(~(1u << mon), std::memory_order_acq_rel);
     if (ClearDwmHookMhcStandingFor(mon, false))
         std::wcout << L"MHC fallback: monitor " << mon << L" has its own colour profile store again: the hook's stage "
                    << L"is withdrawn before Windows gets the profile" << std::endl;
@@ -238,6 +251,62 @@ void CollectMhcFallbackKeepNames(std::set<std::wstring>& lowerNames) {
         if (!sdr.empty()) lowerNames.insert(Lower(sdr.back()));
         if (!hdr.empty()) lowerNames.insert(Lower(hdr.back()));
     }
+}
+
+bool MhcFallbackKeepsProfileFile(const std::wstring& fileName) {
+    if (fileName.empty()) return false;
+    std::set<std::wstring> keep;
+    CollectMhcFallbackKeepNames(keep);
+    return keep.count(Lower(fileName)) != 0;
+}
+
+bool MhcCanEditOnScanout(int monitorIndex, bool isHDR, std::wstring* why) {
+    DisplayInfo di;
+    if (!GetDisplayInfoForMonitor(monitorIndex, di)) return true;
+    MhcStoreSnapshot snap;
+    if (!SnapshotMhcStores(snap)) return true;
+    const int slot = snap.Find(di.adapterId, di.sourceId);
+    if (slot < 0 || !snap.plan[slot].known || !snap.plan[slot].foreign) return true;
+
+    const MhcStoreSlot& ss = snap.slots[(size_t)slot];
+    std::wstring storeName = HardwareIdOf(ss.storeDevice);
+    {
+        std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+        auto matchKnown = [&](const MonitorSettings& ms) {
+            if (!ms.identity.devicePath.empty() && _wcsicmp(ms.identity.devicePath.c_str(), ss.storeDevice.c_str()) == 0) {
+                const std::wstring n = NameOf(ms);
+                if (!n.empty()) { storeName = n; return true; }
+            }
+            return false;
+        };
+        bool found = false;
+        for (const auto& ms : g_gui.monitorSettings) if (matchKnown(ms)) { found = true; break; }
+        if (!found) for (const auto& ms : g_gui.parkedSettings) if (matchKnown(ms)) break;
+    }
+    auto blocked = [&]() {
+        if (why)
+            *why = L"Windows cannot change this display's calibration while " + storeName +
+                   L" is connected in standby: turn " + storeName + L" on and back to standby once, or unplug it";
+        return false;
+    };
+    if (isHDR) return blocked();
+
+    // SDR on a foreign store: only safe to swap scanout to an identity / draw a preview when the display's own key is
+    // readable AND its hardware is positively known to hold no calibration (neither DesktopLUT nor third-party).
+    std::vector<std::wstring> sdr, hdr;
+    if (ss.ownKey.empty() || !ReadMhcStoreLists(ss.ownKey, sdr, hdr)) return blocked();
+    const std::wstring def = sdr.empty() ? std::wstring() : sdr.back();
+    bool exists = false, tags = false;
+    if (!def.empty()) ProbeProfileFile(def, exists, tags);
+    std::wstring everHeld;
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        const auto h = s_held.find(Lower(ss.ownDevice));
+        if (h != s_held.end() && SameLuid(h->second.adapterId, di.adapterId)) everHeld = h->second.name;
+    }
+    const std::wstring holds = MhcHardwareHolds(def, exists, !def.empty() && IsMhcIdentityProfileName(def), tags, everHeld);
+    if (!holds.empty()) return blocked();
+    return true;
 }
 
 void ReconcileMhcFallback(const char* why) {
@@ -277,14 +346,16 @@ void ReconcileMhcFallback(const char* why) {
     }
     if (mons.size() > 32) mons.resize(32);
 
+    const uint64_t withdrawBefore = s_withdrawGen.load(std::memory_order_acquire);
     MhcStoreSnapshot snap;
     if (!SnapshotMhcStores(snap)) return;   // DisplayConfig unreadable: everything stays as it was
     bool anyForeign = false;
     for (const MhcStoreVerdict& v : snap.plan) anyForeign = anyForeign || (v.known && v.foreign);
     s_engaged = anyForeign;
 
-    const bool hookMode = g_dwmHookMode.load() && !g_userStopped.load();
-    const bool hookUp = hookMode && g_gui.isRunning && IsDwmHookActive();
+    const bool hookMode = g_dwmHookMode.load();
+    const bool suspended = g_userStopped.load();
+    const bool hookUp = hookMode && !suspended && g_gui.isRunning && IsDwmHookActive();
     const ULONGLONG now = GetTickCount64();
 
     std::vector<Entry> next(mons.size());
@@ -298,10 +369,10 @@ void ReconcileMhcFallback(const char* why) {
         prev = s_state;
     }
     // What was seen in a display's hardware stays known while its store is another monitor's (a display this pass
-    // cannot resolve keeps its entry; one whose store is its own again loses it).
+    // cannot resolve or whose store lookup failed keeps its entry; one confirmed to own its store again loses it).
     heldNext = heldPrev;
     for (size_t s = 0; s < snap.slots.size(); s++)
-        if (!snap.plan[s].known || !snap.plan[s].foreign) heldNext.erase(Lower(snap.slots[s].ownDevice));
+        if (snap.plan[s].known && !snap.plan[s].foreign) heldNext.erase(Lower(snap.slots[s].ownDevice));
     uint32_t wantsMask = 0;
 
     for (int i = 0; i < (int)mons.size() && anyForeign; i++) {
@@ -315,6 +386,7 @@ void ReconcileMhcFallback(const char* why) {
         if (slot < 0) continue;
         const MhcStoreSlot& ss = snap.slots[(size_t)slot];
         const MhcStoreVerdict& plan = snap.plan[(size_t)slot];
+        e.ownDevice = ss.ownDevice;
         if (!plan.known || !plan.foreign) continue;
 
         MhcFallbackInput in;
@@ -325,6 +397,7 @@ void ReconcileMhcFallback(const char* why) {
         in.wantedName = mons[(size_t)i].wantedName;
         in.faldOn = mons[(size_t)i].fald;
         in.hookMode = hookMode;
+        in.suspended = suspended;
         in.hookUp = hookUp;
 
         std::vector<std::wstring> sdr, hdr;
@@ -378,13 +451,20 @@ void ReconcileMhcFallback(const char* why) {
                 for (int ch = 0; ch < 3; ch++) st.lut[ch] = c->second.scan.lut[ch];
                 stages.push_back(std::move(st));
                 e.staged = true;
-                const bool was = (size_t)i < prev.size() && prev[(size_t)i].staged;
-                e.stagedTick = was ? prev[(size_t)i].stagedTick : now;
+                const bool hasPrev = (size_t)i < prev.size();
+                e.stagedTick = NextMhcFallbackStagedTick(
+                    hasPrev && prev[(size_t)i].staged,
+                    hasPrev ? prev[(size_t)i].report.state : MhcFallbackState::Off,
+                    hasPrev ? prev[(size_t)i].report.why : MhcFallbackWhy::None,
+                    hasPrev && prev[(size_t)i].held,
+                    v.state,
+                    hasPrev ? prev[(size_t)i].stagedTick : now,
+                    now);
             }
         } else {
             s_scans.erase(i);
         }
-        if (v.wantsLiveLayers) wantsMask |= 1u << i;
+        if (v.wantsLiveLayers && !e.held) wantsMask |= 1u << i;
 
         e.report.state = v.state;
         e.report.why = v.why;
@@ -397,6 +477,13 @@ void ReconcileMhcFallback(const char* why) {
             }
     }
     if (!anyForeign) s_scans.clear();
+
+    // If a background thread withdrew a stage while we were inspecting stores above (MhcFallbackBeforeAssociate), do
+    // not publish our pre-withdrawal snapshot on top of the hardware association; re-run with the fresh state.
+    if (s_withdrawGen.load(std::memory_order_acquire) != withdrawBefore) {
+        RequestMhcFallback();
+        return;
+    }
 
     // The hook's stages: the whole set, every time (a compare when nothing moved; an empty set withdraws them).
     const bool republished = SetDwmHookMhcStanding(stages);
@@ -441,6 +528,7 @@ void ReconcileMhcFallback(const char* why) {
     }
 
     bool changed = false;
+    std::vector<std::wstring> logLines;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
         for (size_t i = 0; i < next.size() || i < s_state.size(); i++) {
@@ -448,32 +536,43 @@ void ReconcileMhcFallback(const char* why) {
             const MhcFallbackReport b = i < next.size() ? next[i].report : MhcFallbackReport{};
             if (a.state != b.state || a.why != b.why || a.shown != b.shown) {
                 changed = true;
-                std::wcout << L"MHC fallback: monitor " << i << L" " << MhcFallbackStateName(b.state)
-                           << (b.why != MhcFallbackWhy::None ? L" (" : L"") << MhcFallbackWhyName(b.why)
-                           << (b.why != MhcFallbackWhy::None ? L")" : L"")
-                           << (b.state == MhcFallbackState::Software ? (b.shown ? L", drawn by the hook" : L", published") : L"")
-                           << L" [store " << b.storeName << L", hardware holds '" << b.hardwareName << L"'] ("
-                           << (why ? why : "") << L")" << std::endl;
+                std::wstring line = L"MHC fallback: monitor " + std::to_wstring(i) + L" ";
+                const char* stName = MhcFallbackStateName(b.state);
+                line.append(stName, stName + std::strlen(stName));
+                if (b.why != MhcFallbackWhy::None) {
+                    const char* whyName = MhcFallbackWhyName(b.why);
+                    line += L" (";
+                    line.append(whyName, whyName + std::strlen(whyName));
+                    line += L")";
+                }
+                if (b.state == MhcFallbackState::Software)
+                    line += b.shown ? L", drawn by the hook" : L", published";
+                line += L" [store " + b.storeName + L", hardware holds '" + b.hardwareName + L"'] (";
+                if (why) line.append(why, why + std::strlen(why));
+                line += L")";
+                logLines.push_back(std::move(line));
             }
         }
         s_state = std::move(next);
         s_held = std::move(heldNext);
-        for (auto it = s_posted.begin(); it != s_posted.end();) {
-            if (!notices.count(it->first)) {
-                notify::Resolve(it->first, L"mhc", L"unreachable");
-                it = s_posted.erase(it);
-            } else {
-                ++it;
-            }
+    }
+    // Outside s_mutex (never held across calls into other modules: notify, iostream/logcap). s_posted is GUI-thread-only.
+    for (const std::wstring& line : logLines) std::wcout << line << std::endl;
+    for (auto it = s_posted.begin(); it != s_posted.end();) {
+        if (!notices.count(it->first)) {
+            notify::Resolve(it->first, L"mhc", L"unreachable");
+            it = s_posted.erase(it);
+        } else {
+            ++it;
         }
-        for (const auto& [mon, text] : notices) {
-            const std::wstring sig = text.title + L"\n" + text.detail;
-            auto it = s_posted.find(mon);
-            if (it != s_posted.end() && it->second == sig) continue;
-            notify::Resolve(mon, L"mhc", L"unreachable");
-            notify::PostCondition(notify::Sev::Warning, mon, L"mhc", L"unreachable", text.title, text.detail);
-            s_posted[mon] = sig;
-        }
+    }
+    for (const auto& [mon, text] : notices) {
+        const std::wstring sig = text.title + L"\n" + text.detail;
+        auto it = s_posted.find(mon);
+        if (it != s_posted.end() && it->second == sig) continue;
+        notify::Resolve(mon, L"mhc", L"unreachable");
+        notify::PostCondition(notify::Sev::Warning, mon, L"mhc", L"unreachable", text.title, text.detail);
+        s_posted[mon] = sig;
     }
 
     const bool wantsChanged = s_wantsMask.exchange(wantsMask) != wantsMask;

@@ -582,16 +582,26 @@ uint8_t ComputeMhcPermutation(const MHCSettings& mhc, bool isHDR) {
     return NormalizeMhcPerm(perm);
 }
 
-// Delete all cached permutation profiles from disk (except the active one if keepActive=true)
+// Delete all cached permutation profiles from disk (except the active one if keepActive=true, and except any file
+// needed as hardware evidence for a foreign-store display — mhc_fallback.h).
 static void ClearPermCache(MHCSettings& mhc, int /*monitorIndex*/, bool /*isHDR*/, bool keepActive) {
     wchar_t sysDir[MAX_PATH];
     GetSystemDirectory(sysDir, MAX_PATH);
     std::wstring colorDir = std::wstring(sysDir) + L"\\spool\\drivers\\color\\";
+    std::set<std::wstring> keep;
+    CollectMhcFallbackKeepNames(keep);
+    auto isKept = [&](const std::wstring& name) {
+        if (keep.empty()) return false;
+        std::wstring lo = name;
+        for (auto& c : lo) c = (wchar_t)std::towlower(c);
+        return keep.count(lo) != 0;
+    };
 
     for (int k = 0; k < MHCSettings::PERM_COUNT; k++) {
         if (keepActive && k == (int)mhc.activePerm) continue;
         if (!mhc.permNames[k].empty()) {
-            DeleteFileW((colorDir + mhc.permNames[k]).c_str());
+            if (!isKept(mhc.permNames[k]))
+                DeleteFileW((colorDir + mhc.permNames[k]).c_str());
             mhc.permNames[k].clear();
             mhc.permPaths[k].clear();
         }
@@ -599,7 +609,7 @@ static void ClearPermCache(MHCSettings& mhc, int /*monitorIndex*/, bool /*isHDR*
     }
     // The variants kept for other refresh trims were baked from the same (now changed) data.
     for (const auto& e : mhc.trimStash)
-        if (e.name != mhc.profileName) DeleteFileW((colorDir + e.name).c_str());
+        if (e.name != mhc.profileName && !isKept(e.name)) DeleteFileW((colorDir + e.name).c_str());
     mhc.trimStash.clear();
 }
 
@@ -1238,9 +1248,11 @@ bool GenerateAndInstallMhcProfile(int monitorIndex, bool isHDR) {
     // or a later regenerate's remove→install gap).
     DisengageIdentityForDisplay(monitorIndex, isHDR, displayInfo);
 
-    // Clean up old profile file only after new profile is confirmed installed
+    // Clean up old profile file only after new profile is confirmed installed (keep if a foreign-store display's own
+    // key still names it as hardware evidence — mhc_fallback.h).
     if (!oldProfileName.empty() && !IsMhcIdentityProfileName(oldProfileName) &&
-        _wcsicmp(oldProfileName.c_str(), profileName.c_str()) != 0) {
+        _wcsicmp(oldProfileName.c_str(), profileName.c_str()) != 0 &&
+        !MhcFallbackKeepsProfileFile(oldProfileName)) {
         wchar_t sysDir[MAX_PATH];
         GetSystemDirectory(sysDir, MAX_PATH);
         std::wstring oldPath = std::wstring(sysDir) + L"\\spool\\drivers\\color\\" + oldProfileName;
@@ -1347,9 +1359,10 @@ static bool ReplaceInstalledMhcProfile(int monitorIndex, bool isHDR, const MHCSe
     // Real profile active again — drop any identity stand-in (see GenerateAndInstallMhcProfile).
     DisengageIdentityForDisplay(monitorIndex, isHDR, displayInfo);
 
-    // Clean up old profile file only after new one is confirmed installed
+    // Clean up old profile file only after new one is confirmed installed (keep if needed as hardware evidence).
     if (!oldProfileName.empty() && !IsMhcIdentityProfileName(oldProfileName) &&
-        _wcsicmp(oldProfileName.c_str(), newProfileName.c_str()) != 0) {
+        _wcsicmp(oldProfileName.c_str(), newProfileName.c_str()) != 0 &&
+        !MhcFallbackKeepsProfileFile(oldProfileName)) {
         wchar_t sysDir[MAX_PATH];
         GetSystemDirectory(sysDir, MAX_PATH);
         std::wstring oldPath = std::wstring(sysDir) + L"\\spool\\drivers\\color\\" + oldProfileName;

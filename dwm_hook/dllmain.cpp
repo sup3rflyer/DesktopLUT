@@ -812,8 +812,8 @@ static void UpdateLocalTonemapFromShared() {
 	}
 	g_beaconActive = local.beaconActive;
 	g_hdrDitherOff = local.hdrDitherOff ? 1u : 0u;
-	g_mhcPreviewWantGen = local.mhcPreviewGen;   // live edit preview: picked up by RenderLUT (MhcPreviewSync)
-	g_mhcStandingWantGen = local.mhcStandingGen; // standing MHC stages: picked up by RenderLUT (MhcStandingSync)
+	g_mhcPreviewWantGen.store(local.mhcPreviewGen, std::memory_order_release);   // live edit preview: picked up by RenderLUT (MhcPreviewSync)
+	g_mhcStandingWantGen.store(local.mhcStandingGen, std::memory_order_release); // standing MHC stages: picked up by RenderLUT (MhcStandingSync)
 	// The HDR output dither is sized for a 10-bit PQ link (shared/hdr_dither.h): note any HDR monitor below that once.
 	static uint32_t s_loggedLowBpcMask = 0;
 	for (uint32_t i = 0; i < numMons && i < 32; i++) {
@@ -1254,32 +1254,35 @@ long COverlayContext_Present_hook(void* self, void* overlaySwapChain, unsigned i
 typedef bool (CWindowContext_IsCandidateDirectFlipCompatbile_t)(void*, void*, bool);
 CWindowContext_IsCandidateDirectFlipCompatbile_t* CWindowContext_IsCandidateDirectFlipCompatbile_orig = NULL;
 
-// Check if any active processing (LUT or tonemap) requires DWM composition
+// Check if any active processing (LUT, tonemap, FALD, or MHC stage) requires DWM composition
 static bool HasActiveHookProcessing() {
-	if (numLuts > 0) return true;
+	const uint32_t previewGen = g_mhcPreviewWantGen.load(std::memory_order_acquire);
+	const uint32_t standingGen = g_mhcStandingWantGen.load(std::memory_order_acquire);
+	if (DwmHookHasActiveWork(numLuts, false, false, previewGen, standingGen)) return true;
 	AcquireSRWLockShared(&g_hookStateLock);
-	bool active = false;
+	bool hasTonemap = false;
 	// The tonemapper only runs on a display in HDR (RenderLUT: colorMode 1). The host sends the
 	// CONFIGURED flag so the hooks are installed at attach even while in SDR; a configured tonemapper
 	// on an SDR display must not keep every window from direct flip. Same debounced state as RenderLUT.
-	for (int i = 0; i < g_numLocalTonemap && !active; i++) {
+	for (int i = 0; i < g_numLocalTonemap && !hasTonemap; i++) {
 		if (!g_localTonemap[i].enabled) continue;
 		for (int j = 0; j < g_numMonitorHdrStates; j++) {
 			if (g_monitorHdrStates[j].left == g_localTonemap[i].left &&
 			    g_monitorHdrStates[j].top == g_localTonemap[i].top) {
-				if (g_monitorHdrStates[j].isHdr) active = true;
+				if (g_monitorHdrStates[j].isHdr) hasTonemap = true;
 				break;
 			}
 		}
 	}
 	// FALD needs the composed frame too: a monitor with the layer on must not direct-flip past the hook
-	if (!active && FaldHasAnyPanelFile()) {
+	bool hasFald = false;
+	if (!hasTonemap && FaldHasAnyPanelFile()) {
 		for (int i = 0; i < g_numLocalFald; i++) {
-			if (DwmHookFaldEnabled(g_localFald[i].flags)) { active = true; break; }
+			if (DwmHookFaldEnabled(g_localFald[i].flags)) { hasFald = true; break; }
 		}
 	}
 	ReleaseSRWLockShared(&g_hookStateLock);
-	return active;
+	return DwmHookHasActiveWork(numLuts, hasTonemap, hasFald, previewGen, standingGen);
 }
 
 bool CWindowContext_IsCandidateDirectFlipCompatbile_hook(void* self, void* a2, bool a3)
@@ -1883,8 +1886,12 @@ static bool AttachWorkerBody(bool& keepLoaded)
 			for (int ti = 0; ti < g_numLocalTonemap; ti++) {
 				if (g_localTonemap[ti].enabled) { hasTonemapViaShared = true; break; }
 			}
-			// FALD panel files are work too: a FALD-only setup (no .cube, tonemap off) must still hook.
-			bool hasActiveWork = (numLuts > 0) || hasTonemapViaShared || FaldHasAnyPanelFile();
+			// FALD panel files and standing/preview MHC stages are work too: a FALD-only or standing-MHC-only
+			// setup (no .cube, tonemap off) must still install the hooks.
+			bool hasActiveWork = DwmHookHasActiveWork(
+				numLuts, hasTonemapViaShared, FaldHasAnyPanelFile(),
+				g_mhcPreviewWantGen.load(std::memory_order_acquire),
+				g_mhcStandingWantGen.load(std::memory_order_acquire));
 
 			if (hasActiveWork && (COverlayContext_Present_orig || COverlayContext_Present_orig_24h2))
 

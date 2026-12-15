@@ -1395,6 +1395,24 @@ TEST_CASE("hook: a standing MHC stage is drawn on its display in its mode, ackno
     g_mhcStandingWantGen = gen;
     CHECK(maxAbs(present(), staged) < 1e-6);
 
+    // Untrusted twin-monitor routing (first-present order or provisional replacement guess): must NOT draw or ack.
+    {
+        CacheContextPositionEx(rig.fakeCtx, 0, 0, CTXPOS_ORDER);
+        const uint32_t cOrder = publish(4, 0, 0, false);
+        CHECK(maxAbs(present(), plain) < 1e-6);
+        CHECK(block.ackGen[4] == 0u);
+
+        CacheContextPositionEx(rig.fakeCtx, 0, 0, CTXPOS_PROVISIONAL);
+        CHECK(maxAbs(present(), plain) < 1e-6);
+        CHECK(block.ackGen[4] == 0u);
+
+        // Once beacon confirms the context's position, the exact same entry draws and acknowledges.
+        CacheContextPositionEx(rig.fakeCtx, 0, 0, CTXPOS_BEACON);
+        CHECK(maxAbs(present(), staged) < 1e-6);
+        CHECK(block.ackGen[4] == cOrder);
+        CacheContextPositionEx(rig.fakeCtx, 0, 0, CTXPOS_UNIQUE);
+    }
+
     // Withdrawn: the plain frame again.
     publish(-1, 0, 0, false);
     CHECK(maxAbs(present(), plain) < 1e-6);
