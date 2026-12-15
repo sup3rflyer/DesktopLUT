@@ -8,6 +8,7 @@ evaluate the drift logic that a custom presenter should eventually execute.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Literal
@@ -92,6 +93,23 @@ def normalized_channels(xyz: tuple[float, float, float]) -> dict[Channel, float]
     if peak <= 0:
         return {"R": 0.0, "G": 0.0, "B": 0.0}
     return {channel: rgb[index] / peak for channel, index in CHANNEL_INDEX.items()}
+
+
+def balance_share(balance: dict[Channel, float], channel: Channel) -> float:
+    """How much of a channel balance belongs to ``channel``, as a log ratio against the other two:
+    ``ln(c) - mean(ln(others))``. Unlike a :func:`normalized_channels` value it does not depend on
+    which channel happened to be the peak.
+
+    That matters when two channels sit within read noise of each other at the top: the peak then
+    changes hands between reads, and one physical drift ("blue loses ground to red") reads as
+    "B falling" while red is the peak and as "R rising" while blue is. A rule keyed to the sign of
+    a peak-normalised channel sees opposite things in the two cases; the share of a fixed channel
+    moves the same way in both (2026-12-14: a cooling PA32UCXR was soaked six times on "R rising"
+    after the MHC had moved the reference's peak from red to blue)."""
+    floor = 1e-9
+    others = [c for c in CHANNELS if c != channel]
+    return (math.log(max(balance[channel], floor))
+            - sum(math.log(max(balance[c], floor)) for c in others) / len(others))
 
 
 def coldest_channel_from_xyz(xyz: tuple[float, float, float]) -> Channel:

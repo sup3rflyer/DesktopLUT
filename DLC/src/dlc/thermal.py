@@ -10,8 +10,12 @@ faster, and steers a luminance scale ``k`` closed-loop:
   operating-load equilibrium from below instead of chasing the high-``k`` equilibrium and
   overshooting;
 * **reactively re-inject** (bump ``k`` back up) only when warm-in is **directional beyond read
-  noise** in the warm-in direction — debounced (one noisy block can never soak) and re-soak
-  rate-limited (a cooled-then-jittered panel can't saw-tooth);
+  noise, meaningful, and in the warm-in direction** — debounced (one noisy block can never soak).
+  A re-soak is decided on operating-load probes taken after the previous soak's glide, never on
+  probes that still carry that soak; the direction is the cold channel gaining share
+  (``drift.balance_share``, independent of which channel is the peak), so a cooling panel is not
+  soaked; and a re-soak is scaled to how fast the panel is still warming. See "SOAK TRIGGER" in
+  :meth:`ThermalController.run` (the 2026-12-14 saw-tooth);
 * **converge** when ``k≈1`` AND both tracked scalars — the neutral **luminance Y** and the active
   channel's **balance** — are **zero-slope-within-self-calibrated-read-noise** over a window of
   operating-load reads. The gate is a slope-vs-noise t-test (``|slope| ≤ z·SE(slope)``, robust
@@ -49,7 +53,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Sequence
 
-from .drift import CHANNELS, Channel, normalized_channels
+from .drift import CHANNELS, Channel, balance_share, normalized_channels
 from .engine.patches import Patch, Transfer, sort_patches, to_signal
 from .measure_loop import MeasureFn, MeasurePatch
 
@@ -155,6 +159,17 @@ class ThermalConfig:
     # cooled-then-jittered panel doesn't saw-tooth. ---
     soak_debounce: int = 2          # consecutive directional warm-in blocks before the FIRST soak
     resoak_cooldown: int = 3        # blocks since the last soak before another soak may fire
+    # The soak rules (2026-12-15, after a warm PA32UCXR was soaked six times in 29 min for a
+    # 28-patch stage; see ThermalController.run "SOAK TRIGGER"):
+    #   - a soak needs a move that is MEANINGFUL (>= the drift threshold, 3 sigma), not only
+    #     distinguishable from noise;
+    #   - the evidence for a RE-soak is read at operating load, after the glide from the last one
+    #     (a probe taken during soak / glide shows the panel answering the soak);
+    #   - the move must be the warm-in direction: the cold channel gaining share (``cold_channel``
+    #     from the caller, else the direction of the first soak). A cooling panel is never soaked;
+    #   - a re-soak is scaled to how fast the panel is still warming against the first soak.
+    allow_soak: bool = True         # False ⇒ never inject heat: hold the load and settle (an emissive
+    #   panel, or a panel this session already had warm). The budget is then the settled-panel one.
     # BUDGET (flag-don't-cap): a settled panel must converge inside ``min_budget_blocks``; a panel
     # that genuinely soaks earns ``warm_budget_blocks`` more from the soak onset. Exceeding the budget
     # is NOT a silent cap or glide — it emits a directional-vs-non-directional evidence packet and
@@ -181,6 +196,13 @@ class ThermalConfig:
     # BASELINE FAST-PATH (Phase 2, OFF by default): with a validated ``warm_baseline`` supplied, a
     # block that agrees with it (bracketed, small slope, k==1) could converge in one block. Phase 1
     # only SHADOW-LOGS the distance to gather the evidence to enable this — never short-circuits. ---
+    # NOT graduated (2026-12-15): the shadow evidence says the characterize baseline cannot carry it.
+    # In the 2026-12-14 PA32UCXR HDR run the distance at blocks that then CONVERGED was 0.100 (raw),
+    # 0.021-0.028 (after the MHC) and 0.048 (verify) against a 0.003 threshold; LG C6 2026-09-02:
+    # 0.12-0.15. The baseline is the balance of the NATIVE panel; every stage after it reads the
+    # reference through a different pipeline state (MHC, cube), which moves the balance by far more
+    # than warmth does. What a warm panel needs instead is in the soak rules above and in the measure
+    # loop's warm carry-over (MeasureLoopConfig.thermal_session).
     baseline_fast_path: bool = False
 
 
@@ -224,8 +246,13 @@ class ThermalController:
                  warm_baseline: Optional[dict[Channel, float]] = None,
                  emit: Optional[Callable[[dict[str, Any]], None]] = None,
                  event: Optional[Callable[..., None]] = None,
-                 state_gate: Optional[Any] = None) -> None:
+                 state_gate: Optional[Any] = None,
+                 cold_channel: Optional[Channel] = None) -> None:
         self.measure = measure
+        # The channel KNOWN to gain share as this panel warms (the DIP's cold channel / a profile
+        # quirk), or None. With it a balance move soaks only when that channel gains share; without
+        # it the first soak's own direction becomes the anchor for the rest of the run.
+        self.cold_channel = cold_channel if cold_channel in CHANNELS else None
         # VIEWING-STATE precondition (``--thermal-state viewing``; dlc.viewing_thermal.ViewingGate), else
         # None = today's behaviour, bit-for-bit. QUERY-ONLY here: the caller's measure path feeds the
         # gate every read. Convergence then ALSO needs the modelled state inside the viewing band (the
@@ -340,6 +367,15 @@ class ThermalController:
         soft_budget = cfg.min_budget_blocks             # a SETTLED panel must converge inside this; a real
         #   soak earns warm_budget_blocks more from its onset. Exceeding it FLAGS (never a silent cap).
         budget_exhausted = False
+        # --- soak evidence (see "SOAK TRIGGER" below) ---
+        ev_bal: list[dict[Channel, float]] = []         # reference balances the NEXT soak decision may use:
+        ev_y: list[float] = []                          #   operating-load probes since the last soak
+        anchor_ch: Optional[Channel] = self.cold_channel   # the channel whose share says "warming" ...
+        anchor_sign = 1.0                               # ... and the sign of that share's move
+        soak_count = 0
+        first_rate: dict[str, float] = {}               # the warm-in rate at the first soak, per scalar
+        last_soak_k = 1.0
+        final_share_disp: Optional[float] = None        # the anchored share's move over the last evidence
 
         while block < cfg.max_blocks:
             block += 1
@@ -404,6 +440,8 @@ class ThermalController:
             # level (k≈1) contributes to convergence; soak/glide blocks do not (their probe carries
             # the overshoot transient). op_streak is the run of consecutive operating-load blocks.
             if load_operating:
+                ev_bal.append(bal)
+                ev_y.append(y_mean if y_mean is not None else 0.0)
                 op_streak += 1
                 op_balances.append(bal)
                 op_ref_y.append(self._last_ref_nits if self._last_ref_nits else 0.0)
@@ -441,26 +479,85 @@ class ThermalController:
                     if gross > best_gross:
                         best_gross, active = gross, ch
                         net_active, gross_active, ratio = net, gross, r
-            # --- SOAK TRIGGER = directional warm-in BEYOND read noise (slope-vs-noise on the active
-            #     channel's balance OR the neutral luminance), with DEBOUNCE so one noisy block can
-            #     never soak, and a re-soak cooldown so a cooled-then-jittered panel can't saw-tooth.
-            #     Direction-aware: only the warm-in direction (cold channel / luminance RISING) soaks;
-            #     a cooling panel glides + settles (the slope gate rejects the cooling transient too). ---
-            bal_series = [b[active] for b in window] if active else []
-            _, _, z_bal, disp_bal = _slope_stats(bal_series, sigma_bal)
-            _, _, z_y, disp_y = _slope_stats(ref_y_hist[-cfg.window_blocks:], sigma_y)
-            warm_bal = (z_bal >= cfg.slope_z and disp_bal > 0.0)
-            warm_y = (z_y >= cfg.slope_z and disp_y > 0.0)
+            # --- SOAK TRIGGER = warm-in that is directional BEYOND read noise AND meaningful (slope-vs-
+            #     noise plus a move of at least the drift threshold, on the biggest mover's balance OR
+            #     the neutral luminance), DEBOUNCED so one noisy block can never soak. Four rules keep a
+            #     warm panel from being soaked into a saw-tooth (HW 2026-12-14: six soaks, 43 blocks):
+            #       1. EVIDENCE AT OPERATING LOAD. The series judged are the operating-load probes since
+            #          the last soak (``ev_*``). A probe taken during a soak or its glide shows the panel
+            #          answering the soak, not the panel still warming, so no re-soak can fire before
+            #          the glide has ended and operating-load probes say so. Before the first soak every
+            #          block is an operating block, so the first decision reads what it always read.
+            #       2. THE WARM-IN DIRECTION, not "some channel rose". A peak-normalised channel rises
+            #          whenever the peak channel falls, so a COOLING panel can show a rising channel.
+            #          The move must be the cold channel gaining share (``balance_share``, which does
+            #          not depend on the peak): the caller's ``cold_channel`` when it has one, else the
+            #          direction of the first soak for the rest of the run.
+            #       3. MEANINGFUL. z >= slope_z on a 0.001 sigma floor is a 0.0025 move; the move must
+            #          also reach the drift threshold (3 sigma), the size the run-time watch acts on.
+            #       4. PROPORTIONAL RE-SOAK. A first-order warm-in slows as it closes, so a re-soak is
+            #          scaled by the present warm-in rate over the rate at the first soak. Heat tapers
+            #          as the panel lands, and a re-soak worth less than the operating tolerance is
+            #          not made. ---
+            ev_window = ev_bal[-cfg.window_blocks:]
+            ev_y_window = ev_y[-cfg.window_blocks:]
+            mover: Optional[Channel] = None
+            if len(ev_window) >= 2:
+                mover = max(CHANNELS, key=lambda ch: net_over_gross([b[ch] for b in ev_window])[1])
+            slope_bal, _, z_bal, disp_bal = _slope_stats([b[mover] for b in ev_window] if mover else [],
+                                                         sigma_bal)
+            slope_y, _, z_y, disp_y = _slope_stats(ev_y_window, sigma_y)
+            share_ch = anchor_ch or mover
+            share_disp = 0.0
+            if share_ch and len(ev_window) >= 3:
+                _, _, _, share_disp = _slope_stats([balance_share(b, share_ch) for b in ev_window], sigma_bal)
+            final_share_disp = share_disp if anchor_ch else None
+            toward_warm = anchor_ch is None or anchor_sign * share_disp > 0.0
+            warm_bal = (z_bal >= cfg.slope_z and disp_bal > 0.0 and disp_bal >= threshold and toward_warm)
+            warm_y = (z_y >= cfg.slope_z and disp_y > 0.0 and disp_y >= cfg.drift_sigma_mult * sigma_y)
             warming_signal = warm_bal or warm_y
             directional_streak = directional_streak + 1 if warming_signal else 0
-            can_soak = (directional_streak >= cfg.soak_debounce
-                        and (not did_soak or blocks_since_soak >= cfg.resoak_cooldown))
+            can_soak = (cfg.allow_soak and directional_streak >= cfg.soak_debounce
+                        and (not did_soak or (load_operating and blocks_since_soak >= cfg.resoak_cooldown)))
+            soak_k = cfg.k_start
+            if warming_signal and can_soak and did_soak:
+                # Rule 4: scale the re-soak to what is left of the warm-in.
+                fractions = []
+                if warm_bal and first_rate.get("bal", 0.0) > 0.0:
+                    fractions.append(slope_bal / first_rate["bal"])
+                if warm_y and first_rate.get("y", 0.0) > 0.0:
+                    fractions.append(slope_y / first_rate["y"])
+                fraction = min(1.0, max(fractions)) if fractions else 1.0
+                soak_k = 1.0 + (cfg.k_start - 1.0) * max(0.0, fraction)
+                if soak_k - 1.0 < cfg.operating_k_tol:
+                    can_soak = False                                # too little left for heat to matter
             if warming_signal and can_soak:
-                k = cfg.k_start                                     # SOAK: inject heat
+                if not did_soak:
+                    # The first soak fixes what "warming" means for this run: the rates a re-soak is
+                    # scaled against and, with no cold channel from the caller, the direction.
+                    if warm_bal:
+                        first_rate["bal"] = slope_bal
+                    if warm_y:
+                        first_rate["y"] = slope_y
+                    if anchor_ch is None and mover is not None and warm_bal:
+                        anchor_ch = mover
+                        anchor_sign = -1.0 if share_disp < 0.0 else 1.0
+                else:
+                    first_rate.setdefault("bal", slope_bal if warm_bal else 0.0)
+                    first_rate.setdefault("y", slope_y if warm_y else 0.0)
+                k = soak_k                                          # SOAK: inject heat
+                last_soak_k = soak_k
                 in_band = 0
                 did_soak = True
+                soak_count += 1
                 blocks_since_soak = 0
-                soft_budget = min(cfg.max_blocks, block + cfg.warm_budget_blocks)   # earn warm-in budget
+                ev_bal.clear()                                      # the next decision starts from fresh
+                ev_y.clear()                                        #   operating-load evidence (rule 1)
+                directional_streak = 0
+                # Every soak rests on meaningful operating-load warm-in (rules 1-3), so each one earns
+                # the warm-in budget from its onset. (Before, ANY soak did: a saw-tooth walked the
+                # budget to the hard backstop.)
+                soft_budget = min(cfg.max_blocks, max(soft_budget, block + cfg.warm_budget_blocks))
                 state = "soak"
             else:
                 k = 1.0 + (k - 1.0) * cfg.k_decay                   # GLIDE toward operating load
@@ -570,8 +667,20 @@ class ThermalController:
         # Flag by regime, NOT just by (non-)convergence: a convergent panel is clean (no flag). A
         # COMPROMISED run already has its flag from the loop. The budget-exhausted packet carries the
         # directional verdict so the LLM knows whether to warm longer or proceed-warm.
+        # With a KNOWN cold channel the direction of a leftover drift can be named: that channel
+        # losing share is a panel cooling toward this load, which more heat does not cure.
+        drift_direction: Optional[str] = None
+        if directional and not converged and self.cold_channel and final_share_disp:
+            drift_direction = "warming" if final_share_disp > 0.0 else "cooling"
         if not compromised and not converged:
-            if directional:   # warming — a real ramp the budget cut short
+            if directional and drift_direction == "cooling":
+                flags.append(
+                    f"panel did not thermally settle within the {soft_budget}-block budget — still "
+                    f"drifting in the COOLING direction (the cold channel {self.cold_channel} is losing "
+                    f"share; active {active} slope z={fz_bal:.1f}, luminance z={fz_y:.1f} vs cutoff "
+                    f"{cfg.slope_z}): it is coming down to this load from a hotter state, so no heat "
+                    "was injected; the drift checks carry the rest, or wait longer at this load")
+            elif directional:   # warming — a real ramp the budget cut short
                 flags.append(
                     f"panel did not thermally converge within the {soft_budget}-block budget — still "
                     f"warming: DIRECTIONAL drift in progress (active {active} slope z={fz_bal:.1f}, "
@@ -627,6 +736,13 @@ class ThermalController:
             "balance_slope_z": round(fz_bal, 2), "luminance_slope_z": round(fz_y, 2),
             "slope_z_cutoff": cfg.slope_z, "luminance_sigma": round(sigma_y, 5),
             "budget_blocks": soft_budget, "budget_exhausted": budget_exhausted,
+            # the soak story: how many times heat was injected, the last scale, and what "warming"
+            # was anchored to (the caller's cold channel, or the first soak's own direction)
+            "soaks": soak_count, "last_soak_k": round(last_soak_k, 3),
+            "warm_anchor": ({"channel": anchor_ch, "sign": int(anchor_sign),
+                             "source": "cold_channel" if self.cold_channel else "first_soak"}
+                            if anchor_ch else None),
+            "drift_direction": drift_direction, "soak_allowed": cfg.allow_soak,
         }
         if self.state_gate is not None:
             digest["state_gate"] = self.state_gate.state()

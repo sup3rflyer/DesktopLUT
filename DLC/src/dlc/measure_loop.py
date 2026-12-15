@@ -87,6 +87,35 @@ __all__ = [
 
 _CHANNEL_INDEX: dict[Channel, int] = {"R": 0, "G": 1, "B": 2}
 
+# -- warm carry-over between the stages of one run (MeasureLoopConfig.thermal_session) ----------
+# A panel parked between stages keeps most of its heat for minutes (PA32UCXR: thermal time constant
+# about 9 min), and the idle park holds a load on it. Past this gap the memory is not used.
+SESSION_WARM_GAP_S = 300.0
+_SESSION_THERMAL: dict[str, dict[str, Any]] = {}
+
+
+def session_thermal_note(session: Optional[str], *, now: Optional[float] = None,
+                         settled: Optional[bool] = None) -> None:
+    """Record that the panel of ``session`` was read under measurement load at ``now`` (monotonic
+    seconds), and, when ``settled`` is given, whether its last thermal judgement found it settled at
+    operating load. Process memory: a resumed run starts without it and decides as a first stage."""
+    if not session:
+        return
+    state = _SESSION_THERMAL.setdefault(session, {"last_read": None, "settled": False})
+    state["last_read"] = time.monotonic() if now is None else float(now)
+    if settled is not None:
+        state["settled"] = bool(settled)
+
+
+def session_known_warm(session: Optional[str], *, now: Optional[float] = None) -> bool:
+    """Whether ``session``'s panel is known warm: it had settled under load, and it was still being
+    read within ``SESSION_WARM_GAP_S``."""
+    state = _SESSION_THERMAL.get(session) if session else None
+    if not state or not state.get("settled") or state.get("last_read") is None:
+        return False
+    t = time.monotonic() if now is None else float(now)
+    return 0.0 <= t - state["last_read"] <= SESSION_WARM_GAP_S
+
 
 # ---------------------------------------------------------------------------
 # Data model — the loop's vocabulary
@@ -218,6 +247,16 @@ class MeasureLoopConfig:
     rewarm_max_blocks: int = 6          # bounded reactive re-soak on a drift episode (the rare fallback,
     #                                     fired only when the interleaved drift checkpoint trips — not an
     #                                     unconditional every-patch interleave)
+    # Warm carry-over between the stages of ONE run (None = off: every stage decides alone, as before).
+    # Stages that share this token share a memory of the panel's thermal state (session_thermal_*): a
+    # stage that starts within SESSION_WARM_GAP_S of the last read of a stage whose panel had settled
+    # under load knows the panel is warm, so its preheat holds the load and settles but injects no
+    # heat (a warm panel that drifts is relaxing to a new load; soaking it is how the 2026-12-14
+    # saw-tooth started). The orchestrator passes the run id.
+    thermal_session: Optional[str] = None
+    # Heat injection allowed at all (False: an emissive panel — its light falls as it heats, wear
+    # accrues, and a soak is torture, not preparation; dlc.panel_emission decides).
+    preheat_allow_soak: bool = True
     # Thermal STATE (``--thermal-state viewing``; dlc.viewing_thermal). None = the soak parks the panel at
     # this set's own band (today's behaviour, bit-for-bit). Set: the preheat becomes a VIEWING-LOAD
     # precondition (a dim neutral stand-in at the viewing block load, no k>1 overshoot, converged only
@@ -967,6 +1006,7 @@ class _Loop:
         self.viewing_gate: Optional[ViewingGate] = (
             ViewingGate(config.viewing, transfer, self._thermal_clock) if config.viewing is not None else None)
         self.viewing_stand_in: Optional[dict[str, Any]] = None
+        self.soak_policy: Optional[dict[str, Any]] = None   # the last soak's heat-injection decision
         # Policy ``hold`` (the MHC refine in the viewing state, cfg.viewing.hold): dim-neutral dwells between
         # ~45 s read blocks keep the pass at the viewing load (dlc.viewing_thermal.ViewingHold). None otherwise.
         self.viewing_hold: Optional[ViewingHold] = None
@@ -1466,6 +1506,8 @@ class _Loop:
             record["error"] = reading.error
         self.ndjson.emit(record)
         self._mirror_patch_read(record)          # live firehose + per-read liveness on the spine
+        if self.cfg.thermal_session and patch.role == "measurement":
+            session_thermal_note(self.cfg.thermal_session)      # the panel is under this run's load
         if phase != "soak" and read_index == 0 and patch.role == "measurement":
             self._emit_progress()                # one coarse tick per new patch (counters / ETA)
         # NO-DARK-WINDOW backstop on the loop's single read funnel: warm-up, re-measures,
@@ -2091,15 +2133,29 @@ class _Loop:
         tcfg_kw: dict[str, Any] = {"k_start": self.cfg.preheat_k_start}
         if max_blocks is not None:
             tcfg_kw["max_blocks"] = max_blocks
+        # Heat is injected only into a panel that may be cold. Not into one the run already had warm
+        # (the stage before settled under load moments ago: a drift now is the panel relaxing to this
+        # stage's load), and never into an emissive one (preheat_allow_soak).
+        carried_warm = session_known_warm(self.cfg.thermal_session)
+        if carried_warm or not self.cfg.preheat_allow_soak:
+            tcfg_kw["allow_soak"] = False
+        self.soak_policy = {"allow_soak": tcfg_kw.get("allow_soak", True), "carried_warm": carried_warm}
         ctrl = ThermalController(
             measure=self.measure, transfer=self.transfer, content=content,
             ref_nits=ref_nits, balance_noise=balance_noise, warm_baseline=warm_baseline,
             config=ThermalConfig(**tcfg_kw),
             emit=self._soak_block_emit, event=self._emit_event,
+            # "Warming" is anchored to the channel the profile / DIP KNOWS as the cold one (never to
+            # the channel this loop guessed from one read): a move the other way is cooling.
+            cold_channel=self.cfg.cold_channel,
         )
         res = ctrl.run()
         if res.active_channel and self.cold_channel is None:
             self.cold_channel = res.active_channel
+        # What the next stage of this run may assume: settled = converged, or noisy without a
+        # direction (the controller's own "proceeding warm is safe" verdict).
+        session_thermal_note(self.cfg.thermal_session,
+                             settled=(not res.compromised and (res.converged or res.regime == "fluctuating")))
         return res
 
     def _run_viewing_soak(self, *, phase: str, max_blocks: Optional[int], ref_nits: float):
@@ -2208,6 +2264,10 @@ class _Loop:
                                         "stand_in": self.viewing_stand_in, **gate.state()}
             digest["thermal_state"] = gate.precondition_result
             digest["flags"] = list(res.flags)
+        if self.soak_policy and not self.soak_policy["allow_soak"]:
+            # Said only when it differs from the default (a soak was allowed and the controller chose):
+            # no heat was injected, because the run already had the panel warm or the panel is emissive.
+            digest["soak_policy"] = dict(self.soak_policy)
         self.ndjson.emit({"t": _now(), "phase": "preheat", "role": "preheat_complete", **digest})
         self._emit_event("INFO" if (res.converged and not res.compromised and not res.protection_limited)
                          else "WARN", "preheat_complete", **digest)

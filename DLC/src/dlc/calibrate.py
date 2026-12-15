@@ -2060,7 +2060,10 @@ class Calibration:
         the DIP's noise model inside the loop (single read by default, escalate on measured σ)."""
         cold = self.display.temperamental_channel or (dip.cold_channel if dip else None)
         kw: dict[str, Any] = {"cold_channel": cold,
-                              "settle_threshold": (self.display.settle_delta_de or 0.3) / 100.0}
+                              "settle_threshold": (self.display.settle_delta_de or 0.3) / 100.0,
+                              # The stages of this run share what they learn of the panel's thermal
+                              # state (measure_loop warm carry-over): one token per run folder.
+                              "thermal_session": str(self.ctx.root)}
         if dip is not None:
             if dip.recommended_neutral_interval:
                 kw["neutral_interval"] = dip.recommended_neutral_interval
