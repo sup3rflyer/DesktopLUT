@@ -307,12 +307,16 @@ def test_default_refine_path_matches_main(tmp_path: Path, monkeypatch):
     The golden was recorded by running ``tests/_refine_default_fingerprint.py`` against main e0a559e's source.
     The base build's transfer-domain inversion (2026-11-14) deliberately moves the base cube and so the refine's
     reads; it is switched off here (every gap linear light, as main) — its own tests are
-    test_transfer_domain_inversion (including the pins on real-run cubes)."""
+    test_transfer_domain_inversion (including the pins on real-run cubes). Likewise the score-anomaly seam's
+    PQ-headroom rule (2026-12-15): main raised ``measure:raw:escalation`` on this panel's clipped 10,000-nit
+    white, which is the false alarm the rule removes; with every patch judged, as main, the digests match
+    (the rule's own tests are test_hdr_score_headroom)."""
     import math
 
     from _refine_default_fingerprint import fingerprint
-    from dlc import mhc_cube
+    from dlc import calibrate, mhc_cube
     monkeypatch.setattr(mhc_cube, "TRANSFER_DOMAIN_MIN_LIGHT", math.inf)
+    monkeypatch.setattr(calibrate, "SCORE_PEAK_HEADROOM", math.inf)
 
     golden = json.loads((Path(__file__).parent / "data" / "refine_default_path_main.json").read_text("utf-8"))
     golden.pop("_recorded_from")
