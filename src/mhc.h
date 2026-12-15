@@ -6,8 +6,13 @@
 
 #include "types.h"
 #include <functional>
+#include <map>
+#include <mutex>
 #include <string>
+#include <tuple>
 #include <vector>
+
+struct MhcStoreSnapshot;   // mhc_store.h
 
 // ============================================================================
 // MHC2 Profile Generation
@@ -384,10 +389,17 @@ void CleanupOrphanedMhcProfiles();
 // Complements CleanupOrphanedMhcProfiles, which deletes files but cannot
 // disassociate (no LUID for prior-session monitors).
 void SweepStaleMhcAssociations();
+// The same with the caller's store snapshot (mhc_store.h SnapshotMhcStores), for back-to-back passes that would each
+// take one (the start pass, a transition burst stage). nullptr = take its own.
+void SweepStaleMhcAssociations(const MhcStoreSnapshot* sharedStores);
 
 // Re-associate all enabled MHC profiles across all monitors (remove + re-add)
 // Ensures profiles are actively applied after sleep/wake, TDR, or app restart
 void ReapplyAllMhcProfiles();
+// sharedStores: as SweepStaleMhcAssociations. skipRecentlyApplied (the process's first start pass only): a mode slot
+// whose profile was re-associated moments ago (kMhcRecentAssociationMs, the startup Windows tone map swap) and is
+// still the default is not removed and re-added a second time. Every fallback reapply passes false.
+void ReapplyAllMhcProfiles(const MhcStoreSnapshot* sharedStores, bool skipRecentlyApplied = false);
 
 // Verify each enabled profile is still Windows' default; restore any that
 // silently dropped. Safe to call from the GUI thread on a timer — independent
@@ -395,6 +407,7 @@ void ReapplyAllMhcProfiles();
 // the Color Management control panel, driver resets, and ImmersiveColorSet
 // changes that don't fire WM_DISPLAYCHANGE.
 void VerifyAndRestoreMhcProfiles();
+void VerifyAndRestoreMhcProfiles(const MhcStoreSnapshot* sharedStores);   // as SweepStaleMhcAssociations
 
 // The MHC pass of a processing start, whatever runs (overlay thread, DWM hook, analysis-only, MHC profiles only).
 // Every start cleans up orphaned profile files and stale association entries (neither shows). The process's first
@@ -417,6 +430,74 @@ bool MhcStartupPassDone();
 // Caller should fall back to ReapplyAllMhcProfiles() if this returns false
 // (task disabled by DisplayCAL etc.).
 bool TriggerCalibrationLoader();
+
+// TriggerCalibrationLoader off the calling thread (the GUI thread's timers: schtasks.exe takes up to 2 s, a stall in
+// the message loop). One worker thread runs the kicks one at a time; a request while one is in flight is coalesced
+// into one more kick after it (never a second schtasks.exe beside the first). When a kick fails and fallbackMsg is not
+// 0, PostMessage(hwnd, fallbackMsg, wp, 0): the GUI thread runs the remove + re-add fallback then. False = not queued
+// (stopped). StopCalibrationLoaderAsync (WM_DESTROY, the uninstall's quiesce) ends and joins the worker; requests
+// after it are refused.
+bool TriggerCalibrationLoaderAsync(HWND hwnd, UINT fallbackMsg, WPARAM wp);
+void StopCalibrationLoaderAsync();
+
+// Pure (tests): the single-flight queue behind TriggerCalibrationLoaderAsync. Request returns true when the caller must
+// start a run (nothing in flight); otherwise the request is folded into one pending follow-up, whose fallback is the
+// latest request's that has one. Finish ends a run and says whether a follow-up is due (and with which fallback).
+struct MhcKickQueue {
+    struct Fallback { HWND hwnd = nullptr; UINT msg = 0; WPARAM wp = 0; };
+    bool inFlight = false;
+    bool pending = false;
+    Fallback running;        // the fallback of the run in flight
+    Fallback next;           // the pending follow-up's
+    bool Request(const Fallback& f);
+    bool Finish(Fallback& follow);   // true: start `follow` now (in flight again)
+};
+
+// DesktopLUT's own association writes during the process's first start pass (the Windows tone map swap, the remove +
+// re-add of every profile) wake the ICM registry watcher like a third-party write would, and its kick then runs a
+// redundant Calibration Loader (the transition burst of the start kicks it anyway). While a scope is open, and for
+// kMhcSelfWriteGraceMs after the last one closes, the watcher does not arm the ICM kick (MHC_REGISTRY_KICK_TIMER_ID).
+// The SDR white level watch (MonitorDataStore) is never held back, and no write outside the start pass is.
+constexpr unsigned long long kMhcSelfWriteGraceMs = 1000;
+struct MhcSelfWriteScope {
+    MhcSelfWriteScope();
+    ~MhcSelfWriteScope();
+    MhcSelfWriteScope(const MhcSelfWriteScope&) = delete;
+    MhcSelfWriteScope& operator=(const MhcSelfWriteScope&) = delete;
+};
+bool MhcSelfWriteSuppressed();
+// Pure (tests): the window. Open/Close nest; Suppressed while any scope is open or until graceMs after the last close.
+struct MhcSelfWriteWindow {
+    int depth = 0;
+    unsigned long long until = 0;
+    void Open() { depth++; }
+    void Close(unsigned long long now, unsigned long long graceMs) {
+        if (depth > 0 && --depth == 0) until = now + graceMs;
+    }
+    bool Suppressed(unsigned long long now) const { return depth > 0 || now < until; }
+};
+
+// The latest association DesktopLUT made per display and mode list (ReassociateMHC2Profile, InstallMHC2Profile), for
+// the start pass's skipRecentlyApplied. A removal of the same name forgets it. Pure (tests) apart from the global.
+constexpr unsigned long long kMhcRecentAssociationMs = 5000;
+class MhcRecentAssociations {
+public:
+    void Record(LUID adapter, UINT32 source, bool hdr, const std::wstring& name, unsigned long long now);
+    void Forget(LUID adapter, UINT32 source, bool hdr, const std::wstring& name);
+    // The slot's last association was `name`, within windowMs before `now`.
+    bool IsFresh(LUID adapter, UINT32 source, bool hdr, const std::wstring& name, unsigned long long now,
+                 unsigned long long windowMs) const;
+    // Milliseconds since the slot's association of `name` (only meaningful when IsFresh).
+    unsigned long long AgeMs(LUID adapter, UINT32 source, bool hdr, const std::wstring& name,
+                             unsigned long long now) const;
+private:
+    using Key = std::tuple<DWORD, LONG, UINT32, bool>;
+    struct Entry { std::wstring name; unsigned long long tick = 0; };
+    static Key MakeKey(LUID a, UINT32 s, bool h) { return Key(a.LowPart, a.HighPart, s, h); }
+    mutable std::mutex m_;
+    std::map<Key, Entry> entries_;
+};
+MhcRecentAssociations& MhcRecentAssociationLog();
 
 // Start a background thread that watches the Windows Color Management registry
 // keys via RegNotifyChangeKeyValue. On any write (calibration tools, GPU

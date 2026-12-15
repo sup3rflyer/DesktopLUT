@@ -14,8 +14,10 @@
 #include <iostream>
 #include <set>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <atomic>
+#include <condition_variable>
 
 // ============================================================================
 // SECTION: MSCMS API Loading
@@ -127,6 +129,7 @@ bool InstallMHC2Profile(const std::wstring& profilePath, LUID adapterLuid, UINT3
         return false;
     }
 
+    MhcRecentAssociationLog().Record(adapterLuid, sourceId, isHDR, profileName, GetTickCount64());
     std::wcout << L"MHC2: Profile installed and associated: " << profileName << std::endl;
     return true;
 }
@@ -198,6 +201,7 @@ bool RemoveMHC2Profile(const std::wstring& profileName, LUID adapterLuid, UINT32
         return false;
     }
 
+    MhcRecentAssociationLog().Forget(adapterLuid, sourceId, isHDR, profileName);
     std::wcout << L"MHC2: Profile removed: " << profileName << std::endl;
     return true;
 }
@@ -227,6 +231,7 @@ bool ReassociateMHC2Profile(const std::wstring& profileName, LUID adapterLuid, U
         return false;
     }
 
+    MhcRecentAssociationLog().Record(adapterLuid, sourceId, isHDR, profileName, GetTickCount64());
     std::wcout << L"MHC2: Profile reassociated: " << profileName << std::endl;
     return true;
 }
@@ -244,6 +249,7 @@ bool RemoveMHC2ProfileQuiet(const std::wstring& profileName, LUID adapterLuid, U
         isHDR ? TRUE : FALSE  // dissociateAdvancedColor
     );
     if (SUCCEEDED(hr)) {
+        MhcRecentAssociationLog().Forget(adapterLuid, sourceId, isHDR, profileName);
         std::wcout << L"MHC2: Profile removed: " << profileName << std::endl;
         return true;
     }
@@ -407,7 +413,9 @@ void CleanupOrphanedMhcProfiles() {
 // of them is never swept mid-swap. Removed: names no settings reference (stale), and names that belong to another
 // display (left there while a TV in standby made the displays share one store). Only when the store cannot be
 // found does the old rule apply: the API list, keep every name any display references, remove from both lists.
-void SweepStaleMhcAssociations() {
+void SweepStaleMhcAssociations() { SweepStaleMhcAssociations(nullptr); }
+
+void SweepStaleMhcAssociations(const MhcStoreSnapshot* sharedStores) {
     EnsureMscmsLoaded();
     if (!g_pfnRemoveAssociation) return;
 
@@ -450,8 +458,9 @@ void SweepStaleMhcAssociations() {
     }
     const int monitorCount = (int)liveNames.size();
 
-    MhcStoreSnapshot snap;
-    const bool haveStores = SnapshotMhcStores(snap);
+    MhcStoreSnapshot ownSnap;
+    const bool haveStores = sharedStores ? true : SnapshotMhcStores(ownSnap);
+    const MhcStoreSnapshot& snap = sharedStores ? *sharedStores : ownSnap;
     std::vector<DisplayInfo> infos(monitorCount);
     std::vector<int> slotOf(monitorCount, -1);
     for (int i = 0; i < monitorCount; i++) {
@@ -688,7 +697,9 @@ static void UpdateMhcSharedStoreNotice(const MhcStoreSnapshot* stores) {
 // Safe to call periodically from the GUI thread regardless of whether the
 // processing thread is running — operates purely through Windows Color Management
 // APIs and takes the monitorSettings snapshot under lock.
-void VerifyAndRestoreMhcProfiles() {
+void VerifyAndRestoreMhcProfiles() { VerifyAndRestoreMhcProfiles(nullptr); }
+
+void VerifyAndRestoreMhcProfiles(const MhcStoreSnapshot* sharedStores) {
     if (!IsMHC2ApiAvailable()) return;
 
     struct MhcSnapshot {
@@ -711,8 +722,9 @@ void VerifyAndRestoreMhcProfiles() {
     // Shared colour-profile stores (mhc_store.h): a display that yields a list of its store to the display holding
     // it is not re-asserted there — that was a fight every 15 s which the display checked last won. Said in the
     // footer while a display shows another one's calibration.
-    MhcStoreSnapshot stores;
-    const bool haveStores = SnapshotMhcStores(stores);
+    MhcStoreSnapshot ownStores;
+    const bool haveStores = sharedStores ? true : SnapshotMhcStores(ownStores);
+    const MhcStoreSnapshot& stores = sharedStores ? *sharedStores : ownStores;
     UpdateMhcSharedStoreNotice(haveStores ? &stores : nullptr);
     // A display Windows cannot send a calibration to (mhc_fallback.h): decided again whenever there is one, or was.
     {
@@ -816,7 +828,8 @@ void VerifyAndRestoreMhcProfiles() {
     }
 }
 
-bool TriggerCalibrationLoader() {
+// abortEvent (may be null): stop waiting for schtasks.exe when it is signalled (the async worker's stop).
+static bool RunCalibrationLoader(HANDLE abortEvent) {
     // schtasks /Run /TN "\Microsoft\Windows\WindowsColorSystem\Calibration Loader"
     //
     // The scheduled task reads every display's currently-associated default ICC
@@ -871,12 +884,18 @@ bool TriggerCalibrationLoader() {
 
     // Wait briefly for schtasks.exe itself to exit (it returns as soon as the
     // scheduled task is queued; the task runs asynchronously). 2s is plenty —
-    // schtasks normally exits in <100ms. Don't block longer; this runs from
-    // the GUI thread.
-    DWORD waitResult = WaitForSingleObject(pi.hProcess, 2000);
+    // schtasks normally exits in <100ms. Don't block longer: the synchronous
+    // TriggerCalibrationLoader runs on the GUI thread (the uninstall).
+    const HANDLE waitOn[2] = { pi.hProcess, abortEvent };
+    DWORD waitResult = WaitForMultipleObjects(abortEvent ? 2 : 1, waitOn, FALSE, 2000);
     DWORD exitCode = STILL_ACTIVE;
     if (waitResult == WAIT_OBJECT_0) {
         GetExitCodeProcess(pi.hProcess, &exitCode);
+    } else if (waitResult == WAIT_OBJECT_0 + 1) {
+        // Shutting down: schtasks.exe finishes on its own; nobody is left to act on its answer.
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        return false;
     } else {
         // Timed out — abandon, still treat as not-started so caller can fall back.
         std::cerr << "MHC: schtasks.exe timed out, falling back" << std::endl;
@@ -888,11 +907,10 @@ bool TriggerCalibrationLoader() {
     if (waitResult != WAIT_OBJECT_0 || exitCode != 0) {
         // Non-zero exit usually means the task is disabled or doesn't exist.
         // Don't spam logs on every tick — one line is enough for diagnosis.
-        static bool loggedOnce = false;
-        if (!loggedOnce) {
+        static std::atomic<bool> loggedOnce{ false };   // the GUI thread's uninstall and the async worker
+        if (!loggedOnce.exchange(true)) {
             std::cerr << "MHC: Calibration Loader task unavailable (schtasks exit "
                       << exitCode << "), will use remove+re-add kick instead" << std::endl;
-            loggedOnce = true;
         }
         return false;
     }
@@ -900,7 +918,153 @@ bool TriggerCalibrationLoader() {
     return true;
 }
 
-void ReapplyAllMhcProfiles() {
+bool TriggerCalibrationLoader() { return RunCalibrationLoader(nullptr); }
+
+// ---- TriggerCalibrationLoaderAsync ----
+
+bool MhcKickQueue::Request(const Fallback& f) {
+    if (!inFlight) {
+        inFlight = true;
+        running = f;
+        return true;
+    }
+    // Folded into one follow-up: the kick in flight may have read the associations before this request's change.
+    if (!pending) next = Fallback{};
+    pending = true;
+    if (f.msg != 0) next = f;   // the latest request that asked for a fallback keeps it
+    return false;
+}
+
+bool MhcKickQueue::Finish(Fallback& follow) {
+    if (!pending) {
+        inFlight = false;
+        running = Fallback{};
+        return false;
+    }
+    pending = false;
+    running = follow = next;
+    next = Fallback{};
+    return true;   // still in flight
+}
+
+namespace {
+std::mutex g_kickMutex;
+std::condition_variable g_kickCv;
+MhcKickQueue g_kickQueue;
+bool g_kickStart = false;          // a run is due (the worker takes it)
+bool g_kickStopped = false;        // StopCalibrationLoaderAsync ran: refuse further requests
+std::thread g_kickThread;
+HANDLE g_kickAbortEvent = nullptr;
+
+void KickWorker() {
+    std::unique_lock<std::mutex> lk(g_kickMutex);
+    for (;;) {
+        g_kickCv.wait(lk, [] { return g_kickStart || g_kickStopped; });
+        if (g_kickStopped) return;
+        g_kickStart = false;
+        MhcKickQueue::Fallback f = g_kickQueue.running;
+        for (;;) {
+            lk.unlock();
+            const bool ok = RunCalibrationLoader(g_kickAbortEvent);
+            lk.lock();
+            if (g_kickStopped) return;
+            if (!ok && f.msg != 0 && f.hwnd) PostMessage(f.hwnd, f.msg, f.wp, 0);
+            MhcKickQueue::Fallback follow;
+            if (!g_kickQueue.Finish(follow)) break;
+            f = follow;
+        }
+    }
+}
+}  // namespace
+
+bool TriggerCalibrationLoaderAsync(HWND hwnd, UINT fallbackMsg, WPARAM wp) {
+    std::lock_guard<std::mutex> lk(g_kickMutex);
+    if (g_kickStopped) return false;
+    if (!g_kickThread.joinable()) {
+        g_kickAbortEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!g_kickAbortEvent) return false;
+        g_kickThread = std::thread(KickWorker);
+    }
+    if (g_kickQueue.Request({ hwnd, fallbackMsg, wp })) {
+        g_kickStart = true;
+        g_kickCv.notify_one();
+    }
+    return true;
+}
+
+void StopCalibrationLoaderAsync() {
+    {
+        std::lock_guard<std::mutex> lk(g_kickMutex);
+        g_kickStopped = true;
+        if (g_kickAbortEvent) SetEvent(g_kickAbortEvent);
+    }
+    g_kickCv.notify_all();
+    if (g_kickThread.joinable()) g_kickThread.join();
+    std::lock_guard<std::mutex> lk(g_kickMutex);
+    if (g_kickAbortEvent) {
+        CloseHandle(g_kickAbortEvent);
+        g_kickAbortEvent = nullptr;
+    }
+}
+
+// ---- Self-write window and recent associations ----
+
+namespace {
+std::mutex g_selfWriteMutex;
+MhcSelfWriteWindow g_selfWrites;
+}  // namespace
+
+MhcSelfWriteScope::MhcSelfWriteScope() {
+    std::lock_guard<std::mutex> lk(g_selfWriteMutex);
+    g_selfWrites.Open();
+}
+
+MhcSelfWriteScope::~MhcSelfWriteScope() {
+    std::lock_guard<std::mutex> lk(g_selfWriteMutex);
+    g_selfWrites.Close(GetTickCount64(), kMhcSelfWriteGraceMs);
+}
+
+bool MhcSelfWriteSuppressed() {
+    std::lock_guard<std::mutex> lk(g_selfWriteMutex);
+    return g_selfWrites.Suppressed(GetTickCount64());
+}
+
+void MhcRecentAssociations::Record(LUID adapter, UINT32 source, bool hdr, const std::wstring& name,
+                                   unsigned long long now) {
+    std::lock_guard<std::mutex> lk(m_);
+    entries_[MakeKey(adapter, source, hdr)] = { name, now };
+}
+
+void MhcRecentAssociations::Forget(LUID adapter, UINT32 source, bool hdr, const std::wstring& name) {
+    std::lock_guard<std::mutex> lk(m_);
+    auto it = entries_.find(MakeKey(adapter, source, hdr));
+    if (it != entries_.end() && it->second.name == name) entries_.erase(it);
+}
+
+bool MhcRecentAssociations::IsFresh(LUID adapter, UINT32 source, bool hdr, const std::wstring& name,
+                                    unsigned long long now, unsigned long long windowMs) const {
+    std::lock_guard<std::mutex> lk(m_);
+    auto it = entries_.find(MakeKey(adapter, source, hdr));
+    if (it == entries_.end() || name.empty() || it->second.name != name) return false;
+    return now >= it->second.tick && now - it->second.tick <= windowMs;
+}
+
+unsigned long long MhcRecentAssociations::AgeMs(LUID adapter, UINT32 source, bool hdr, const std::wstring& name,
+                                                unsigned long long now) const {
+    std::lock_guard<std::mutex> lk(m_);
+    auto it = entries_.find(MakeKey(adapter, source, hdr));
+    if (it == entries_.end() || it->second.name != name || now < it->second.tick) return 0;
+    return now - it->second.tick;
+}
+
+MhcRecentAssociations& MhcRecentAssociationLog() {
+    static MhcRecentAssociations log;
+    return log;
+}
+
+void ReapplyAllMhcProfiles() { ReapplyAllMhcProfiles(nullptr, false); }
+
+void ReapplyAllMhcProfiles(const MhcStoreSnapshot* sharedStores, bool skipRecentlyApplied) {
     if (!IsMHC2ApiAvailable()) return;
 
     // Snapshot MHC state under lock to avoid racing with GUI thread
@@ -917,8 +1081,24 @@ void ReapplyAllMhcProfiles() {
         }
     }
 
-    MhcStoreSnapshot stores;
-    const bool haveStores = SnapshotMhcStores(stores);
+    MhcStoreSnapshot ownStores;
+    const bool haveStores = sharedStores ? true : SnapshotMhcStores(ownStores);
+    const MhcStoreSnapshot& stores = sharedStores ? *sharedStores : ownStores;
+
+    // The start pass only: a slot DesktopLUT re-associated moments ago (the startup Windows tone map swap: remove +
+    // re-add of the HDR variant) whose default is still that profile already had this reload. A second remove +
+    // re-add of the same profile would only flicker it once more.
+    auto alreadyFresh = [&](int i, const DisplayInfo& di, bool isHDR, const std::wstring& name) {
+        if (!skipRecentlyApplied) return false;
+        const ULONGLONG now = GetTickCount64();
+        MhcRecentAssociations& log = MhcRecentAssociationLog();
+        if (!log.IsFresh(di.adapterId, di.sourceId, isHDR, name, now, kMhcRecentAssociationMs)) return false;
+        if (QueryDisplayDefaultProfile(di.adapterId, di.sourceId, isHDR) != name) return false;
+        std::wcout << L"MHC reapply: " << (isHDR ? L"HDR" : L"SDR") << L" profile '" << name << L"' for monitor " << i
+                   << L" re-associated " << log.AgeMs(di.adapterId, di.sourceId, isHDR, name, now)
+                   << L" ms ago - not again" << std::endl;
+        return true;
+    };
 
     for (int i = 0; i < (int)snapshots.size(); i++) {
         const auto& snap = snapshots[i];
@@ -931,7 +1111,8 @@ void ReapplyAllMhcProfiles() {
         const bool yieldsHdr = slot >= 0 && stores.plan[slot].yieldsHdr;
 
         // Reapply SDR profile
-        if (snap.sdrEnabled && !snap.sdrName.empty() && !yieldsSdr) {
+        if (snap.sdrEnabled && !snap.sdrName.empty() && !yieldsSdr &&
+            !alreadyFresh(i, displayInfo, false, snap.sdrName)) {
             RemoveMHC2Profile(snap.sdrName, displayInfo.adapterId, displayInfo.sourceId, false);
             ReassociateMHC2Profile(snap.sdrName, displayInfo.adapterId, displayInfo.sourceId, false);
             std::wcout << L"MHC reapply: SDR profile '" << snap.sdrName
@@ -939,7 +1120,8 @@ void ReapplyAllMhcProfiles() {
         }
 
         // Reapply HDR profile
-        if (snap.hdrEnabled && !snap.hdrName.empty() && !yieldsHdr) {
+        if (snap.hdrEnabled && !snap.hdrName.empty() && !yieldsHdr &&
+            !alreadyFresh(i, displayInfo, true, snap.hdrName)) {
             RemoveMHC2Profile(snap.hdrName, displayInfo.adapterId, displayInfo.sourceId, true);
             ReassociateMHC2Profile(snap.hdrName, displayInfo.adapterId, displayInfo.sourceId, true);
             std::wcout << L"MHC reapply: HDR profile '" << snap.hdrName
@@ -969,16 +1151,25 @@ void RunMhcStartPass(const std::function<void()>& underLock, bool mayWait) {
     // entries — neither touches an active profile, so neither shows. Orphan cleanup deletes files but cannot
     // disassociate (no LUID for prior-session state); the sweep removes the stale association entries Windows could
     // re-broker a default to during a mode switch.
+    // The process's first pass is DesktopLUT's own association writes: the ICM watcher does not take them for a third
+    // party's (MhcSelfWriteScope). Decided before the work, so a pass that is not the first opens no scope.
+    const bool startup = !g_mhcStartupPassDone.exchange(true);
+    std::optional<MhcSelfWriteScope> selfWrites;
+    if (startup) selfWrites.emplace();
     CleanupOrphanedMhcProfiles();
-    SweepStaleMhcAssociations();
+    // One store snapshot for the sweep and the reapply (each took its own: a DisplayConfig + EnumDisplayDevices walk).
+    MhcStoreSnapshot stores;
+    const bool haveStores = SnapshotMhcStores(stores);
+    SweepStaleMhcAssociations(haveStores ? &stores : nullptr);
     // Once per process: the remove + re-add of every profile is a visible reload on every display, and processing
     // restarts many times a session (every cube or FALD change, suspend/resume, engine switch, a DLC run's pipe
     // verbs). It ran on every overlay or hook start (only the MHC-only path had this guard), so loading one display's
     // cube flickered the calibration of all of them (2026-10-14 live test). Later starts verify the associations;
     // a hardware reload a start superseded is a transition burst (WM_MHC_RELOAD_HARDWARE).
-    const bool startup = !g_mhcStartupPassDone.exchange(true);
-    if (startup) ReapplyAllMhcProfiles();
+    // A slot the startup Windows tone map swap re-associated moments ago is not removed and re-added again.
+    if (startup) ReapplyAllMhcProfiles(haveStores ? &stores : nullptr, /*skipRecentlyApplied=*/true);
     if (underLock) underLock();
+    selfWrites.reset();
     maintenanceLock.unlock();
     if (!startup) VerifyAndRestoreMhcProfiles();
 }
@@ -1102,7 +1293,14 @@ static void IcmWatcherThreadFunc() {
             // into a single action when the dust settles. SetTimer is
             // thread-safe across threads owning the same window handle.
             HWND hwnd = g_icmWatcherHwnd.load();
-            if (hwnd) {
+            // DesktopLUT's own start-pass writes (MhcSelfWriteScope) arm no ICM kick: the start's transition burst
+            // kicks the Calibration Loader anyway. Only the ICM keys: the SDR white level is always followed.
+            const bool selfWrite = targets[idx].timerId == MHC_REGISTRY_KICK_TIMER_ID && MhcSelfWriteSuppressed();
+            if (selfWrite) {
+                static std::atomic<bool> s_loggedSelf{ false };
+                if (!s_loggedSelf.exchange(true))
+                    std::cout << "[MHC] ICM registry watcher: DesktopLUT's own start-pass writes - no kick" << std::endl;
+            } else if (hwnd) {
                 SetTimer(hwnd, targets[idx].timerId, targets[idx].debounceMs, nullptr);
             }
 

@@ -101,6 +101,10 @@ enum MhcReloadReason : unsigned { kMhcReloadPending = 0, kMhcReloadOverlayLoss =
 // Decide again which displays the DWM hook applies the MHC calibration for (mhc_fallback.h ReconcileMhcFallback;
 // any thread -> GUI thread).
 #define WM_MHC_FALLBACK          (WM_USER + 122)
+// A Calibration Loader kick run off the GUI thread (mhc.h TriggerCalibrationLoaderAsync) failed: run the remove +
+// re-add fallback (ReapplyAllMhcProfiles; worker -> GUI thread). wParam: MhcKickReason.
+#define WM_MHC_KICK_FALLBACK     (WM_USER + 123)
+enum MhcKickReason : unsigned { kMhcKickBlind = 0, kMhcKickRegistry = 1, kMhcKickBurst = 2 };
 // Registered message a second launch posts to the running instance's hub window: show the active interface.
 #define DESKTOPLUT_SHOW_UI_MESSAGE L"DesktopLUT.ShowUI"
 #define ID_TRAY_SHOW        2001

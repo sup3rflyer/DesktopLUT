@@ -17,6 +17,7 @@
 #include "refresh_trim.h"
 #include "mhc_fallback.h"
 #include "mhc.h"
+#include "mhc_store.h"   // SnapshotMhcStores: one snapshot per burst stage
 #include "dwm_inject.h"
 #include "dwm_hook_build.h"
 #include "analysis.h"
@@ -40,6 +41,10 @@
 #include <taskschd.h>
 #include <climits>
 #include <set>
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <thread>
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "Wtsapi32.lib")
@@ -530,6 +535,10 @@ bool BrowseForLUT(HWND hwndParent, wchar_t* path, size_t pathSize) {
 
 // Task Scheduler startup (runs elevated without UAC prompt at logon)
 static const wchar_t* g_scheduledTaskName = L"DesktopLUT";
+// Every Task Scheduler operation below runs under this lock: the startup check runs on a worker thread
+// (StartStartupTaskCheck) while the interface, the tray and the uninstall call them on the GUI thread. Recursive:
+// UpdateStartupPath and RemoveStartupEntries call the others.
+static std::recursive_mutex s_taskSchedulerMutex;
 
 struct TaskSchedulerConnection {
     ITaskService* service = nullptr;
@@ -588,6 +597,7 @@ static bool HasOldRegistryStartup() {
 }
 
 bool IsStartupEnabled() {
+    std::lock_guard<std::recursive_mutex> lock(s_taskSchedulerMutex);
     TaskSchedulerConnection ts;
     if (!ts.Connect()) return false;
 
@@ -605,18 +615,25 @@ bool IsStartupEnabled() {
 
 // Task Scheduler is out-of-process COM: slow, and an STA call can pump messages, so a frame of the new
 // interface must never make it. Frames read this cache; commands and handlers refresh it.
-static int s_startupEnabledCache = -1;   // -1 unknown, 0 / 1
-int StartupEnabledCached() { return s_startupEnabledCache; }
+// The startup worker (StartStartupTaskCheck) fills it too.
+static std::atomic<int> s_startupEnabledCache{ -1 };   // -1 unknown, 0 / 1
+int StartupEnabledCached() { return s_startupEnabledCache.load(); }
 void RefreshStartupEnabledCache() {
-    s_startupEnabledCache = IsStartupEnabled() ? 1 : 0;
+    {
+        std::lock_guard<std::recursive_mutex> lock(s_taskSchedulerMutex);   // after a running startup check
+        s_startupEnabledCache.store(IsStartupEnabled() ? 1 : 0);
+    }
     ui::Invalidate();
 }
 
-void UpdateStartupPath() {
+// UpdateStartupPath on one connection, which also tells whether the task is enabled afterwards (-1: Task Scheduler
+// unavailable, 0 / 1). Under s_taskSchedulerMutex.
+static int UpdateStartupPathReadEnabled() {
+    std::lock_guard<std::recursive_mutex> lock(s_taskSchedulerMutex);
     bool hasOldReg = HasOldRegistryStartup();
 
     TaskSchedulerConnection ts;
-    if (!ts.Connect()) return;
+    if (!ts.Connect()) return -1;
 
     BSTR name = SysAllocString(g_scheduledTaskName);
     IRegisteredTask* pRegTask = nullptr;
@@ -625,9 +642,13 @@ void UpdateStartupPath() {
 
     if (FAILED(hr)) {
         // No scheduled task — migrate from old registry Run key if present
-        if (hasOldReg) SetStartupEnabled(true);
-        return;
+        if (!hasOldReg) return 0;
+        SetStartupEnabled(true);
+        return IsStartupEnabled() ? 1 : 0;
     }
+
+    VARIANT_BOOL taskEnabled = VARIANT_FALSE;
+    pRegTask->get_Enabled(&taskEnabled);
 
     // Task exists — check if exe path matches current location
     wchar_t currentPath[MAX_PATH];
@@ -658,10 +679,39 @@ void UpdateStartupPath() {
         pDef->Release();
     }
 
-    if (needsUpdate) SetStartupEnabled(true);
+    if (needsUpdate) {
+        SetStartupEnabled(true);
+        return IsStartupEnabled() ? 1 : 0;
+    }
+    return taskEnabled == VARIANT_TRUE ? 1 : 0;
+}
+
+void UpdateStartupPath() { UpdateStartupPathReadEnabled(); }
+
+// The startup task's check and migration (UpdateStartupPath) and the first read of the "Run at startup" state, off
+// WM_CREATE: Task Scheduler is out-of-process COM (slow, and an STA call pumps messages). Joined at WM_DESTROY.
+static std::thread s_startupTaskThread;
+
+static void StartStartupTaskCheck() {
+    if (s_startupTaskThread.joinable()) return;
+    s_startupTaskThread = std::thread([]() {
+        const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        {
+            std::lock_guard<std::recursive_mutex> lock(s_taskSchedulerMutex);
+            const int enabled = UpdateStartupPathReadEnabled();
+            if (enabled >= 0) s_startupEnabledCache.store(enabled);
+        }
+        ui::Invalidate();
+        if (SUCCEEDED(co)) CoUninitialize();
+    });
+}
+
+static void JoinStartupTaskCheck() {
+    if (s_startupTaskThread.joinable()) s_startupTaskThread.join();
 }
 
 void SetStartupEnabled(bool enable) {
+    std::lock_guard<std::recursive_mutex> lock(s_taskSchedulerMutex);
     TaskSchedulerConnection ts;
     if (!ts.Connect()) return;
 
@@ -796,6 +846,7 @@ void SetStartupEnabled(bool enable) {
 }
 
 void StartupEntriesPresent(bool& task, bool& runKey) {
+    std::lock_guard<std::recursive_mutex> lock(s_taskSchedulerMutex);
     runKey = HasOldRegistryStartup();
     task = false;
     TaskSchedulerConnection ts;
@@ -810,6 +861,7 @@ void StartupEntriesPresent(bool& task, bool& runKey) {
 }
 
 int RemoveStartupEntries(std::wstring& err) {
+    std::lock_guard<std::recursive_mutex> lock(s_taskSchedulerMutex);
     bool task = false, runKey = false;
     StartupEntriesPresent(task, runKey);
     if (!task && !runKey) return 0;
@@ -1604,7 +1656,7 @@ static bool IgnoredDuringShutdown(UINT msg) {
     case WM_HOTKEY_REGISTER: case WM_SHOW_OSD: case WM_FALD_RECOMPOSE: case WM_DWMHOOK_INJECTED:
     case WM_MHC_PROFILE_REAPPLIED: case WM_SHADER_STATE_CHANGED: case WM_CALIB_CMD: case WM_MHC_REGENERATE_MISSING:
     case WM_MHC_RELOAD_HARDWARE: case WM_WINDOWS_TONEMAP: case WM_FALD_EXEMPT_REFRESH: case WM_REFRESH_TRIM:
-    case WM_DWMHOOK_START_FAILED: case WM_MHC_FALLBACK:
+    case WM_DWMHOOK_START_FAILED: case WM_MHC_FALLBACK: case WM_MHC_KICK_FALLBACK:
         return true;
     default:
         return msg == WM_TASKBARCREATED;
@@ -1632,6 +1684,7 @@ void QuiesceForUninstall() {
     if (g_gui.hwndMain) KillAllGuiTimers(g_gui.hwndMain);
     FaldExemptShutdown();
     StopIcmRegistryWatcher();
+    StopCalibrationLoaderAsync();   // no kick's fallback re-associates what is being removed
     StopCalibrationIpcServer();
     AbortLiveEditsForShutdown();
     if (g_gui.hwndMain) StopDwmHookBeacon(g_gui.hwndMain);
@@ -1645,8 +1698,11 @@ BOOL CALLBACK GUIMonitorEnumProc(HMONITOR hMonitor, HDC, LPRECT, LPARAM lParam) 
 }
 
 // WM_CREATE: the hub's start, in this order (it ran at the end of the classic window's layout until that went): the live
-// monitors, the settings attached to them, the tray icon, the notifications, the MHC drop defence's timers and watcher.
+// monitors, the settings attached to them, the tray icon, the notifications, the MHC drop defence's timers. (The ICM
+// registry watcher starts in RunGUI, after the startup's own profile writes.)
+static double s_initHubMs = 0.0;   // for RunGUI's startup timing line
 static void InitHub(HWND hwnd) {
+    const auto hubStart = std::chrono::steady_clock::now();
     std::vector<HMONITOR> monitors;
     EnumDisplayMonitors(nullptr, nullptr, GUIMonitorEnumProc, reinterpret_cast<LPARAM>(&monitors));
 
@@ -1682,8 +1738,9 @@ static void InitHub(HWND hwnd) {
 
     AddTrayIcon(hwnd);
 
-    // Update startup task path if exe was moved (migrates old registry Run key)
-    UpdateStartupPath();
+    // Update startup task path if exe was moved (migrates old registry Run key), and read whether it is enabled: on a
+    // worker thread (Task Scheduler is out-of-process COM), joined at WM_DESTROY.
+    StartStartupTaskCheck();
 
     // Note: Auto-start is handled in RunGUI() after window creation.
 
@@ -1712,15 +1769,11 @@ static void InitHub(HWND hwnd) {
     // no flicker through a fallback profile.
     SetTimer(hwnd, MHC_BLIND_KICK_TIMER_ID, MHC_BLIND_KICK_INTERVAL_MS, nullptr);
 
-    // Launch the registry watcher that detects third-party writes to the ICM
-    // keys (calibration tools, GPU control panels, colorcpl) and fires a kick
-    // on demand. Started here so it's tied to the hub window's lifetime. It also
-    // watches the per-display SDR white level (SDR content brightness).
-    StartIcmRegistryWatcher(hwnd);
-
     // First desktop-gamma SDR white check once the message loop runs: an HDR profile saved under another
     // SDR white level (or before the level was tracked: 80 nits) is re-baked to the live one.
     SetTimer(hwnd, SDR_WHITE_CHECK_TIMER_ID, SDR_WHITE_CHECK_DEBOUNCE_MS, nullptr);
+
+    s_initHubMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - hubStart).count();
 }
 
 // Never DestroyWindow directly inside a Start/Stop/Reevaluate transition pump (that would run
@@ -1950,6 +2003,13 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         StartMhcTransitionBurst(hwnd, wParam < 3 ? kWhy[wParam] : "reload");
         return 0;
     }
+
+    case WM_MHC_KICK_FALLBACK:
+        // A Calibration Loader kick on the worker failed (the task disabled or missing: DisplayCAL is the usual
+        // culprit): the remove + re-add kick, as when the kick ran here. Only for the kicks that had one (the periodic
+        // reload, a registry change, a burst's first stage).
+        ReapplyAllMhcProfiles();
+        return 0;
 
     case WM_MHC_REGENERATE_MISSING: {
         // The verify found the ACTIVE profile's .icm gone (Windows / disk cleanup). Regenerate it from the
@@ -2290,10 +2350,9 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                 }
             }
-            if (anyMhcActive) {
-                if (!TriggerCalibrationLoader()) {
-                    ReapplyAllMhcProfiles();
-                }
+            // Off the GUI thread (schtasks.exe takes up to 2 s); a failed kick posts WM_MHC_KICK_FALLBACK.
+            if (anyMhcActive && !TriggerCalibrationLoaderAsync(hwnd, WM_MHC_KICK_FALLBACK, kMhcKickBlind)) {
+                ReapplyAllMhcProfiles();
             }
             return 0;
         }
@@ -2306,7 +2365,7 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // would only make Windows reload other tools' profiles over whatever they just set.
             if (!AnyMhcProfileActive()) return 0;
             std::cout << "[MHC] Registry change → kicking calibration" << std::endl;
-            if (!TriggerCalibrationLoader()) {
+            if (!TriggerCalibrationLoaderAsync(hwnd, WM_MHC_KICK_FALLBACK, kMhcKickRegistry)) {
                 ReapplyAllMhcProfiles();
             }
             return 0;
@@ -2323,8 +2382,12 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                       << "/" << MHC_BURST_STAGES << std::endl;
             // Association layer: fix wrong/missing defaults, then sweep stale
             // DesktopLUT_* entries Windows could re-broker to.
-            VerifyAndRestoreMhcProfiles();
-            SweepStaleMhcAssociations();
+            {
+                MhcStoreSnapshot stores;   // one store snapshot for both (each took its own)
+                const bool haveStores = SnapshotMhcStores(stores);
+                VerifyAndRestoreMhcProfiles(haveStores ? &stores : nullptr);
+                SweepStaleMhcAssociations(haveStores ? &stores : nullptr);
+            }
             // An HDR switch makes the SDR white level desktop gamma's reference again: re-bake before the
             // hardware kick below so the kick loads the re-baked profile.
             RefreshDesktopGammaSdrWhite("transition burst");
@@ -2333,10 +2396,11 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // Hardware layer: unconditional reload. Associations can read
             // correct while the hardware LUT still has the previous mode's
             // curves — undetectable by any query, so always kick.
-            if (!TriggerCalibrationLoader() && stage == 0) {
-                // Fall back to remove+re-add only on the first stage — the
-                // fallback flickers through a fallback profile, and repeating
-                // it three times per transition would be visible.
+            // Off the GUI thread. Fall back to remove+re-add only on the first stage — the
+            // fallback flickers through a fallback profile, and repeating
+            // it three times per transition would be visible.
+            if (!TriggerCalibrationLoaderAsync(hwnd, stage == 0 ? WM_MHC_KICK_FALLBACK : 0, kMhcKickBurst) &&
+                stage == 0) {
                 ReapplyAllMhcProfiles();
             }
             if (++g_mhcBurstStage < MHC_BURST_STAGES) {
@@ -2551,6 +2615,8 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         KillAllGuiTimers(hwnd);
         FaldExemptShutdown();              // the FALD views' window-event hook (it posts WM_FALD_EXEMPT_REFRESH)
         StopIcmRegistryWatcher();          // its thread arms MHC_REGISTRY_KICK_TIMER_ID
+        StopCalibrationLoaderAsync();      // the Calibration Loader worker (its fallback posts are ignored from here)
+        JoinStartupTaskCheck();            // the startup task check's worker (Task Scheduler)
         StopCalibrationIpcServer();        // no new pipe commands; a queued one runs nothing
         AbortLiveEditsForShutdown();       // a live grayscale edit gives scanout back to the user's profile
         StopDwmHookBeacon(hwnd);
@@ -2585,6 +2651,10 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 // ============================================================================
 
 int RunGUI() {
+    const auto startupStart = std::chrono::steady_clock::now();
+    auto msSince = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    };
     // Boost process priority for faster startup and smoother operation
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
 
@@ -2651,13 +2721,34 @@ int RunGUI() {
 
     // The refresh-rate trim each display's rate wants (its DLC DIP read once here), then what Windows tells apps the
     // HDR peak is — both before anything bakes a profile (the variants follow them) and whether or not anything starts.
-    InitRefreshTrim();
-    ReconcileRefreshTrim("startup");
-    ReconcileWindowsToneMap("startup", true);
-    // Auto-start processing if any correction is enabled.
-    if (hasAnyCorrection) {
-        StartProcessing();
+    double refreshTrimMs = 0.0, toneMapMs = 0.0, processingMs = 0.0;
+    {
+        // DesktopLUT's own startup association writes (a trim or tone map variant swap, a GUI-thread start pass): an
+        // association Windows writes to the registry a moment late must not reach the watcher started below as a
+        // third party's (MhcSelfWriteScope, with its grace after this block).
+        MhcSelfWriteScope startupWrites;
+        auto phase = std::chrono::steady_clock::now();
+        InitRefreshTrim();
+        ReconcileRefreshTrim("startup");
+        refreshTrimMs = msSince(phase);
+        phase = std::chrono::steady_clock::now();
+        ReconcileWindowsToneMap("startup", true);
+        toneMapMs = msSince(phase);
+        // Auto-start processing if any correction is enabled.
+        phase = std::chrono::steady_clock::now();
+        if (hasAnyCorrection) {
+            StartProcessing();
+        }
+        processingMs = msSince(phase);
     }
+    // The registry watcher that detects third-party writes to the ICM keys (calibration tools, GPU control panels,
+    // colorcpl) and fires a kick on demand; it also watches the per-display SDR white level (SDR content brightness).
+    // Started after the startup's own profile writes above (the Windows tone map swap, the hook-mode start pass), which
+    // would otherwise wake it into a redundant Calibration Loader run; an overlay thread's start pass, which runs after
+    // this, holds it back itself (MhcSelfWriteScope). A third-party write before this point is covered by the startup
+    // transition burst below (its Calibration Loader kicks) and the 15 s verify. Tied to the hub window's lifetime
+    // (stopped at WM_DESTROY).
+    StartIcmRegistryWatcher(g_gui.hwndMain);
     // Initialise MHC software-fallback state immediately even when no corrections are enabled yet (avoids a 15 s
     // blind window until MHC_VERIFY_TIMER_ID on a foreign-store display).
     RequestMhcFallback();
@@ -2678,6 +2769,10 @@ int RunGUI() {
         // shader-active state — the icon strictly signals "software shader active" and nothing
         // else; arming calibration must not flip it (matches ApplyCalibrationControl).
         UpdateTrayIcon(g_shaderCorrectionsActive.load(std::memory_order_relaxed));
+
+    std::cout << "[Startup] hub " << (int)s_initHubMs << " ms, refresh trim " << (int)refreshTrimMs
+              << " ms, tone map " << (int)toneMapMs << " ms, processing " << (int)processingMs
+              << " ms; message loop after " << (int)msSince(startupStart) << " ms" << std::endl;
 
     // Message loop
     MSG msg = {};

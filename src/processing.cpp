@@ -26,6 +26,7 @@
 #include "fald_core_status.h"   // FaldCoreGovLayersStopped
 #include "actions/notify.h"
 #include <objbase.h>
+#include <chrono>
 #include <iostream>
 #include <map>
 #include <algorithm>
@@ -1275,6 +1276,26 @@ bool AnyMonitorHasCorrections() {
 
 static void StopProcessingImpl();
 
+// The process's first start, timed for one startup log line (StartProcessing): the hook injection and an MHC start
+// pass run on the GUI thread (an overlay thread runs its own pass later).
+namespace {
+struct FirstStartTiming {
+    bool done = false;
+    double injectMs = -1.0;     // < 0: no injection
+    double mhcPassMs = -1.0;    // < 0: not on the GUI thread
+};
+FirstStartTiming s_firstStart;
+double MsSince(std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+}
+// RunMhcStartPass on the GUI thread (try-lock), timed on the first start.
+void GuiThreadMhcStartPass() {
+    const auto t = std::chrono::steady_clock::now();
+    RunMhcStartPass({}, false);
+    if (!s_firstStart.done) s_firstStart.mhcPassMs = MsSince(t);
+}
+}  // namespace
+
 static void StartProcessingImpl() {
     if (g_gui.isRunning) return;
 
@@ -1338,7 +1359,7 @@ static void StartProcessingImpl() {
         }
         if (anyMhc) {
             // Startup hygiene once per process, a verify on every later start (no flicker). GUI thread: try-lock.
-            RunMhcStartPass({}, false);
+            GuiThreadMhcStartPass();
             SetStatus(L"Active (MHC profiles only - nothing else to run)");
         } else {
             SetStatus(L"Configure at least one monitor with LUT or color correction");
@@ -1384,7 +1405,9 @@ static void StartProcessingImpl() {
             std::wcout << L"[DWM Hook] Hook already resident with this staging set — not re-injecting" << std::endl;
             UpdateDwmHookSharedConfig();
         } else if (!dwmMonitors.empty()) {
+            const auto injectStart = std::chrono::steady_clock::now();
             std::wstring err = InjectDwmHook(dwmMonitors, &stagingWarning);
+            if (!s_firstStart.done) s_firstStart.injectMs = MsSince(injectStart);
             // An injection that read every LUT file ends an earlier "could not be read" (the hook holds them now).
             if (err.empty() && stagingWarning.empty()) notify::Resolve(-1, L"hook", L"lut-read");
             if (err.empty() && !stagingWarning.empty()) {
@@ -1452,7 +1475,7 @@ static void StartProcessingImpl() {
 
             // No processing thread here either: the same MHC pass as the LUT-only start, before the whitelist
             // thread (its first desktop-gamma swap installs a variant the orphan scan must not race).
-            RunMhcStartPass({}, false);
+            GuiThreadMhcStartPass();
 
             // Start whitelist thread (analysis-only mode has g_monitors but
             // ProcessingThreadFunc isn't running to start it)
@@ -1472,7 +1495,7 @@ static void StartProcessingImpl() {
             // (it used to remove + re-add every profile on every hook start, and without the maintenance lock).
             // Before the whitelist thread, as the overlay thread does: its first desktop-gamma swap installs a
             // variant the orphan scan must not race.
-            RunMhcStartPass({}, false);
+            GuiThreadMhcStartPass();
 
             // Start whitelist thread (no ProcessingThreadFunc to start it)
             StartGammaWhitelistThread();
@@ -1505,9 +1528,19 @@ void StartProcessing() {
         return;
     }
     if (g_procTransition != ProcTransition::Idle) { RecordNestedIntent(true); return; }
+    const auto startStart = std::chrono::steady_clock::now();
     {
         TransitionScope scope(ProcTransition::Starting);
         StartProcessingImpl();
+    }
+    if (!s_firstStart.done) {
+        s_firstStart.done = true;
+        std::cout << "[Processing] first start " << (int)MsSince(startStart) << " ms (hook inject ";
+        if (s_firstStart.injectMs >= 0.0) std::cout << (int)s_firstStart.injectMs << " ms"; else std::cout << "-";
+        std::cout << ", MHC start pass ";
+        if (s_firstStart.mhcPassMs >= 0.0) std::cout << (int)s_firstStart.mhcPassMs << " ms";
+        else std::cout << "not on the GUI thread";
+        std::cout << ")" << std::endl;
     }
     ReplayPendingIntent();
     RequestMhcFallback();   // the hook came up or did not: a display it stands in for (mhc_fallback.h)

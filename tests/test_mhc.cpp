@@ -2765,3 +2765,93 @@ TEST_CASE("MHC identity stand-in: lumi carries the full-frame luminance, nothing
     for (size_t i = 0; i < s0.size(); i++) sdrDiff += s0[i] != s1[i] && !volatileHeader(i);
     CHECK(sdrDiff == 0);
 }
+
+// ---- Startup MHC pass helpers (mhc.h): the Calibration Loader kick queue, the self-write window, recent associations
+
+TEST_CASE("MhcKickQueue: one kick in flight, later requests fold into one follow-up") {
+    MhcKickQueue q;
+    const HWND w = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1234));
+    CHECK(q.Request({ w, 0, 0 }));             // nothing in flight: the caller starts it
+    CHECK(q.inFlight);
+    CHECK_FALSE(q.Request({ w, 0x500, 2 }));   // in flight: folded
+    CHECK_FALSE(q.Request({ w, 0, 7 }));       // a later request without a fallback keeps the earlier one's
+    CHECK(q.pending);
+
+    MhcKickQueue::Fallback follow;
+    CHECK(q.Finish(follow));                   // the one follow-up
+    CHECK(follow.msg == 0x500);
+    CHECK(follow.wp == 2);
+    CHECK(q.inFlight);
+    CHECK(q.running.msg == 0x500);
+    CHECK_FALSE(q.Finish(follow));             // nothing more: idle
+    CHECK_FALSE(q.inFlight);
+    CHECK(q.running.msg == 0);
+
+    CHECK(q.Request({ w, 0x600, 1 }));         // idle again: a new run, its own fallback
+    CHECK(q.running.msg == 0x600);
+    CHECK_FALSE(q.Finish(follow));
+}
+
+TEST_CASE("MhcKickQueue: the latest request with a fallback wins; a follow-up without one has none") {
+    MhcKickQueue q;
+    MhcKickQueue::Fallback follow;
+    REQUIRE(q.Request({ nullptr, 0x500, 0 }));
+    CHECK_FALSE(q.Request({ nullptr, 0x500, 1 }));
+    CHECK_FALSE(q.Request({ nullptr, 0x501, 2 }));
+    REQUIRE(q.Finish(follow));
+    CHECK(follow.msg == 0x501);
+    CHECK(follow.wp == 2);
+    CHECK_FALSE(q.Request({ nullptr, 0, 0 }));   // in flight (the follow-up): folded, no fallback asked
+    REQUIRE(q.Finish(follow));
+    CHECK(follow.msg == 0);                      // not the previous run's
+    CHECK_FALSE(q.Finish(follow));
+}
+
+TEST_CASE("MhcSelfWriteWindow: nested scopes, then a grace after the last one closes") {
+    MhcSelfWriteWindow w;
+    CHECK_FALSE(w.Suppressed(1000));
+    w.Open();
+    CHECK(w.Suppressed(1000));
+    w.Open();
+    w.Close(1100, 500);                 // an inner scope closing: still open
+    CHECK(w.Suppressed(5000));
+    w.Close(2000, 500);
+    CHECK(w.Suppressed(2000));
+    CHECK(w.Suppressed(2499));
+    CHECK_FALSE(w.Suppressed(2500));    // a write after the grace is someone else's
+    w.Close(3000, 500);                 // an unbalanced close changes nothing
+    CHECK_FALSE(w.Suppressed(2600));
+}
+
+TEST_CASE("MhcSelfWriteScope: suppresses while open and for the grace after") {
+    {
+        MhcSelfWriteScope scope;
+        CHECK(MhcSelfWriteSuppressed());
+    }
+    CHECK(MhcSelfWriteSuppressed());   // within kMhcSelfWriteGraceMs of the close
+}
+
+TEST_CASE("MhcRecentAssociations: fresh only for the same slot, mode and name, within the window") {
+    MhcRecentAssociations log;
+    LUID a{}; a.LowPart = 0x10; a.HighPart = 1;
+    LUID b{}; b.LowPart = 0x11; b.HighPart = 1;
+    log.Record(a, 0, true, L"DesktopLUT_Display1_HDR_x.icm", 10000);
+    CHECK(log.IsFresh(a, 0, true, L"DesktopLUT_Display1_HDR_x.icm", 10000, 5000));
+    CHECK(log.IsFresh(a, 0, true, L"DesktopLUT_Display1_HDR_x.icm", 15000, 5000));
+    CHECK(log.AgeMs(a, 0, true, L"DesktopLUT_Display1_HDR_x.icm", 12500) == 2500);
+    CHECK_FALSE(log.IsFresh(a, 0, true, L"DesktopLUT_Display1_HDR_x.icm", 15001, 5000));   // too old
+    CHECK_FALSE(log.IsFresh(a, 0, false, L"DesktopLUT_Display1_HDR_x.icm", 10000, 5000));  // the SDR list
+    CHECK_FALSE(log.IsFresh(a, 1, true, L"DesktopLUT_Display1_HDR_x.icm", 10000, 5000));   // another source
+    CHECK_FALSE(log.IsFresh(b, 0, true, L"DesktopLUT_Display1_HDR_x.icm", 10000, 5000));   // another adapter
+    CHECK_FALSE(log.IsFresh(a, 0, true, L"DesktopLUT_Display1_HDR_y.icm", 10000, 5000));   // another profile
+    CHECK_FALSE(log.IsFresh(a, 0, true, L"", 10000, 5000));
+    CHECK_FALSE(log.IsFresh(a, 0, true, L"DesktopLUT_Display1_HDR_x.icm", 9000, 5000));    // a clock before it
+
+    // A later association replaces the slot's; removing another name leaves it; removing it forgets it.
+    log.Record(a, 0, true, L"DesktopLUT_Display1_HDR_y.icm", 11000);
+    CHECK_FALSE(log.IsFresh(a, 0, true, L"DesktopLUT_Display1_HDR_x.icm", 11000, 5000));
+    log.Forget(a, 0, true, L"DesktopLUT_Display1_HDR_x.icm");
+    CHECK(log.IsFresh(a, 0, true, L"DesktopLUT_Display1_HDR_y.icm", 11000, 5000));
+    log.Forget(a, 0, true, L"DesktopLUT_Display1_HDR_y.icm");
+    CHECK_FALSE(log.IsFresh(a, 0, true, L"DesktopLUT_Display1_HDR_y.icm", 11000, 5000));
+}
