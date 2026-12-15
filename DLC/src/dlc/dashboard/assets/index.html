@@ -87,15 +87,15 @@
     <div class="rcard rcard-de">
       <h3><span id="de-metric">ΔE</span>
         <span class="card-sub" id="de-source"></span></h3>
-      <div class="de-live2" id="de-live" title="rolling per-patch ΔE for the CURRENT stage — updates every read. Split by whether the patch's target is reachable on this panel: in-gamut is the calibration quality that matters; out-of-gamut ΔE is expected clipping, not a miss.">
+      <div class="de-live2" id="de-live" title="Rolling per-patch ΔE for the current stage, updated on every read. In-gamut reflects calibration accuracy; out-of-gamut reflects panel gamut clipping.">
         <span class="de-live-cap" id="de-live-cap">live</span><span class="de-live-h">avg</span><span class="de-live-h">max</span>
-        <span class="de-row-lab de-core-row" id="de-core-lab" hidden title="the content zone: targets within Rec.709 at or below reference white (~203 nit) — where ~99% of graded content lives. This is the practical verdict.">core</span><b id="de-core-avg" class="de-core-row" hidden>—</b><b id="de-core-max" class="de-core-row" hidden>—</b>
+        <span class="de-row-lab de-core-row" id="de-core-lab" hidden title="Content core: Rec.709 targets at or below 203 nits reference white.">core</span><b id="de-core-avg" class="de-core-row" hidden>—</b><b id="de-core-max" class="de-core-row" hidden>—</b>
         <span class="de-row-lab" id="de-in-lab">in-gamut</span><b id="de-in-avg">—</b><b id="de-in-max">—</b>
         <span class="de-row-lab" id="de-oog-lab">out-gamut</span><b id="de-oog-avg" class="de-oog-val">—</b><b id="de-oog-max" class="de-oog-val">—</b>
         <div class="de-live-foot"><span>last <b id="de-live-last">—</b></span><span class="de-live-n" id="de-live-n"></span></div>
       </div>
       <div class="de-scored-cap">scored · <span id="de-scored-metric">ΔE</span></div>
-      <div class="de-split de-cw" id="de-cw" hidden title="content-weighted: the error content sees (verify signals weighted by where the content distribution's pixels live) and the share of content mass with no verify patch within reach R. Evidence — no gate reads it.">
+      <div class="de-split de-cw" id="de-cw" hidden title="Content-weighted ΔE across typical picture luminance and gamut distribution, plus the uncovered share.">
         <div class="kv"><span id="de-cw-lab">content-weighted</span><b id="de-cw-score">—</b></div>
         <div class="kv"><span>coverage gap</span><b id="de-cw-gap">—</b></div>
         <div class="kv" id="de-cw-raw-row" hidden><span>raw (no black allowance)</span><b id="de-cw-raw">—</b></div>
@@ -158,7 +158,7 @@
       <span class="cm-stage" id="charts-stage">—</span>
       <span class="cm-build" id="charts-build" hidden></span>
       <span class="cm-cont" id="charts-cont" hidden title="chart continuity — faded points are carried from the previous stage and are replaced as each patch is re-measured"></span>
-      <span class="cm-spot" id="charts-spot" hidden title="phase spotlight — what the run is doing right now and the one number that matters for it"></span>
+      <span class="cm-spot" id="charts-spot" hidden title="Current stage summary"></span>
       <label class="cm-toggle" title="Overlay the panel's measured primaries (the current stage's full-drive RGB corners) on the standard target gamut (CIE tile)">
         <input type="checkbox" id="toggle-measured" checked /> measured primaries
       </label>

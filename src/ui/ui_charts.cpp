@@ -1675,16 +1675,16 @@ const char* DlcChartTitle(DlcChart k, bool hdr) {
 const char* DlcChartTip(DlcChart k) {
     switch (k) {
     case DlcChart::Bands:        return "Average error per brightness range. 1 is just visible.";
-    case DlcChart::ToneCurve:    return "What each signal level comes out as, against the target.";
-    case DlcChart::ToneError:    return "How far each grey is from its target brightness.";
-    case DlcChart::GreyTint:     return "The colour cast of each grey. Dashed lines: just visible.";
-    case DlcChart::Colours:      return "Each colour family's brightness and saturation error, by level.";
-    case DlcChart::Worst:        return "The misses you are most likely to see. Panel limits are listed apart.";
-    case DlcChart::Hues:         return "Error per hue. Outside the wheel: too saturated. Bigger dot: more content.";
-    case DlcChart::Stability:    return "How much the panel drifted during the run.";
-    case DlcChart::BuildDelta:   return "Error per brightness range, first pass against last.";
-    case DlcChart::Cie:          return "Where each colour landed. Green: under 1 just-noticeable difference.";
-    case DlcChart::Distribution: return "How much of the content is under each error. 1 is just visible.";
+    case DlcChart::ToneCurve:    return "Measured luminance vs. target across the grey ramp.";
+    case DlcChart::ToneError:    return "Luminance error (%) across the grey ramp.";
+    case DlcChart::GreyTint:     return "Colour cast of each grey step. Dashed lines: 1.0 (just visible).";
+    case DlcChart::Colours:      return "Brightness and saturation error per hue family across luminance.";
+    case DlcChart::Worst:        return "Highest-impact colour misses, weighted by content. Panel limits listed separately.";
+    case DlcChart::Hues:         return "Error per hue sector. Outside ring: oversaturated. Larger dot: more content.";
+    case DlcChart::Stability:    return "Per-channel luminance drift during the run.";
+    case DlcChart::BuildDelta:   return "Average error per luminance band, first stage vs. last.";
+    case DlcChart::Cie:          return "Measured vs. target chromaticity. Green: under 1.0 JNCD.";
+    case DlcChart::Distribution: return "Share of content below each error level (1.0 is just visible).";
     case DlcChart::Convergence:  return "Error at each build step. Squares: scored passes.";
     default:                     return "";
     }

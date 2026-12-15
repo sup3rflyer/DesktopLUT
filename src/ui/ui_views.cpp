@@ -1223,8 +1223,8 @@ void DrawMeasured(const Snapshot& snap, const DisplayRow& r, bool showHdr, ViewS
     }
     if (r.dlcMatch.name.empty()) {
         MeasuredRow("DLC", r.dlcMatch.ambiguous ? "AMBIGUOUS" : "NOT MATCHED", pal::InkFaint, Font::Label,
-                    r.dlcMatch.ambiguous ? "More than one DLC display fits this one."
-                                         : "No DLC display has this hardware id or runs what it runs.");
+                    r.dlcMatch.ambiguous ? "More than one entry in calibration_profile.yaml matches this display."
+                                         : "No entry in calibration_profile.yaml matches this display.");
         return;
     }
     const char* by = r.dlcMatch.by == dlc::MatchBy::HardwareId ? "Matched by hardware id."
@@ -1571,7 +1571,7 @@ void SettingsTwinRouting(const Snapshot& snap);   // ENGINE's last rows (below)
 
 void SettingsGeneral() {
     RowCtx row = BeginRow("THEME");
-    RowTip(row, "Dark: Instrument. Gray: softer greys. Light: Windows 98 colours.");
+    RowTip(row, "Dark, Gray, or Light (classic Windows) theme.");
     RowPlace(row);
     static const char* const kThemes[] = { "DARK", "GRAY", "LIGHT" };
     const int theme = Segmented("##set_theme", kThemes, 3, (int)CurrentTheme(), 64);
@@ -1592,7 +1592,7 @@ void SettingsGeneral() {
     EndRow(row);
 
     row = BeginRow("START MINIMIZED");
-    RowTip(row, "Start in the tray, no window.");
+    RowTip(row, "Start minimized to the system tray.");
     RowPlace(row);
     if (OnOff("##set_min", g_startMinimized.load(), &v)) Post([v]() { act::SetStartMinimized(v); });
     EndRow(row);
@@ -1601,10 +1601,9 @@ void SettingsGeneral() {
 void SettingsEngine(const Snapshot& snap, ViewState& vs) {
     bool v = false;
     RowCtx row = BeginRow("DWM HOOK");
-    RowTip(row, "3D LUT and tone mapping inside DWM: no overlay window.\n"
-                "While it runs, DWM composes every app, fullscreen games too:\n"
-                "no independent flip, VRR may be lost.\n"
-                "Off: the overlay applies them.");
+    RowTip(row, "Applies 3D LUT and tone mapping inside DWM without an overlay window.\n"
+                "DWM composes every window while active (including fullscreen games), so\n"
+                "independent flip and VRR may be disabled. Turn off to use overlay mode.");
     RowPlace(row);
     if (OnOff("##set_hook", snap.hookMode, &v)) Post([v]() { act::SetDwmHookMode(v); });
     // This Windows' compositor is newer than anything the hook was verified against: it still runs (drawn without
@@ -1617,8 +1616,8 @@ void SettingsEngine(const Snapshot& snap, ViewState& vs) {
     EndRow(row);
 
     row = BeginRow("INTERPOLATION");
-    RowTip(row, snap.hookMode ? "The DWM hook always interpolates tetrahedrally.\nTrilinear is an overlay-mode option."
-                              : "3D LUT interpolation of the overlay.");
+    RowTip(row, snap.hookMode ? "DWM hook mode always uses tetrahedral interpolation.\nTrilinear is available in overlay mode."
+                              : "3D LUT interpolation method used by the overlay.");
     RowPlace(row);
     static const char* const kInterp[] = { "TRILINEAR", "TETRAHEDRAL" };
     ImGui::BeginDisabled(snap.hookMode);   // fixed in hook mode: show what the hook does
@@ -1638,8 +1637,8 @@ void SettingsEngine(const Snapshot& snap, ViewState& vs) {
 
     auto listText = [](const std::wstring& raw) { return raw.empty() ? std::string("\xE2\x80\x94") : Utf8(raw); };
     row = BeginRow("PASSTHROUGH");
-    RowTip(row, "Overlay mode: hide the overlay while a whitelisted app runs (keeps G-Sync).\n"
-                "No effect on the DWM hook: for VRR there, turn DWM HOOK off.");
+    RowTip(row, "Overlay mode: hides the overlay while a whitelisted app is active (keeps VRR/G-Sync).\n"
+                "Does not apply to DWM hook mode; turn DWM HOOK off to restore VRR.");
     if (RowButtons(row, "set_vrr", { "WHITELIST" }) == 0) OpenWhitelist(vs, 2);
     RowPlace(row);
     if (OnOff("##set_vrr_on", g_vrrWhitelistEnabled.load(), &v)) Post([v]() { act::SetVrrWhitelistEnabled(v); });
@@ -1811,10 +1810,9 @@ void SettingsCalibration(const Snapshot& snap) {
     }
 
     row = BeginRow("DLC FOLDER");
-    RowTip(row, "Where DLC keeps its profile, runs and results.\n"
-                "Not set: found by itself next to DesktopLUT or one or two folders up, in a repository clone\n"
-                "beside it, or in %USERPROFILE%\\DesktopLUT\\DLC; else where it was last found.\n"
-                "CLEAR goes back to that and forgets the last one.");
+    RowTip(row, "Folder containing DLC's calibration_profile.yaml, runs, and results.\n"
+                "When unset, DesktopLUT searches next to the exe, parent folders, adjacent repo clones,\n"
+                "and %USERPROFILE%\\DesktopLUT\\DLC. CLEAR resets to automatic detection.");
     const int b = RowButtons(row, "set_dlc", { "BROWSE", "CLEAR" });
     if (b == 0) {
         BrowseDlcFolder();
@@ -1852,7 +1850,7 @@ void SettingsCalibration(const Snapshot& snap) {
 
 void SettingsDiagnostics() {
     RowCtx row = BeginRow("CONSOLE LOG");
-    RowTip(row, "A console window with the log.");
+    RowTip(row, "Open a diagnostic console window.");
     RowPlace(row);
     bool v = false;
     if (OnOff("##set_console", g_consoleEnabled.load(), &v)) Post([v]() { act::SetConsoleLog(v); });
@@ -1867,7 +1865,7 @@ void SettingsAbout(ViewState& vs) {
     RowText(row, "GPL-3.0");
     EndRow(row);
     row = BeginRow("UNINSTALL");
-    RowTip(row, "Takes back what DesktopLUT changed outside its folder, then exits.\nShows the list first.");
+    RowTip(row, "Reverts system-wide changes (MHC profiles, logon task, temp files) and exits.\nShows a preview before removing anything.");
     RowPlace(row);
     if (Button("##set_uninstall", "REMOVE EVERYTHING\xE2\x80\xA6", 170)) {
         UninstallView* u = &vs.uninstall;
@@ -2073,7 +2071,7 @@ void DrawEventsPage(const Snapshot& snap, ViewState& vs) {
         const int what = Segmented("##log_what", kWhat, 2, lv.allOutput ? 1 : 0, 92);
         if (what >= 0) lv.allOutput = what == 1;
         if (ImGui::IsMouseHoveringRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()) && ImGui::IsWindowHovered())
-            ImGui::SetTooltip("All output: the diagnostic log too (what the console shows).");
+            ImGui::SetTooltip("Include diagnostic log output alongside events.");
         next();
         static const char* const kSev[] = { "ALL", "WARNINGS" };
         const int sev = Segmented("##log_sev", kSev, 2, lv.warningsOnly ? 1 : 0, 72);
