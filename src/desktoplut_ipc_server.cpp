@@ -908,6 +908,29 @@ void HandleQueryMonitors(const JsonValue& /*p*/, JsonValue& result) {
             }
             if (lf.haveOutputTechnology)
                 e.set("link_connector", JStr(DisplayOutputTechnologyName(lf.outputTechnology)));
+            // The refresh rate the display is driven at now (the target mode's vSyncFreq: what DLC's refresh probe
+            // reads), so a run can record it and refuse a verification made at another rate (oled-plan O-F10).
+            UINT32 rn = 0, rd = 0;
+            if (QueryDisplayRefreshRate(di, rn, rd) && rn > 0 && rd > 0) {
+                e.set("refresh_hz", JNum((double)rn / (double)rd));
+                JsonValue rr = JObj();
+                rr.set("numerator", JNum((double)rn));
+                rr.set("denominator", JNum((double)rd));
+                e.set("refresh_rational", rr);
+            }
+            // What the panel itself declares (EDID CTA-861.3 HDR static metadata; absent = not declared): unlike DXGI
+            // below, never masked by an installed profile. The max / frame-average ratio is the cheapest tell of a
+            // panel that dims large bright areas (OLED ABL) — DLC proposes a panel class from it (oled-plan F-B).
+            std::vector<BYTE> edid;
+            EdidHdrLuminance el;
+            if (!di.devicePath.empty() && ReadEDIDForDisplay(di, edid) &&
+                ParseEDIDHdrLuminance(edid.data(), edid.size(), el)) {
+                JsonValue lum = JObj();
+                lum.set("max_nits", JNum(el.maxNits));
+                lum.set("max_frame_average_nits", el.maxFrameAvgNits > 0.0f ? JNum(el.maxFrameAvgNits) : JsonValue());
+                lum.set("min_nits", el.minNits > 0.0f ? JNum(el.minNits) : JsonValue());
+                e.set("edid_luminance", lum);
+            }
         }
 
         // Live color space via a fresh DXGI query (the same check the capture
@@ -926,6 +949,13 @@ void HandleQueryMonitors(const JsonValue& /*p*/, JsonValue& result) {
                 e.set("hdr_active", JBool(cm.mode == DisplayColorMode::HDR));
                 e.set("color_space", JStr(DisplayColorModeName(cm.mode)));
                 e.set("color_mode_source", JStr(cm.source));
+                // What Windows tells apps now. An associated HDR MHC profile overrides the EDID here (its MHC2 tag is
+                // the peak, its lumi the full-frame value; the Windows tone map's bypass reports 10000 for both).
+                JsonValue dl = JObj();
+                dl.set("max_nits", JNum(desc.MaxLuminance));
+                dl.set("max_full_frame_nits", JNum(desc.MaxFullFrameLuminance));
+                dl.set("min_nits", JNum(desc.MinLuminance));
+                e.set("dxgi_luminance", dl);
             }
         }
 

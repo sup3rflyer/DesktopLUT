@@ -1295,3 +1295,27 @@ def test_install_mhc_reads_the_software_fallback(tmp_path, monkeypatch, fallback
         assert fallback["state"] in codes[code].detail
     else:
         assert result.metrics["applied_by"] == "dwm_hook" and codes[code].severity == "medium"
+
+
+_PANEL_HINT_KEYS = ("refresh_hz", "refresh_rational", "edid_luminance", "dxgi_luminance")
+
+
+def test_query_monitors_carries_refresh_and_luminance_hints():
+    """oled-plan F-B / F13: query_monitors reports the driven refresh rate, the EDID's declared HDR
+    luminance (the panel's own word, never masked by our profile) and what DXGI reports now. The spec
+    names each field, the C++ handler sets each one, the mock serves the same shape."""
+    spec = _spec_methods()["windows.query_monitors"]["result"]["monitors"]
+    for key in _PANEL_HINT_KEYS:
+        assert key in spec, f"spec no longer describes {key}"
+    body = _cpp_function_body(_cpp_text(), "void HandleQueryMonitors(")
+    for key in _PANEL_HINT_KEYS:
+        assert f'e.set("{key}"' in body, f"HandleQueryMonitors never sets {key}"
+    for key in ("max_nits", "max_frame_average_nits", "min_nits", "max_full_frame_nits"):
+        assert f'"{key}"' in body
+    mons = CalibrationController.mock().client.call("windows.query_monitors", {}).result["monitors"]
+    hdr, sdr = mons[0], mons[1]
+    assert hdr["refresh_hz"] == pytest.approx(hdr["refresh_rational"]["numerator"]
+                                              / hdr["refresh_rational"]["denominator"])
+    assert set(hdr["edid_luminance"]) == {"max_nits", "max_frame_average_nits", "min_nits"}
+    assert set(hdr["dxgi_luminance"]) == {"max_nits", "max_full_frame_nits", "min_nits"}
+    assert "edid_luminance" not in sdr      # no CTA-861.3 block on an SDR-only panel: absent, not zero

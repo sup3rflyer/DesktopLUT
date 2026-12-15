@@ -507,6 +507,10 @@ class MockDesktopLutServer:
                 "link_color_encoding": "RGB",
                 "link_connector": "DISPLAYPORT_EXTERNAL",
                 "link_format_source": "displayconfig2",
+                # C++ 2026-12-15 (oled-plan F-B): the driven refresh rate + what the EDID declares.
+                "refresh_hz": 60.0,
+                "refresh_rational": {"numerator": 60, "denominator": 1},
+                "edid_luminance": {"max_nits": 1600.0, "max_frame_average_nits": 1000.0, "min_nits": 0.005},
             },
             {
                 "index": 1,
@@ -524,6 +528,9 @@ class MockDesktopLutServer:
                 "link_color_encoding": "RGB",
                 "link_connector": "HDMI",
                 "link_format_source": "displayconfig2",
+                "refresh_hz": 143.998,
+                "refresh_rational": {"numerator": 143998, "denominator": 1000},
+                # An SDR-only panel: no CTA-861.3 HDR static metadata block, so no edid_luminance.
             },
         ]
         for m in monitors:
@@ -534,6 +541,13 @@ class MockDesktopLutServer:
             # advancedColorEnabled && !HDR); color_mode_source names the query that decided.
             m["color_space"] = "HDR" if active else ("ACM_SDR" if acm else "SDR")
             m["color_mode_source"] = "dxgi" if active else "displayconfig2"
+            # What DXGI reports now (an installed HDR MHC profile would override the EDID; none in the mock).
+            edid = m.get("edid_luminance") or {}
+            m["dxgi_luminance"] = {
+                "max_nits": float(edid.get("max_nits") or 270.0),
+                "max_full_frame_nits": float(edid.get("max_frame_average_nits") or 270.0),
+                "min_nits": float(edid.get("min_nits") or 0.5),
+            }
         return {"available": True, "simulated": True, "count": len(monitors), "monitors": monitors}
 
     def handle_set_hdr(self, params: dict[str, Any]) -> DesktopLutResponse:

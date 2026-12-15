@@ -754,7 +754,17 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
                     "keyed by — a storage id, NOT the monitor index; -1 = unidentified, attached by index and not "
                     "persisted), edid_id:string + identity_name:string (the stored identity; absent when it is "
                     "empty) — settings_slot/edid_id/identity_name ABSENT on builds before 2026-09-14 (ini "
-                    "[Monitor<N>])}"
+                    "[Monitor<N>]), "
+                    "refresh_hz:number + refresh_rational:{numerator,denominator} (the target mode's vSyncFreq "
+                    "the display is driven at now; ABSENT when the query fails), "
+                    "edid_luminance:{max_nits, max_frame_average_nits|null, min_nits|null} (the EDID CTA-861.3 "
+                    "HDR static metadata the PANEL declares — never masked by an installed profile; ABSENT when "
+                    "the EDID has no such block, e.g. SDR-only panels; a max / frame-average ratio well above 1 "
+                    "is the cheapest tell of a panel that dims large bright areas, OLED ABL), "
+                    "dxgi_luminance:{max_nits, max_full_frame_nits, min_nits} (what Windows tells apps NOW: an "
+                    "associated HDR MHC profile replaces the EDID values — MHC2 max = peak, lumi = full frame — "
+                    "and the Windows tone map's bypass reports 10000 for both; read edid_luminance for the panel) "
+                    "— refresh_*/edid_luminance/dxgi_luminance ABSENT on builds before 2026-12-15}"
                 ),
             },
             mutates_state=False,
