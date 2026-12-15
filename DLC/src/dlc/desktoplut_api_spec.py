@@ -300,8 +300,11 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
             "Exit calibration mode, optionally restoring the calibration snapshot. The captures are "
             "dropped on EVERY exit (restore or not), so an exit(restore_snapshot=true) with no "
             "session behind it restores nothing and says restored:false — builds before the "
-            "snapshot store kept a stale slot and could restore a PREVIOUS run's pre-run setup.",
-            {"restore_snapshot": ApiParamSpec("boolean", required=False, description="Restore the snapshot captured by calibration.enter.")},
+            "snapshot store kept a stale slot and could restore a PREVIOUS run's pre-run setup. "
+            "Strict parameters (2026-12-15): any key but restore_snapshot, or a non-boolean "
+            "restore_snapshot, is an error and changes nothing (a misspelt `restore` used to exit "
+            "without restoring and drop the captures). Older builds ignore unknown keys.",
+            {"restore_snapshot": ApiParamSpec("boolean", required=False, description="Restore the snapshot captured by calibration.enter. The only parameter: any other key is refused.")},
             {"active": "boolean false",
              "restored": "boolean: true when at least one captured display was put back",
              "restored_monitors": (

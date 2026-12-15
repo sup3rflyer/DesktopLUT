@@ -1146,13 +1146,25 @@ void DoEnterNeutral(const JsonValue& p, JsonValue& result, std::string& error) {
     result.set("snapshot_retained", JBool(snapshotRetained));
 }
 
-void DoExitCalibration(const JsonValue& p, JsonValue& result, std::string& /*error*/) {
+void DoExitCalibration(const JsonValue& p, JsonValue& result, std::string& error) {
+    // Refuse a request it cannot read BEFORE anything changes: every exit drops the session's
+    // captures, so a misspelt key (`restore` for `restore_snapshot`) or a non-boolean value would
+    // otherwise exit without restoring and lose the user's pre-run setup for good.
+    const std::string unknownKey = ipc_json::FirstUnknownKey(p, {"restore_snapshot"});
+    if (!unknownKey.empty()) {
+        error = "calibration.exit: unknown parameter '" + unknownKey +
+                "' (the only parameter is restore_snapshot); nothing was changed";
+        return;
+    }
+    const JsonValue* rv = p.find("restore_snapshot");
+    if (rv && rv->type != JsonValue::Bool) {
+        error = "calibration.exit: restore_snapshot must be true or false; nothing was changed";
+        return;
+    }
+    const bool restore = rv && rv->b;
     // Tear down any grayscale live preview left engaged (client died mid-edit) so
     // the panel doesn't stay stuck in preview with PERM_GS stripped.
     CleanupActiveGsLive();
-    bool restore = false;
-    const JsonValue* rv = p.find("restore_snapshot");
-    if (rv && rv->type == JsonValue::Bool) restore = rv->b;
     bool restored = false;
     JsonValue restoredMonitors = JArr();
     JsonValue unrestored = JArr();

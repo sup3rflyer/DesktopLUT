@@ -18,6 +18,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -87,6 +89,21 @@ inline JsonValue JNum(double v) { JsonValue j; j.type = JsonValue::Num; j.num = 
 inline JsonValue JStr(const std::string& v) { JsonValue j; j.type = JsonValue::Str; j.str = v; return j; }
 inline JsonValue JObj() { JsonValue j; j.type = JsonValue::Obj; return j; }
 inline JsonValue JArr() { JsonValue j; j.type = JsonValue::Arr; return j; }
+
+// The first key of `params` that `allowed` does not list, or "" when every key is known (a
+// non-object has no keys). For handlers where a misspelt optional key would silently change what
+// happens: calibration.exit read `restore` (for `restore_snapshot`) as "do not restore" and then
+// dropped the session's captures, losing the user's pre-run setup.
+inline std::string FirstUnknownKey(const JsonValue& params, std::initializer_list<const char*> allowed) {
+    if (params.type != JsonValue::Obj) return std::string();
+    for (const auto& kv : params.members) {
+        bool known = false;
+        for (const char* a : allowed)
+            if (kv.first == a) { known = true; break; }
+        if (!known) return kv.first.empty() ? std::string("(empty key)") : kv.first;
+    }
+    return std::string();
+}
 
 inline void AppendUtf8(std::string& out, unsigned cp) {
     if (cp <= 0x7F) {

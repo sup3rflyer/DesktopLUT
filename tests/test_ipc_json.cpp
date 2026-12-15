@@ -147,3 +147,22 @@ TEST_CASE("IPC JSON: rejects control chars, embedded NUL, bad surrogates, and in
     CHECK_FALSE(v.tryGetInt("big", out));
     CHECK_FALSE(v.tryGetInt("missing", out));
 }
+
+TEST_CASE("IPC JSON: FirstUnknownKey names a key the handler does not read") {
+    // calibration.exit reads only restore_snapshot; a misspelt `restore` used to be ignored,
+    // the exit did not restore, and the session's captures were dropped anyway.
+    JsonValue v;
+    REQUIRE(Parses(R"({"restore_snapshot":true})", &v));
+    CHECK(FirstUnknownKey(v, {"restore_snapshot"}).empty());
+    REQUIRE(Parses(R"({})", &v));
+    CHECK(FirstUnknownKey(v, {"restore_snapshot"}).empty());
+    REQUIRE(Parses(R"({"restore":true})", &v));
+    CHECK(FirstUnknownKey(v, {"restore_snapshot"}) == "restore");
+    REQUIRE(Parses(R"({"restore_snapshot":true,"Restore_Snapshot":false})", &v));
+    CHECK(FirstUnknownKey(v, {"restore_snapshot"}) == "Restore_Snapshot");   // case-sensitive, like find()
+    REQUIRE(Parses(R"({"":1})", &v));
+    CHECK(FirstUnknownKey(v, {"restore_snapshot"}) == "(empty key)");
+    REQUIRE(Parses(R"([1,2])", &v));
+    CHECK(FirstUnknownKey(v, {"restore_snapshot"}).empty());                 // not an object: no keys
+    CHECK(FirstUnknownKey(JsonValue(), {"restore_snapshot"}).empty());       // absent params
+}

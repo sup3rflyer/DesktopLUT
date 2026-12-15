@@ -838,9 +838,20 @@ class MockDesktopLutServer:
             entered["identity_profile"] = ""
             return self.ok(entered)
         if method == "calibration.exit":
-            # C++ DoExitCalibration runs CleanupActiveGsLive() unconditionally first — an
-            # orphaned live-edit preview (client died between begin and commit) is reverted to
-            # its pre-begin correction so it can't leak past the run (fable Phase 7a fidelity).
+            # C++ DoExitCalibration refuses a key it does not read (or a non-boolean
+            # restore_snapshot) BEFORE anything changes: every exit drops the captures, so a
+            # misspelt `restore` used to exit unrestored and lose the user's pre-run setup.
+            unknown = [k for k in params if k != "restore_snapshot"]
+            if unknown:
+                return DesktopLutResponse(
+                    ok=False, error=f"calibration.exit: unknown parameter '{unknown[0] or '(empty key)'}' "
+                                    "(the only parameter is restore_snapshot); nothing was changed")
+            if "restore_snapshot" in params and not isinstance(params["restore_snapshot"], bool):
+                return DesktopLutResponse(
+                    ok=False, error="calibration.exit: restore_snapshot must be true or false; nothing was changed")
+            # Then CleanupActiveGsLive() runs unconditionally — an orphaned live-edit preview
+            # (client died between begin and commit) is reverted to its pre-begin correction so
+            # it can't leak past the run (fable Phase 7a fidelity).
             self._cleanup_active_gs_live()
             restore = bool(params.get("restore_snapshot", False))
             restored_monitors: list[dict[str, Any]] = []

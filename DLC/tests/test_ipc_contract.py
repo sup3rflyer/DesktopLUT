@@ -1205,3 +1205,39 @@ def test_phase3b3b_contract_extensions_and_guards(tmp_path):
     resp = transport._request_blocking(DesktopLutCommand("state.get", {"monitor": 0}))
     assert resp.ok is True and resp.result == {"pong": True}
     assert fake_pipe.written == DesktopLutCommand("state.get", {"monitor": 0}).encode()
+
+
+def test_calibration_exit_refuses_a_misspelt_key_and_keeps_the_session(tmp_path):
+    """2026-12-14 (post-calibration note 5): an exit sent with `restore` instead of
+    `restore_snapshot` answered restored:false AND dropped the captures, so the user's pre-run
+    setup was gone. Server and mock now refuse any key but restore_snapshot (and a non-boolean
+    value) before anything changes; the session is still there for a correct exit."""
+    ctrl = CalibrationController.mock()
+    user_cube = _write_3d_cube(tmp_path / "user.cube")
+    ctrl.set_3dlut(0, "SDR", str(user_cube))
+    ctrl.enter_neutral(0, "SDR", "C:/dlc/sRGB.icm")
+    for bad in ({"restore": True}, {"restore_snapshot": "yes"}, {"restore_snapshot": 1},
+                {"restore_snapshot": True, "monitor": 0}):
+        with pytest.raises(DesktopLutApiError) as exc:
+            ctrl.call("calibration.exit", bad)
+        assert "nothing was changed" in str(exc.value)
+        status = ctrl.calibration_status()
+        assert status["active"] is True and [c["monitor"] for c in status["captures"]] == [0]
+    out = ctrl.exit_calibration(restore_snapshot=True)
+    assert out["restored"] is True
+    assert ctrl.state()["runtime"]["0:SDR"]["cube_path"] == str(user_cube)
+    assert ctrl.call("calibration.exit", {})["restored"] is False     # no params is still valid
+
+
+def test_cpp_calibration_exit_validates_params_before_it_changes_anything():
+    """Static pin on the C++ half: DoExitCalibration checks the keys and the value type and
+    returns an error BEFORE CleanupActiveGsLive / the restore / dropping the captures."""
+    body = _cpp_handler_bodies().get("calibration.exit")
+    assert body is not None, "DoExitCalibration body not found"
+    check = body.find('FirstUnknownKey(p, {"restore_snapshot"})')
+    type_check = body.find("rv->type != JsonValue::Bool")
+    first_change = min(i for i in (body.find("CleanupActiveGsLive()"), body.find("g_calib.snapshots"))
+                       if i != -1)
+    assert check != -1 and type_check != -1, "DoExitCalibration no longer refuses unknown keys"
+    assert check < first_change and type_check < first_change
+    assert body[check:first_change].count("return;") >= 2
