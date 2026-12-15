@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -2522,8 +2523,36 @@ def test_probe_match_fullscreen_and_settle(tmp_path: Path):
     cc = calib._probe_match_commands()["ccxxmake_argv"]
     assert cc[cc.index("-P") + 1] == "0.5,0.5,8"            # centered, scaled large ⇒ fullscreen
     assert cc.index("-P") < cc.index("-t")                  # before the trailing -t/-I/out args
-    assert "ping" in cc[cc.index("-C") + 1]                 # per-patch settle hook
+    settle = cc[cc.index("-C") + 1]
+    assert settle == "ping -n 3 -w 1000 127.0.0.1 >nul 2>&1 & rem"   # 3 echoes ~ 2 s; Argyll's args go to rem
     assert cc[-1].endswith(".ccmx")                         # output still last
+    # The rendered (copy-paste) command keeps the settle as ONE quoted argument, so its & and >
+    # reach ccxxmake's system() call instead of the shell the operator pastes into.
+    assert f'-C "{settle}"' in calib._probe_match_commands()["ccxxmake"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the settle command is a cmd.exe line")
+def test_probe_match_settle_command_survives_argylls_appended_arguments():
+    """ccxxmake appends six arguments (R G B as 0-255 and 0-1) to the -C command and runs it
+    through system(). The command must sleep and exit 0 with them appended; the 2026-12-14
+    command handed them to ping, which failed at once and slept for nothing on every patch."""
+    import subprocess
+    import time
+    from dlc.calibrate import _ccxxmake_settle_command
+
+    appended = " 255 0 0 1.000000 0.000000 0.000000"
+    quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+             "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    cmd = _ccxxmake_settle_command(1)                        # 2 echoes: about 1 s
+    assert cmd.startswith("ping -n 2 ") and cmd.endswith("& rem")
+    t0 = time.monotonic()
+    done = subprocess.run(f'cmd.exe /c "{cmd}{appended}"', timeout=30, **quiet)
+    elapsed = time.monotonic() - t0
+    assert done.returncode == 0
+    assert elapsed >= 0.5                                    # it really waited (a failed ping returns in ms)
+    # The old command, for the record: ping rejects "255" and exits 1 without waiting.
+    old = subprocess.run(f'cmd.exe /c "ping -n 2 -w 1000 127.0.0.1 >nul 2>&1{appended}"', timeout=30, **quiet)
+    assert old.returncode != 0
 
 
 def test_build_correction_pauses_at_probe_match(tmp_path: Path):
@@ -2880,17 +2909,85 @@ def test_default_launch_ccxxmake_opens_new_console(tmp_path: Path, monkeypatch):
     class _FakeProc:
         pid = 4321
 
-    def _fake_popen(argv, cwd=None, creationflags=0):
-        captured.update(argv=argv, cwd=cwd, flags=creationflags)
+    def _fake_popen(argv, cwd=None, creationflags=0, **kw):
+        captured.update(argv=argv, cwd=cwd, flags=creationflags, kw=kw)
+        return _FakeProc()
+
+    import subprocess
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    cmds = calib._probe_match_commands()
+    info = calib._default_launch_ccxxmake(cmds)
+    if os.name != "nt":
+        assert info["launched"] is False and "Windows" in info["error"]
+        return
+    assert info["launched"] is True and info["pid"] == 4321 and info["via"] == "conhost"
+    # conhost.exe named explicitly (the classic console: no Windows Terminal hand-off), running
+    # cmd /k on a wrapper file, so the window and any error stay after ccxxmake exits.
+    argv = captured["argv"]
+    assert argv[0].lower().endswith("conhost.exe") and argv[1].lower().endswith("cmd.exe")
+    assert argv[2] == "/k" and argv[3] == info["wrapper"]
+    wrapper = Path(info["wrapper"]).read_text(encoding="utf-8")
+    assert cmds["ccxxmake"] in wrapper and wrapper.rstrip().endswith("pause >nul")
+    assert Path(info["wrapper"]).parent == calib.ctx.root / "probe_match"
+    # Its own process group, outside the parent's job, and none of the parent's (piped) handles.
+    flags = captured["flags"]
+    assert flags & subprocess.CREATE_NEW_CONSOLE and flags & subprocess.CREATE_NEW_PROCESS_GROUP
+    assert flags & subprocess.CREATE_BREAKAWAY_FROM_JOB
+    assert captured["kw"]["stdin"] == subprocess.DEVNULL and captured["kw"]["stdout"] == subprocess.DEVNULL
+    assert captured["kw"]["close_fds"] is True
+
+
+@pytest.mark.skipif(os.name != "nt", reason="console launch is Windows-only")
+def test_default_launch_ccxxmake_falls_back_to_the_shell_when_the_job_forbids_breakaway(tmp_path: Path, monkeypatch):
+    """A parent job that forbids breakaway refuses the detached start with access denied. The
+    wrapper is then opened through the shell (explorer.exe), which starts it outside the job."""
+    calib = _make(tmp_path, "bc_launch_denied")
+    calls = []
+
+    class _FakeProc:
+        pid = 99
+
+    def _fake_popen(argv, cwd=None, creationflags=0, **kw):
+        calls.append((list(argv), creationflags))
+        if len(calls) == 1:
+            raise PermissionError(13, "Access is denied")
         return _FakeProc()
 
     import subprocess
     monkeypatch.setattr(subprocess, "Popen", _fake_popen)
     info = calib._default_launch_ccxxmake(calib._probe_match_commands())
-    assert info["launched"] is True and info["pid"] == 4321
-    assert captured["argv"][0].endswith("ccxxmake.exe") and captured["argv"][-1].endswith(".ccmx")
-    if hasattr(subprocess, "CREATE_NEW_CONSOLE"):                  # a NEW console so the operator can interact
-        assert captured["flags"] == subprocess.CREATE_NEW_CONSOLE
+    assert info["launched"] is True and info["via"] == "shell" and info["pid"] is None
+    assert info["error"] is None and info["wrapper"] in info["note"]
+    assert calls[1][0][0].lower().endswith("explorer.exe") and calls[1][0][1] == info["wrapper"]
+    assert calls[1][1] == 0                                   # no breakaway flag on the shell start
+
+
+@pytest.mark.skipif(os.name != "nt", reason="console launch is Windows-only")
+def test_default_launch_ccxxmake_reports_a_failed_launch_with_the_manual_fallback(tmp_path: Path, monkeypatch):
+    """Nothing could be started: launched is False and the seam tells the operator what to run."""
+    def _fake_popen(argv, cwd=None, creationflags=0, **kw):
+        raise PermissionError(13, "Access is denied")
+
+    import subprocess
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    calib = _make(tmp_path, "bc_launch_fail", probe_launcher=None, adjudicator=MappingAdjudicator({}))
+    with pytest.raises(AdjudicationRequired) as exc:
+        calib.run("build-correction")
+    digest = exc.value.request.digest
+    assert digest["launched"] is False
+    lead = digest["checklist"][0]
+    assert "Couldn't auto-open" in lead and digest["launch"]["wrapper"] in lead and digest["ccxxmake"] in lead
+
+    # A different failure (the executable is missing) is not retried through the shell.
+    calls = []
+
+    def _missing(argv, cwd=None, creationflags=0, **kw):
+        calls.append(argv)
+        raise FileNotFoundError(2, "The system cannot find the file specified")
+
+    monkeypatch.setattr(subprocess, "Popen", _missing)
+    info = _make(tmp_path, "bc_launch_missing")._default_launch_ccxxmake(calib._probe_match_commands())
+    assert info["launched"] is False and "FileNotFoundError" in info["error"] and len(calls) == 1
 
 
 # ---------------------------------------------------------------------------

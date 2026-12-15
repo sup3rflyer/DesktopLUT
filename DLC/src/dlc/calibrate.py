@@ -3880,9 +3880,7 @@ class Calibration:
         if pm.settle_seconds and pm.settle_seconds > 0:
             # ccxxmake runs -C each time a colour is SET (before measuring); use it as a
             # per-patch settle. ping is the reliable Windows sleep (n pings ≈ n-1 s).
-            pings = max(2, int(round(pm.settle_seconds)) + 1)
-            # -w 1000 holds the delay even if loopback pings fail; >nul 2>&1 keeps the console clean.
-            cc += ["-C", f"ping -n {pings} -w 1000 127.0.0.1 >nul 2>&1"]
+            cc += ["-C", _ccxxmake_settle_command(pm.settle_seconds)]
         cc += ["-t", pm.display_tech]
         if pm.kind == "ccss":
             cc.append("-S")
@@ -3945,11 +3943,15 @@ class Calibration:
             cmds = self._probe_match_commands()
             launch = self._probe_launcher(cmds)
             opened = bool(launch.get("launched"))
+            wrapper = launch.get("wrapper")
             lead = ("A measurement window has opened on this display — the core already cleared "
                     "DesktopLUT to native and started Argyll ccxxmake. You type nothing."
+                    + (f" {launch['note']}." if launch.get("note") else "")
                     if opened else
                     f"Couldn't auto-open the measurement window ({launch.get('error', 'unknown')}). "
-                    f"Fallback — run this once from the DLC dir: {cmds['ccxxmake']}")
+                    + (f"Fallback — double-click {wrapper}, or run this once from the DLC dir: "
+                       if wrapper else "Fallback — run this once from the DLC dir: ")
+                    + f"{cmds['ccxxmake']}")
             checklist = [
                 lead,
                 "Place the ColorChecker Studio spectrometer on its calibration tile; calibrate when the window prompts.",
@@ -3985,17 +3987,15 @@ class Calibration:
         by hand. ``ccxxmake`` outlives this (paused) orchestrator and writes the ``.ccmx``; the
         operator then resumes and the core ingests it. Best-effort: a spawn failure is surfaced
         in the digest (the rendered command is the fallback) rather than crashing the build."""
-        import subprocess
         argv = [str(a) for a in cmds["ccxxmake_argv"]]
         root = Path(self.profile.source_path).parent if self.profile.source_path else Path.cwd()
-        try:
-            flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-            proc = subprocess.Popen(argv, cwd=str(root), creationflags=flags)
-            self.ctx.log(f"launched ccxxmake (pid {proc.pid}) in a new console; cwd={root}")
-            return {"launched": True, "pid": proc.pid, "new_console": bool(flags), "cwd": str(root)}
-        except Exception as exc:  # noqa: BLE001 - surfaced; the rendered command is the fallback
-            self.ctx.log(f"could not launch ccxxmake ({type(exc).__name__}: {exc}); see digest fallback")
-            return {"launched": False, "error": f"{type(exc).__name__}: {exc}"}
+        info = launch_detached_console(argv, cwd=root, wrapper_dir=self.ctx.root / "probe_match",
+                                       title="DLC probe match (ccxxmake)")
+        if info.get("launched"):
+            self.ctx.log(f"launched ccxxmake via {info.get('via')} (pid {info.get('pid')}); cwd={root}")
+        else:
+            self.ctx.log(f"could not launch ccxxmake ({info.get('error')}); see digest fallback")
+        return info
 
     def stage_clear_native(self) -> StageOutcome:
         """Clear DesktopLUT's corrections on this monitor so the correction is built against the
@@ -13398,6 +13398,102 @@ def _render_cmd(argv: Sequence[Any]) -> str:
     """Render an argv list as a copy-pasteable command line (Windows quoting)."""
     import subprocess
     return subprocess.list2cmdline([str(a) for a in argv])
+
+
+def _ccxxmake_settle_command(settle_seconds: float) -> str:
+    """The ``ccxxmake -C`` per-patch settle command: a ``ping`` sleep of about ``settle_seconds``.
+
+    Argyll runs the ``-C`` string through ``system()`` each time it sets a colour and appends six
+    arguments to it (the patch's R G B as 0-255 and as 0-1). ``ping`` took those as its own
+    parameters, failed at once ("Bad parameter 255") and slept for nothing: every patch was read
+    with no settle. The trailing ``& rem`` hands Argyll's arguments to a comment instead, so the
+    ping runs for its full time and the command exits 0.
+
+    ``ping -n N`` waits about N-1 s between its echoes; ``-w 1000`` holds that time even when the
+    loopback echo fails; ``>nul 2>&1`` keeps the measurement console clean."""
+    pings = max(2, int(round(float(settle_seconds))) + 1)
+    return f"ping -n {pings} -w 1000 127.0.0.1 >nul 2>&1 & rem"
+
+
+def _console_wrapper_text(argv: Sequence[Any], *, cwd: Path, title: str) -> str:
+    """A ``.cmd`` file that runs ``argv`` from ``cwd`` and then waits for a key, so the tool's
+    last lines (an error included) stay on screen. ``%`` is doubled: inside a batch file a lone
+    ``%`` starts a variable reference."""
+    line = _render_cmd(argv).replace("%", "%%")
+    return ("@echo off\r\n"
+            f"title {title}\r\n"
+            f'cd /d "{cwd}"\r\n'
+            f"{line}\r\n"
+            "echo.\r\n"
+            "echo Finished with exit code %ERRORLEVEL%. Tell your assistant, then close this window.\r\n"
+            "pause >nul\r\n")
+
+
+def launch_detached_console(argv: Sequence[Any], *, cwd: Path, wrapper_dir: Path, title: str) -> dict[str, Any]:
+    """Start an interactive console tool in its own window, one that outlives this process.
+
+    The orchestrator pauses (exits) right after it starts the tool, usually from an assistant's
+    command runner: stdin/stdout are pipes, and the runner may hold the process tree in a job
+    object. Two things used to kill the window (2026-12-14):
+
+    * with Windows Terminal as the default terminal, ``CREATE_NEW_CONSOLE`` hands the new console
+      to it over a pipe; the hand-off failed with ``0x800700e8`` when the parent's pipes closed;
+    * the runner's job object ended the child when the orchestrator exited.
+
+    So the tool runs from a small ``.cmd`` wrapper (it also keeps an error on screen), hosted by
+    ``conhost.exe`` named explicitly (the classic console window, no hand-off), with no inherited
+    handles, in its own process group and outside the parent's job. A job that forbids leaving
+    refuses that start with access denied; the wrapper is then opened through the shell
+    (``explorer.exe <file>``), which starts it from the desktop's own process. When neither
+    works the result says so and names the wrapper file to double-click.
+
+    Returns ``{"launched", "via", "pid", "wrapper", "command", "cwd"[, "error", "note"]}``."""
+    import subprocess
+    cwd = Path(cwd)
+    command = _render_cmd(argv)
+    info: dict[str, Any] = {"launched": False, "via": None, "pid": None, "wrapper": None,
+                            "command": command, "cwd": str(cwd)}
+    if os.name != "nt":
+        info["error"] = "an interactive console window can only be opened on Windows"
+        return info
+    try:
+        wrapper_dir.mkdir(parents=True, exist_ok=True)
+        wrapper = wrapper_dir / "run_ccxxmake.cmd"
+        wrapper.write_text(_console_wrapper_text(argv, cwd=cwd, title=title), encoding="utf-8", newline="")
+        info["wrapper"] = str(wrapper)
+    except OSError as exc:
+        info["error"] = f"could not write the launch file: {type(exc).__name__}: {exc}"
+        return info
+    sysroot = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+    conhost = str(sysroot / "System32" / "conhost.exe")
+    cmd_exe = str(sysroot / "System32" / "cmd.exe")
+    new_console = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+    new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+    quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+             "close_fds": True}
+    try:
+        proc = subprocess.Popen([conhost, cmd_exe, "/k", str(wrapper)], cwd=str(cwd),
+                                creationflags=new_console | new_group | breakaway, **quiet)
+        info.update(launched=True, via="conhost", pid=proc.pid)
+        return info
+    except OSError as exc:
+        denied = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) == 5
+        info["error"] = f"{type(exc).__name__}: {exc}"
+        if not denied:
+            return info
+    # Access denied: this process sits in a job it may not leave. The shell starts the wrapper
+    # from its own process instead (explorer.exe returns at once; it reports nothing back).
+    try:
+        subprocess.Popen([str(sysroot / "explorer.exe"), str(wrapper)], cwd=str(cwd), **quiet)
+        info.update(launched=True, via="shell", pid=None, error=None,
+                    note="started through the Windows shell; if no window appeared, double-click "
+                         + str(wrapper))
+        return info
+    except OSError as exc:
+        info["error"] = (f"{info['error']}; the shell start failed too ({type(exc).__name__}: {exc}). "
+                         f"Double-click {wrapper}")
+        return info
 
 
 @dataclass(frozen=True)
