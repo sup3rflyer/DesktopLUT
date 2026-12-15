@@ -109,6 +109,7 @@ from . import calibration_profile as cp
 from . import checkin
 from . import refine_convergence
 from .characterize import CharacterizeConfig, run_characterization
+from .characterize import config_for_panel as characterize_config_for_panel
 from .controller import CalibrationController, normalize_mode
 from .desktoplut_client import DesktopLutApiError, contract_version_mismatch
 from .correction_store import MODE_RECORDED, CorrectionRecord, CorrectionStore
@@ -135,6 +136,7 @@ from .metrics import (delta_e2000, metrics_scored_payload, percentile, practical
 from .mhc import SRGB_PRIMARIES, parse_ti3, white_xyz
 from . import hook_routing
 from . import neutral_audit
+from . import panel_emission
 from . import stack_registry
 from . import thermal_align
 from . import verify_holdout
@@ -598,7 +600,10 @@ class Calibration:
         # 3D-LUT twin is OptimizeConfig.top_hold. False => the legacy shared-ceiling behaviour.
         self.mhc_top_hold = bool(mhc_top_hold)
         self.optimize_config = optimize_config or OptimizeConfig()
-        self.characterize_config = characterize_config
+        # An emissive panel's thermal phase is observed at the content's own level (no heat injected,
+        # a short bound); every other panel's config is passed through untouched (None stays None).
+        self.characterize_config = characterize_config_for_panel(
+            characterize_config, panel_emission.thermal_policy(panel_emission.panel_class(self.display)))
         self.run_date = run_date or date.today()
         self.force = force
         self.dummy_icc = dummy_icc
@@ -774,6 +779,15 @@ class Calibration:
         # silently re-interpreted). The viewing precondition IS the preheat machinery, so --preheat never
         # contradicts it; and a viewing verify keeps a patch file's designed (load-balanced) order.
         if self._thermal_state() == "viewing":
+            # The viewing model is one panel's fit. On a panel whose heat is of another kind (an
+            # emissive one, a global backlight) it is wrong in kind, and nothing fits a law per
+            # display yet: refused, not approximated.
+            refusal = panel_emission.viewing_law_refusal(
+                panel_emission.panel_class(self.display), fitted_for_display=False,
+                basis="a fit of the PA32UCXR (a local-dimming backlight)")
+            if refusal:
+                raise ValueError(f"--thermal-state viewing is not available for {self.display.name}: "
+                                 f"{refusal}. Use --thermal-state verify.")
             if self.calib.get("preheat") == "never":
                 raise ValueError("--thermal-state viewing needs the preheat machinery (its viewing-load "
                                  "precondition); --preheat never contradicts it")
@@ -2100,7 +2114,26 @@ class Calibration:
             kw["dark_min_reads"] = self.dark_min_reads
         if self.dark_floor_max_nits is not None:
             kw["dark_floor_max_nits"] = self.dark_floor_max_nits
+        kw.update(self._panel_thermal_overrides())
         return MeasureLoopConfig(**kw)
+
+    def _panel_thermal_overrides(self) -> dict[str, Any]:
+        """What the panel's light source changes in the measure loop (dlc.panel_emission). Empty
+        for a local-dimming or unstated panel without a stated power limiter: the config is then
+        exactly what it was. An emissive panel is never soaked above its content (no heat
+        injection, scale 1.0, its own patches as the soak picture) and its neutral reference is
+        watched in luminance as well as balance; a backlit panel with a stated limiter gets the
+        luminance watch only."""
+        policy = panel_emission.thermal_policy(panel_emission.panel_class(self.display))
+        out: dict[str, Any] = {}
+        if not policy.allow_soak:
+            out["preheat_allow_soak"] = False
+            out["preheat_k_start"] = policy.k_start
+        if policy.soak_own_content:
+            out["soak_own_content"] = True
+        if policy.drift_luminance is not None:
+            out["drift_luminance_threshold"] = policy.drift_luminance
+        return out
 
     def _preheat_policy(self) -> Optional[str]:
         """The run's explicit thermal preheat policy (``--preheat``; persisted in the run record),
@@ -2409,14 +2442,37 @@ class Calibration:
         # and escalates to more averaged reads only where the DIP's measured noise model says
         # this luminance needs SNR — never a fixed count, never a silent cap.
         self.liveness.set_stall_after(self._liveness_threshold(dip))
-        return run_measure_loop(
-            patches=patches, transfer=transfer, measure=self.measure, config=cfg,
-            ti3_path=meas_dir / ti3_name, ndjson_path=meas_dir / ndjson_name,
-            runlog=self.runlog, liveness=self.liveness, dip=dip,
-            checkin_interval_s=self._checkin_interval_s, checkin_window=self._checkin_window,
-            patch_min_reads=self._file_min_reads(patches) if role == "verify" else None,
-            **self._plausibility_context(role, dip),
-        )
+        try:
+            return run_measure_loop(
+                patches=patches, transfer=transfer, measure=self.measure, config=cfg,
+                ti3_path=meas_dir / ti3_name, ndjson_path=meas_dir / ndjson_name,
+                runlog=self.runlog, liveness=self.liveness, dip=dip,
+                checkin_interval_s=self._checkin_interval_s, checkin_window=self._checkin_window,
+                patch_min_reads=self._file_min_reads(patches) if role == "verify" else None,
+                **self._plausibility_context(role, dip),
+            )
+        finally:
+            # What follows a measurement set is compute (a fit, a cube build, an install) with the
+            # set's last patch still on screen.
+            self._park_idle(f"measure:{role} done")
+
+    # The live CLI's park callable (``why`` -> record or None), set after construction. None (tests,
+    # injected measure seams): nothing is parked.
+    idle_park: Optional[Callable[[str], Optional[dict[str, Any]]]] = None
+
+    def _park_idle(self, why: str) -> Optional[dict[str, Any]]:
+        """Take the last patch off an EMISSIVE panel while the run computes instead of reads (a
+        held patch is wear and retention there; the display's idle-park policy says what to show,
+        and ``hold`` still means hold). A backlit panel keeps its last patch as it always has: its
+        picture is its thermal state, and a park would change what the next stage starts from.
+        Never raises: a failed park is logged by the callable and must not break a stage."""
+        park = self.idle_park
+        if park is None or not panel_emission.panel_class(self.display).is_emissive:
+            return None
+        try:
+            return park(why)
+        except Exception:  # noqa: BLE001 - parking is a courtesy to the panel, never a gate
+            return None
 
     def _file_min_reads(self, patches: Sequence[tuple[int, int, int]]) -> Optional[list[int]]:
         """A verify-only ``--verify-patches-file``'s per-patch read requests aligned to ``patches`` (by
@@ -2681,6 +2737,15 @@ class Calibration:
             # The optimizer's per-iteration compute (model + cube build) precedes this batch;
             # reset the stall clock so that bounded compute is never mistaken for a stall.
             self.liveness.progress("build-install-3dlut")
+            try:
+                _probe_batch(sig, out, total)
+            finally:
+                # The optimizer computes on this batch next (model + cube): an emissive panel does
+                # not sit on the batch's last patch meanwhile.
+                self._park_idle("probe batch done")
+            return out
+
+        def _probe_batch(sig: np.ndarray, out: np.ndarray, total: int) -> None:
             for i, s in enumerate(sig):
                 rgb = tuple(int(round(c * max_cv)) for c in s)
                 patch = MeasurePatch(label=f"probe{i:04d}", rgb=rgb,  # type: ignore[arg-type]
@@ -2729,7 +2794,6 @@ class Calibration:
                 # better part of an hour, and the between-iterations check-in alone left it
                 # digest-dark. Tick the §12 clock per read (cheap early-return until due).
                 self._maybe_timed_checkin("build-install-3dlut")
-            return out
 
         return probe
 
@@ -14971,6 +15035,8 @@ def main(argv: Optional[list[str]] = None) -> int:  # pragma: no cover - live wi
                                                            oog_solve=args.oog_solve))
         # The probe flows' extras (dlc.peak_window / dlc.refresh_probe read them with getattr): the spec file, and
         # the read-only DisplayConfig reader (the refresh probe also switches modes through it, after its seams).
+        # Park during in-process compute (an emissive panel only; Calibration._park_idle decides).
+        calib.idle_park = _park
         if args.probe_spec is not None:
             calib.probe_spec = json.loads(Path(args.probe_spec).read_text(encoding="utf-8"))
         # Every flow records the display's refresh rate at preflight (read-only DisplayConfig); the probe flows also

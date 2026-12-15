@@ -108,6 +108,25 @@ def patch_size_for_area(area_pct: float, monitor_rect: Optional[Rect] = None) ->
     return max(1, min(100, int(round(100.0 * side / min(w, h)))))
 
 
+def daemon_defaults(panel: Optional[str], patch_size: Optional[int], idle_level: Optional[str],
+                    monitor_rect: Optional[Rect] = None) -> tuple[int, str]:
+    """The daemon's ``(patch_size, idle_level)`` when the command line leaves them out, by the
+    panel's light source (``--panel``). An emissive panel idles on black and is measured in the
+    10 % window (a full field is dimmed by its power limiter and a mid-grey idle is wear); anything
+    else, and no ``--panel`` at all, keeps full field and the mid-grey idle. A value given on the
+    command line always wins."""
+    emissive = str(panel or "").strip().lower() == "emissive"
+    if patch_size is None:
+        if emissive:
+            from .panel_emission import EMISSIVE_WINDOW_AREA_PCT
+            patch_size = patch_size_for_area(EMISSIVE_WINDOW_AREA_PCT, monitor_rect)
+        else:
+            patch_size = 100
+    if idle_level is None:
+        idle_level = "black" if emissive else "mid"
+    return int(patch_size), str(idle_level)
+
+
 def window_reply(patch_size: int, monitor_rect: Optional[Rect] = None) -> str:
     """The ``window`` command's reply line: ``window <patch_size_pct> <area_pct>``."""
     return f"window {int(patch_size)} {window_area_pct(patch_size, monitor_rect):.4f}"
@@ -354,14 +373,18 @@ def main(argv=None) -> int:  # pragma: no cover - live wiring
     ap.add_argument("--bit-depth", type=int, default=8, dest="bit_depth")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=28930)
-    ap.add_argument("--patch-size", type=int, default=100, dest="patch_size",
+    ap.add_argument("--panel", choices=("backlit", "emissive"), default=None,
+                    help="The panel's light source. It sets the defaults of --patch-size and "
+                         "--idle-level: emissive (OLED) = the 10%% window and a black idle; backlit "
+                         "or not given = full field and a mid-grey idle.")
+    ap.add_argument("--patch-size", type=int, default=None, dest="patch_size",
                     help="Patch window as a LINEAR %% of the monitor's short side (default 100 = full "
-                         "field). 42 ≈ 10%% of a 16:9 screen's AREA — the window an OLED/ABL panel "
-                         "needs (a full-field patch is dimmed by its power limiter). Reported to the "
-                         "run via the 'window' command.")
-    ap.add_argument("--idle-level", choices=("mid", "black"), default="mid", dest="idle_level",
+                         "field; with --panel emissive the 10%% window). 42 ≈ 10%% of a 16:9 "
+                         "screen's AREA — the window an OLED/ABL panel needs (a full-field patch is "
+                         "dimmed by its power limiter). Reported to the run via the 'window' command.")
+    ap.add_argument("--idle-level", choices=("mid", "black"), default=None, dest="idle_level",
                     help="Boot patch shown before the first run connects: mid (default, 50%% grey) "
-                         "or black (burn-in-safe idle for an OLED).")
+                         "or black (burn-in-safe idle for an OLED; the default with --panel emissive).")
     ap.add_argument("--monitor", type=int, default=None,
                     help="DLC target monitor index; auto-fullscreen lands the window on this "
                          "panel (rect resolved over the DesktopLUT pipe). Use for a non-primary target.")
@@ -381,10 +404,11 @@ def main(argv=None) -> int:  # pragma: no cover - live wiring
         rect = _parse_rect_arg(a.monitor_rect)
     elif a.monitor is not None:
         rect = _rect_for_monitor(a.monitor)
+    patch_size, idle_level = daemon_defaults(a.panel, a.patch_size, a.idle_level, rect)
     serve(dogegen_path=a.dogegen, mode=a.mode, bit_depth=a.bit_depth,
-          host=a.host, port=a.port, patch_size=a.patch_size,
+          host=a.host, port=a.port, patch_size=patch_size,
           monitor_rect=rect, auto_fullscreen=a.auto_fullscreen,
-          resolve=a.resolve, resolve_port=a.resolve_port, idle_level=a.idle_level)
+          resolve=a.resolve, resolve_port=a.resolve_port, idle_level=idle_level)
     return 0
 
 

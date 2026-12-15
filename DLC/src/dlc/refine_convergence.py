@@ -174,6 +174,14 @@ def panel_floor_from_thermal(thermal_align: Optional[Mapping[str, Any]]) -> Pane
         dxy = track.get("tail_span_x")
         if dxy is None:
             dxy = track.get("span_x")
+        # The wander is the larger of the two axes when the track carries y's settled span (a
+        # panel that wanders along y has that floor, not x's; older records carry x only).
+        try:
+            tail_y = track.get("tail_span_y")
+            if tail_y is not None and (dxy is None or float(tail_y) > float(dxy)):
+                dxy = tail_y
+        except (TypeError, ValueError):
+            pass
         lum = track.get("luminance_nits")
         drel = 0.0
         if isinstance(lum, Sequence) and len(lum) >= 2 and lum[0] and lum[-1]:

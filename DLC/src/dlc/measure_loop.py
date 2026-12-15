@@ -257,6 +257,10 @@ class MeasureLoopConfig:
     # Heat injection allowed at all (False: an emissive panel — its light falls as it heats, wear
     # accrues, and a soak is torture, not preparation; dlc.panel_emission decides).
     preheat_allow_soak: bool = True
+    # What the soak shows: a neutral stand-in of each patch's brightest channel (False: the backlit
+    # rule, see _run_soak) or the run's own patches (True: an emissive panel, where the stand-in
+    # would light subpixels the run never lights).
+    soak_own_content: bool = False
     # Thermal STATE (``--thermal-state viewing``; dlc.viewing_thermal). None = the soak parks the panel at
     # this set's own band (today's behaviour, bit-for-bit). Set: the preheat becomes a VIEWING-LOAD
     # precondition (a dim neutral stand-in at the viewing block load, no k>1 overshoot, converged only
@@ -267,6 +271,10 @@ class MeasureLoopConfig:
     # Interleaved drift reference (appended re-measure) ----------------------
     neutral_interval: int = 8           # measurement patches between neutral re-reads (DIP may override)
     drift_threshold: float = 0.004      # channel-balance Δ vs the warm reference (DIP may override)
+    # The neutral reference's LUMINANCE move (a fraction of its warm light) that also counts as
+    # drift. None = balance only (every backlit panel so far). The balance is peak-normalised and
+    # blind to a panel that dims as a whole: an emissive panel's heat, limiter and static dimming.
+    drift_luminance_threshold: Optional[float] = None
     adaptive_neutral_min: int = 4       # tightest interval after repeated drift exits the envelope
     drift_density_window: int = 5       # recent neutral checkpoints considered for dense-drift gating
     drift_density_limit: int = 4        # repeats in that window => LLM review (continued, not aborted)
@@ -2048,6 +2056,12 @@ class _Loop:
                         stabilized_xyz=prev,
                         current_xyz=reading.xyz,
                         delta_threshold=cfg.settle_threshold,
+                        # With a luminance watch the panel is settled only once its LIGHT holds
+                        # too (half the drift trip, as the balance gate sits under the balance
+                        # trip): a reference founded on light that is still falling would trip at
+                        # the first checkpoint.
+                        luminance_threshold=(cfg.drift_luminance_threshold / 2.0
+                                             if cfg.drift_luminance_threshold else None),
                     )
                     if not ev.repeat:
                         consecutive += 1
@@ -2145,7 +2159,8 @@ class _Loop:
         from .thermal import ThermalController, ThermalConfig  # lazy: keep the module import light
 
         self._live_phase = phase
-        content = [(m, m, m) for p in self.patches for m in (max(p.rgb),)]
+        from .panel_emission import soak_content
+        content = soak_content([p.rgb for p in self.patches], own_content=self.cfg.soak_own_content)
         if not content:
             return None
         max_cv = self.transfer.max_cv
@@ -2760,6 +2775,9 @@ class _Loop:
             "direction": direction,
             "channel_deltas": {ch: round(signed[ch], 6) for ch in CHANNELS},
         }
+        if getattr(ev, "luminance_delta", None) is not None:
+            sample["luminance_delta"] = round(ev.luminance_delta, 6)
+            sample["luminance_trip"] = bool(ev.luminance_trip)
         self.drift_checkpoints.append(sample)
         self.drift_regime = self._classify_drift_regime()
         sample["regime"] = self.drift_regime
@@ -2847,14 +2865,17 @@ class _Loop:
             stabilized_xyz=self.reference_xyz,
             current_xyz=reading.xyz,
             delta_threshold=self.cfg.drift_threshold,
+            luminance_threshold=self.cfg.drift_luminance_threshold,
         )
         # A trip back to a state the panel already occupied and LEFT this stage is panel state, not
         # drift (dlc.reference_states): re-measuring the pending patches would land in whichever
         # state the panel happens to be in, so it is evidence for the LLM, not an episode. The
-        # test runs BEFORE this read joins the catalogue (a read cannot match itself).
+        # test runs BEFORE this read joins the catalogue (a read cannot match itself). The states
+        # are channel BALANCES: a reference whose light moved is not excused by a balance it has
+        # shown before.
         states = self.reference_states
         recurrence = (states.recurrence(reading.xyz, stimulus=warmup_patch.rgb)
-                      if (states is not None and ev.repeat) else None)
+                      if (states is not None and ev.repeat and not ev.luminance_trip) else None)
         impact = None
         if ev.repeat:
             impact = reference_shift_impact(self.reference_xyz, reading.xyz, white=self._impact_white(),
@@ -2905,6 +2926,9 @@ class _Loop:
             "disposition": "drift_ref",
             "note": "drift_checkpoint",
         }
+        if ev.luminance_delta is not None:    # only with a luminance watch: the row is otherwise as it was
+            record["drift"]["luminance_delta"] = round(ev.luminance_delta, 6)
+            record["drift"]["luminance_trip"] = ev.luminance_trip
         self.ndjson.emit(record)
         # Mirror onto the spine: the interleaved neutral re-read is the CLEANEST white-drift
         # signal (a fixed neutral re-measured over time), so it belongs on the dashboard's
@@ -2938,9 +2962,7 @@ class _Loop:
                 if rec is not None and not rec.taken_cold:
                     rec.taken_cold = True
                     self.appended_queue.append(rec.patch)
-            self._emit_event(
-                "WARN",
-                "drift_episode",
+            episode: dict[str, Any] = dict(
                 max_delta=ev.max_channel_delta,
                 coldest=ev.coldest_channel,
                 flagged=len(cold),
@@ -2948,6 +2970,12 @@ class _Loop:
                 recent_repeats=drift_sample["recent_repeats"],
                 repeat_density=drift_sample["repeat_density"],
             )
+            if ev.luminance_trip:
+                # The reference's LIGHT moved (the balance may not have): said in the episode so the
+                # reader does not look for a channel that is not there.
+                episode["luminance_delta"] = round(ev.luminance_delta, 6)
+                episode["luminance_threshold"] = self.cfg.drift_luminance_threshold
+            self._emit_event("WARN", "drift_episode", **episode)
             pending.clear()
             if not final:
                 # Re-warm so the rest of the pass measures warm (soak-then-resettle on a

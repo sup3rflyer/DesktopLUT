@@ -59,9 +59,18 @@ class DriftEvaluation:
     max_channel_delta: float
     repeat: bool
     reason: str
+    # The luminance watch, when one was asked for (``luminance_threshold``): the reading's light
+    # against the stabilized one (ratio - 1), and whether THAT moved past the threshold. A channel
+    # balance is blind to it: a panel that dims as a whole keeps its balance.
+    luminance_delta: float | None = None
+    luminance_trip: bool = False
 
     def as_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        if self.luminance_delta is None:      # no watch asked for: the record is as it always was
+            payload.pop("luminance_delta")
+            payload.pop("luminance_trip")
+        return payload
 
 
 def clamp_8bit(value: int) -> int:
@@ -122,24 +131,39 @@ def evaluate_drift(
     stabilized_xyz: tuple[float, float, float],
     current_xyz: tuple[float, float, float],
     delta_threshold: float,
+    luminance_threshold: float | None = None,
 ) -> DriftEvaluation:
+    """Has the neutral reference moved? ``repeat`` when its channel balance moved by more than
+    ``delta_threshold`` or, with ``luminance_threshold`` (a fraction), when its light did. The
+    balance is peak-normalised, so it cannot see a panel that dims or brightens as a whole (an
+    emissive panel's heat, power limiter and static dimming all do exactly that); ``None`` keeps
+    the balance-only watch."""
     stabilized = normalized_channels(stabilized_xyz)
     current = normalized_channels(current_xyz)
     channel_deltas = {channel: abs(current[channel] - stabilized[channel]) for channel in CHANNELS}
     max_delta = max(channel_deltas.values())
-    repeat = max_delta > delta_threshold
+    balance_trip = max_delta > delta_threshold
+    luminance_delta: float | None = None
+    luminance_trip = False
+    if luminance_threshold is not None and stabilized_xyz[1] > 0:
+        luminance_delta = current_xyz[1] / stabilized_xyz[1] - 1.0
+        luminance_trip = abs(luminance_delta) > luminance_threshold
     coldest = min(CHANNELS, key=lambda channel: current[channel])
     reason = (
         f"max channel delta {max_delta:.6f} exceeds threshold {delta_threshold:.6f}"
-        if repeat
+        if balance_trip
         else f"max channel delta {max_delta:.6f} is within threshold {delta_threshold:.6f}"
     )
+    if luminance_trip:
+        reason += (f"; luminance moved {luminance_delta:+.4f}, beyond {luminance_threshold:.4f}")
     return DriftEvaluation(
         coldest_channel=coldest,
         channel_deltas=channel_deltas,
         max_channel_delta=max_delta,
-        repeat=repeat,
+        repeat=balance_trip or luminance_trip,
         reason=reason,
+        luminance_delta=luminance_delta,
+        luminance_trip=luminance_trip,
     )
 
 

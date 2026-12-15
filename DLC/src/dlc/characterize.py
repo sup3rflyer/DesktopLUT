@@ -44,7 +44,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
@@ -107,6 +107,7 @@ class CharacterizeConfig:
     thermal_window_blocks: int = 5           # sliding window for the net/gross convergence judgement
     thermal_max_blocks: int = 240            # block observation bound; exceeding it FLAGS (never a cap)
     thermal_k_start: float = 1.6             # SOAK luminance scale while warm-in is still measured
+    thermal_allow_soak: bool = True          # False: observe the warm-in at the content's own level, inject no heat
     warmup_stable_de_per_min: float = 0.15   # (legacy) windowed creep below this ⇒ thermally stable
     warmup_window_reads: int = 8             # (legacy) sliding window for the creep rate
     warmup_stable_windows: int = 3           # (legacy) consecutive in-tolerance windows ⇒ stable
@@ -123,6 +124,25 @@ class CharacterizeConfig:
     # -- framing ----------------------------------------------------------
     read_tolerance_de: float = 0.2      # the calibration read tolerance the floor / interval are framed around
     abnormal_white_sigma_de: float = 0.5  # white σ above this ⇒ FLAG (meter/correction trouble)
+
+
+# The thermal phase of a panel that may not be soaked is an observation, and light on such a panel
+# is wear: it watches this many blocks at most (about a quarter of an hour of reads) and reports
+# what it saw. A backlit panel keeps the long bound, which only ever flags.
+NO_SOAK_THERMAL_MAX_BLOCKS = 24
+
+
+def config_for_panel(cfg: Optional[CharacterizeConfig], policy: Any) -> Optional[CharacterizeConfig]:
+    """``cfg`` as the panel's light source allows it (``policy``: a
+    :class:`dlc.panel_emission.ThermalPolicy`). A panel that may be soaked gets ``cfg`` back
+    untouched (``None`` stays ``None``: the defaults). One that may not (an emissive panel) has its
+    thermal phase held at the content's own level: no heat injection, scale 1.0, a short
+    observation."""
+    if policy.allow_soak:
+        return cfg
+    base = cfg if cfg is not None else CharacterizeConfig()
+    return replace(base, thermal_allow_soak=False, thermal_k_start=float(policy.k_start),
+                   thermal_max_blocks=min(base.thermal_max_blocks, NO_SOAK_THERMAL_MAX_BLOCKS))
 
 
 @dataclass
@@ -439,6 +459,7 @@ class _Characterizer:
             max_blocks=cfg.thermal_max_blocks,
             k_start=cfg.thermal_k_start,
             drift_floor=cfg.warmup_settle_threshold,
+            allow_soak=cfg.thermal_allow_soak,
         )
         ctrl = ThermalController(
             measure=self.measure, transfer=self.transfer, content=content, ref_nits=ref_nits,

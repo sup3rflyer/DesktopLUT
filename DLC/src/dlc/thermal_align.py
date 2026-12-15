@@ -167,18 +167,27 @@ def track_stats(track: Track) -> dict[str, Any]:
     repeatability, not a hard-wired tolerance."""
     xs = [_xy(xyz)[0] for _, _, xyz in track.rows]
     ys = [_xy(xyz)[1] for _, _, xyz in track.rows]
+
     # Read noise from SECOND differences (a linear trend cancels; a slow monotone drift must
     # not masquerade as noise): σ ≈ 1.4826·MAD(Δ²x)/√6 for i.i.d. noise. Falls back to first
     # differences (/√2) on a 2-point track.
-    if len(xs) >= 3:
-        d2 = [abs(xs[i + 1] - 2.0 * xs[i] + xs[i - 1]) for i in range(1, len(xs) - 1)]
-        noise_x = 1.4826 * statistics.median(d2) / math.sqrt(6.0)
-    else:
-        diffs = [abs(xs[i] - xs[i - 1]) for i in range(1, len(xs))]
-        noise_x = 1.4826 * statistics.median(diffs) / math.sqrt(2.0) if diffs else 0.0
+    def read_noise(vs: Sequence[float]) -> float:
+        if len(vs) >= 3:
+            d2 = [abs(vs[i + 1] - 2.0 * vs[i] + vs[i - 1]) for i in range(1, len(vs) - 1)]
+            return 1.4826 * statistics.median(d2) / math.sqrt(6.0)
+        diffs = [abs(vs[i] - vs[i - 1]) for i in range(1, len(vs))]
+        return 1.4826 * statistics.median(diffs) / math.sqrt(2.0) if diffs else 0.0
+
+    noise_x = read_noise(xs)
     n = len(xs)
     tail = xs[-min(5, n):]
+    tail_y = ys[-min(5, n):]
     return {
+        # The y axis in full, beside x: a panel whose balance moves along y (another cold channel,
+        # another light source) is judged on the axis it moves on.
+        "drift_y": round(ys[-1] - ys[0], 5),
+        "noise_y": round(read_noise(ys), 6),
+        "tail_span_y": round(max(tail_y) - min(tail_y), 5),
         "reference_rgb": list(track.rgb), "n": n,
         "minutes": round((track.t1 - track.t0) / 60.0, 2),
         "start_xy": [round(xs[0], 5), round(ys[0], 5)],
@@ -362,7 +371,12 @@ def evaluate(ndjson_path: Path | str, ti3_path: Path | str, primaries: dict[str,
         return out
     stats = track_stats(track)
     threshold = max(float(min_span_x), float(noise_mult) * float(stats["noise_x"]))
-    significant = stats["span_x"] > threshold
+    # The same rule on y, against y's own read noise: the reference moved when EITHER axis left
+    # its band (the track was judged on x alone, the axis one panel's drift lives on).
+    threshold_y = max(float(min_span_x), float(noise_mult) * float(stats["noise_y"]))
+    moved_x = stats["span_x"] > threshold
+    moved_y = stats["span_y"] > threshold_y
+    significant = moved_x or moved_y
     options: dict[str, Any] = {}
     text = original_ti3_text(ti3_path)
     for name, target in track.targets().items():
@@ -377,11 +391,15 @@ def evaluate(ndjson_path: Path | str, ti3_path: Path | str, primaries: dict[str,
                          "reads": len(corr), "rows_matched": hit, "rows_untouched": miss}
     out.update({
         "available": True, "track": stats, "threshold_x": round(threshold, 6),
+        "threshold_y": round(threshold_y, 6),
         "ti3_sha": _sha(text),
         "significant": bool(significant), "options": options, "min_nits": min_nits,
         "basis": ("reference span " + f"{stats['span_x']:.4f} x over {stats['minutes']:.1f} min "
-                  + ("EXCEEDS" if significant else "is within") + f" max({min_span_x}, {noise_mult:g}×noise "
-                  f"{stats['noise_x']:.5f}) = {threshold:.4f}"),
+                  + ("EXCEEDS" if moved_x else "is within") + f" max({min_span_x}, {noise_mult:g}×noise "
+                  f"{stats['noise_x']:.5f}) = {threshold:.4f}"
+                  # y is named only when y alone decides: the x sentence then reads "within".
+                  + (f"; span {stats['span_y']:.4f} y EXCEEDS max({min_span_x}, {noise_mult:g}×noise "
+                     f"{stats['noise_y']:.5f}) = {threshold_y:.4f}" if (moved_y and not moved_x) else "")),
         # The state the NEXT stage begins in is the end of this one: aligning to it makes the
         # build consistent with what its refine/verify will measure minutes later. 'mid' is
         # the middle-ground state (a stack viewed under average load); 'start' the cold end.
