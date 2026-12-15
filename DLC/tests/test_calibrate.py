@@ -3154,7 +3154,8 @@ def test_characterize_flow_produces_and_stores_dip(tmp_path: Path):
 
     assert result.status == "completed"
     # it is NOT a calibration: no MHC / 3D LUT / verify stages, just the learning steps
-    assert result.stages == ["preflight", "clear-native", "characterize"]
+    # enter-neutral (calibration.enter + identity MHC), not clear-native: a refusal fails the run
+    assert result.stages == ["preflight", "enter-neutral", "characterize"]
     # the DIP was persisted for this display, with a noise model and a discovered cold channel
     dip = calib._dip()
     assert dip is not None and dip.display == "Synthetic mini-LED"
@@ -4889,15 +4890,21 @@ def test_dead_pipe_backup_keeps_the_ini_copy(tmp_path: Path, monkeypatch):
 
 
 def test_build_correction_is_exempt_from_the_pipe_gate(tmp_path: Path, monkeypatch):
-    # build-correction is deliberately pipe-optional (clear-native is best-effort; the
-    # operator can hold the panel at native) — a dead pipe must not gate it.
+    # build-correction is deliberately pipe-optional (clear-native is best-effort when the pipe
+    # is down at preflight AND at the enter; the operator can hold the panel at native) — a dead
+    # pipe must not gate it. A refusal DesktopLUT answers with is never best-effort
+    # (tests/test_neutrality_ipc_oled.py).
     ctrl = CalibrationController.mock()
     monkeypatch.setattr(ctrl, "state", lambda: (_ for _ in ()).throw(ConnectionError("down")))
+    monkeypatch.setattr(ctrl, "enter_neutral", lambda *a, **k: (_ for _ in ()).throw(ConnectionError("down")))
     calib = _make(tmp_path, "bc_pipe_down", controller=ctrl,
                   decision_overrides={"probe-match:build": Decision("skip")})
     result = calib.run("build-correction")
     assert result.status == "completed"
     assert "preflight:pipe" not in calib.calib["decisions"]
+    cleared = calib.calib["stages"]["clear-native"]["digest"]
+    assert cleared["cleared"] is False and cleared["pipe_reachable"] is False
+    assert result.digest["display_restored"] is None        # nothing was entered, nothing to restore
 
 
 def test_score_anomaly_pause_survives_resume_without_rescoring(tmp_path: Path):

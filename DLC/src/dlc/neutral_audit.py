@@ -473,21 +473,46 @@ def neutral_state_audit(controller: Any, monitor: int, mode: str, *,
     return out
 
 
-def neutral_violations(audit: Mapping[str, Any], *, require_profile: bool = True) -> list[str]:
+def neutral_violations(audit: Mapping[str, Any], *, require_profile: bool = True,
+                       require_session: bool = True) -> list[str]:
     """The MECHANICAL refusal reasons (each a provable yes/no from the audit): a GUI layer
     still ON for the calibrated mode after enter-neutral, or (``require_profile``) no MHC
     profile associated — i.e. the identity association did not land. An unreadable ini is
     NOT a violation (it is a note the LLM weighs); an unreadable pipe with
-    ``require_profile`` IS (the association cannot be confirmed)."""
+    ``require_profile`` IS (the association cannot be confirmed).
+
+    ``require_session`` (2026-12-14, a characterize measured the calibrated stack and wrote it
+    into the DIP): the audit is of a display this run put into calibration mode, so it is also
+    refused when DesktopLUT says it is NOT in calibration mode (``calibration_status.active`` is
+    false), when a 3D LUT is still loaded for the key (``runtime.cube_path``), or when the
+    associated profile is not the identity profile the run associated
+    (``neutral_profile.profile_name``). An unreadable ``calibration.status`` is a note, not a
+    violation; a name is compared only when both are known. Off for a run that deliberately
+    measures the current state (fald-profile ``--no-native``)."""
     bad: list[str] = []
+    key = audit.get("key")
     for label in audit.get("gui_layers_enabled") or []:
-        bad.append(f"{label} is still ON for {audit.get('key')} in DesktopLUT.ini after enter-neutral")
+        bad.append(f"{label} is still ON for {key} in DesktopLUT.ini after enter-neutral")
     if require_profile and not audit.get("mhc_associated"):
         if audit.get("state_ok", True):
-            bad.append(f"no MHC profile is associated for {audit.get('key')} — the identity "
+            bad.append(f"no MHC profile is associated for {key} — the identity "
                        "association did not land (Windows keeps the last MHC2 transform; "
                        "the panel is NOT neutral)")
         else:
-            bad.append(f"cannot confirm the identity MHC association for {audit.get('key')}: "
+            bad.append(f"cannot confirm the identity MHC association for {key}: "
                        + "; ".join(audit.get("notes") or ["pipe unreadable"]))
+    if require_session:
+        status = audit.get("calibration_status")
+        if isinstance(status, Mapping) and status.get("active") is False:
+            bad.append(f"DesktopLUT is not in calibration mode for {key} (calibration.status "
+                       "active: false) — the user's corrections may be live")
+        cube = (audit.get("runtime") or {}).get("cube_path")
+        if cube:
+            bad.append(f"a 3D LUT is still loaded for {key} ({cube}) — the meter would read through it")
+        neutral = audit.get("neutral_profile")
+        want = neutral.get("profile_name") if isinstance(neutral, Mapping) else None
+        have = audit.get("profile_name")
+        if want and have and str(want) != str(have):
+            bad.append(f"the MHC profile associated for {key} is {have}, not the identity profile "
+                       f"{want} this run associated — the panel is driven through another transform")
     return bad

@@ -109,7 +109,7 @@ from . import checkin
 from . import refine_convergence
 from .characterize import CharacterizeConfig, run_characterization
 from .controller import CalibrationController, normalize_mode
-from .desktoplut_client import contract_version_mismatch
+from .desktoplut_client import DesktopLutApiError, contract_version_mismatch
 from .correction_store import MODE_RECORDED, CorrectionRecord, CorrectionStore
 from . import gamut
 from .dip import DipStore, DipStoreConflict, DisplayInstrumentProfile, park_dip_change
@@ -4000,26 +4000,61 @@ class Calibration:
     def stage_clear_native(self) -> StageOutcome:
         """Clear DesktopLUT's corrections on this monitor so the correction is built against the
         panel's NATIVE emission — the operator never clears by hand, the core does it over the
-        calibration pipe. Best-effort: if the pipe is unreachable it's surfaced (the panel may
-        already be native / unmanaged), not fatal, so the build can still proceed."""
+        calibration pipe: ``calibration.enter`` and then an identity MHC2 association
+        (:meth:`_associate_identity_profile`), because Windows keeps the LAST associated MHC2
+        transform whatever DesktopLUT's settings say (a third-party or stale profile included).
+
+        A refusal is never swallowed (2026-12-14: a standby TV made DesktopLUT refuse the enter
+        and this stage reported "pipe unreachable" and carried on through the calibrated stack):
+        an error DesktopLUT answers with, or any failure while preflight reached the pipe, raises
+        :class:`StageError` with DesktopLUT's own words. Only a pipe that preflight ALSO found
+        down stays best-effort (build-correction is deliberately pipe-optional: the operator can
+        hold the panel at native), and the digest says what that leaves on screen."""
         def run() -> StageOutcome:
+            preflight = (self.calib.get("stages") or {}).get("preflight") or {}
+            # A dead-pipe preflight drops its own memo, so an absent record means the same.
+            pipe_down_at_preflight = (not preflight
+                                      or (preflight.get("digest") or {}).get("pipe_ok") is False)
+            self.calib["calibration_entered"] = True
+            self._save()
             try:
-                self.calib["calibration_entered"] = True
-                self._save()
                 res = self.controller.enter_neutral(self.monitor, self.mode, self.dummy_icc,
                                                     reason="DLC build-correction: native panel for CCMX")
+            except DesktopLutApiError as exc:
+                raise StageError(
+                    "clear-native",
+                    f"DesktopLUT refused to clear monitor {self.monitor} ({self.mode}) to native: {exc}. "
+                    "Nothing was measured; fix that and run the flow again.",
+                    error=f"{type(exc).__name__}: {exc}", cleared=False) from exc
+            except Exception as exc:  # noqa: BLE001 - classified below, never silently "done"
+                error = f"{type(exc).__name__}: {exc}"
+                if not pipe_down_at_preflight:
+                    raise StageError(
+                        "clear-native",
+                        f"clearing monitor {self.monitor} ({self.mode}) to native failed ({error}) although "
+                        "preflight reached the DesktopLUT pipe. Nothing was measured; check DesktopLUT "
+                        "and run the flow again.",
+                        error=error, cleared=False) from exc
                 return StageOutcome("clear-native", "done",
-                                    digest={"cleared": True, "via": "enter_neutral"},
-                                    data={"raw": _jsonable(res)})
-            except Exception as exc:  # noqa: BLE001 - a down pipe shouldn't crash the build
-                return StageOutcome("clear-native", "done",
-                                    digest={"cleared": False, "error": f"{type(exc).__name__}: {exc}",
-                                            "note": "calibration pipe unreachable — verify the panel is at "
-                                                    "native (OSD standard/native mode, no external LUT) before measuring."},
+                                    digest={"cleared": False, "error": error, "pipe_reachable": False,
+                                            "note": "DesktopLUT's calibration pipe was unreachable at preflight "
+                                                    "and now. An MHC profile stays applied at scanout even "
+                                                    "with DesktopLUT closed: before measuring, make sure no "
+                                                    "calibration profile is the display's default and the "
+                                                    "panel is in its native / standard mode with no external LUT."},
                                     data={})
+            neutral_profile = self._associate_identity_profile(stage="clear-native")
+            return StageOutcome("clear-native", "done",
+                                digest={"cleared": True, "via": "enter_neutral",
+                                        "neutral_profile": neutral_profile},
+                                data={"raw": _jsonable(res)})
         outcome = self._stage("clear-native", run)
         if self.calib.pop("calibration_entered", None) is not None:
             self._save()
+        # Like enter-neutral: a live association in THIS process makes "no profile" a mechanical
+        # refusal at hardware-readiness; a replayed record is re-read and judged.
+        self._neutral_associated_live = (not outcome.replayed
+                                         and (outcome.digest or {}).get("cleared") is True)
         return outcome
 
     def stage_enter_neutral(self) -> StageOutcome:
@@ -4099,7 +4134,7 @@ class Calibration:
         self._neutral_associated_live = not outcome.replayed
         return outcome
 
-    def _associate_identity_profile(self) -> dict[str, Any]:
+    def _associate_identity_profile(self, *, stage: str = "enter-neutral") -> dict[str, Any]:
         """Bake + associate an IDENTITY MHC2 profile for this monitor/mode (``set_primaries(P)``
         → ``set_white(D65)`` → ``apply``) so a TRUE neutral replaces the stale transform Windows
         keeps after ``calibration.enter``. ``P`` per :func:`dlc.neutral_audit.identity_primaries`:
@@ -4122,14 +4157,14 @@ class Calibration:
         try:
             state = self.controller.state() or {}
         except Exception as exc:  # noqa: BLE001 - the association can't be confirmed → refuse
-            raise StageError("enter-neutral",
+            raise StageError(stage,
                              f"identity MHC association for {key} could not be confirmed: "
                              f"state.get failed ({type(exc).__name__}: {exc})",
                              identity_primaries=primaries, primaries_source=source) from exc
         entry = (state.get("mhc") or {}).get(key) or {}
         profile_name = entry.get("profile_name")
         if not (profile_name or entry.get("applied") or entry.get("enabled")):
-            raise StageError("enter-neutral",
+            raise StageError(stage,
                              f"identity MHC association for {key} did not land: state() shows no "
                              f"MHC profile after mhc.apply (reply: {_jsonable(applied)!r}) — the panel "
                              "is still driven through the last MHC2 transform Windows kept; not neutral",
@@ -4700,19 +4735,28 @@ class Calibration:
         def audit_and_refuse() -> dict[str, Any]:
             audit = self._neutral_state_audit()
             stages = self.calib.get("stages") or {}
-            after_neutral = (stages.get("enter-neutral") or {}).get("status") == "done"
+            # Neutral = an enter-neutral, or a clear-native that DID clear (calibration.enter +
+            # identity MHC). Gating on enter-neutral alone let a characterize behind clear-native
+            # measure the calibrated stack unchecked (2026-12-14, a standby TV refused the enter).
+            cleared = stages.get("clear-native") or {}
+            after_neutral = ((stages.get("enter-neutral") or {}).get("status") == "done"
+                             or (cleared.get("status") == "done"
+                                 and (cleared.get("digest") or {}).get("cleared") is True))
             audit["after_enter_neutral"] = after_neutral
             # "No profile associated" is a MECHANICAL refusal only right after a live
             # association in this process; on a resume (enter-neutral replayed) the pipe's
             # current state is evidence the seam judges (a restarted DesktopLUT loses it).
             live_assoc = bool(getattr(self, "_neutral_associated_live", False))
-            violations = neutral_audit.neutral_violations(audit, require_profile=live_assoc) \
+            # The session checks (calibration mode held, no 3D LUT, the identity profile the one
+            # associated) are mechanical on the same terms; on a resume they are warnings below.
+            violations = neutral_audit.neutral_violations(
+                audit, require_profile=live_assoc, require_session=live_assoc) \
                 if after_neutral else []
             if violations:
                 for v in violations:
                     self.runlog.anomaly(key, kind="neutral_state", message=v)
                 raise StageError(
-                    key, "panel is NOT neutral after enter-neutral — refusing the first read: "
+                    key, "panel is NOT neutral after entering native — refusing the first read: "
                     + "; ".join(violations), neutral_audit=audit, violations=violations)
             warnings: list[str] = []
             if audit.get("gui_layers_enabled"):
@@ -4723,6 +4767,15 @@ class Calibration:
                 warnings.append("resumed run: state() shows NO MHC profile associated for "
                                 f"{audit.get('key')} — the identity neutral may have been lost "
                                 "(DesktopLUT restarted?); judge before the first read")
+            if after_neutral and not live_assoc:
+                # A resumed run re-reads the display: what would have refused a live entry is
+                # put in front of the judge (a restarted DesktopLUT drops calibration mode and
+                # may have put the user's cube back).
+                session = [v for v in neutral_audit.neutral_violations(
+                               audit, require_profile=False, require_session=True)
+                           if v not in neutral_audit.neutral_violations(
+                               audit, require_profile=False, require_session=False)]
+                warnings.extend(f"resumed run: {v}; judge before the first read" for v in session)
             if warnings:
                 audit["warning"] = "; ".join(warnings)
             return audit
@@ -10750,14 +10803,28 @@ class Calibration:
         is wired at flow start, so the fresh correction must be recorded first). Persists
         the result to the correction store as the active correction (+ optional white SPD)."""
         self.stage_preflight()
-        self.stage_clear_native()      # core clears DesktopLUT to native over the pipe (not the operator's job)
-        self.stage_probe_match()       # launches ccxxmake in its own console; ingests the .ccmx on resume
+        # The core clears DesktopLUT to native over the pipe (not the operator's job).
+        cleared = (self.stage_clear_native().digest or {}).get("cleared") is True
+        try:
+            self.stage_probe_match()   # launches ccxxmake in its own console; ingests the .ccmx on resume
+        except CalibrationAborted:
+            # Put the user's setup back before re-raising (as characterize does). A live
+            # AdjudicationRequired pause — ccxxmake still measuring — is NOT a CalibrationAborted:
+            # it propagates with the panel left native for the resuming run.
+            if cleared:
+                self._restore_user_setup(why="build-correction aborted — no correction recorded")
+            raise
+        # Leave the display as we found it: clear-native entered calibration mode, and leaving
+        # it there kept every viewing layer off after the flow (2026-12-14).
+        display_restored = (self._restore_user_setup(why="correction built — nothing applied")
+                            if cleared else None)
         store = self._correction_store()
         rec = store.get(self.display.name, self.mode)
         # Terminal marker on the spine (this flow doesn't go through _finish): without it the
         # dashboard liveness light never leaves "running" on a completed build-correction.
         self.runlog.run_done("completed", flow="build-correction",
-                             correction=(rec.correction_file if rec else None))
+                             correction=(rec.correction_file if rec else None),
+                             display_restored=display_restored)
         return CalibrationResult(
             flow="build-correction", monitor=self.monitor, mode=self.mode, target=None,
             status="completed", stages=list(self.calib["stages"].keys()),
@@ -10765,6 +10832,8 @@ class Calibration:
             digest={"correction": rec.correction_file if rec else None,
                     "correction_made": rec.correction_made if rec else None,
                     "white_spd": rec.spd_file if rec else None,
+                    "display_restored": display_restored,
+                    "snapshot_restore": self.calib.get("snapshot_restore"),
                     "probe_match": (self.calib["stages"].get("probe-match") or {}).get("digest")})
 
     def _flow_characterize(self) -> CalibrationResult:
@@ -10808,7 +10877,20 @@ class Calibration:
             digest={"flow": "characterize", "display": self.display.name, "monitor": self.monitor,
                     "dip_store": str(self._dip_store().path)})),
             stage="characterize", message="characterization vetoed by the operator")
-        self.stage_clear_native()      # measure the NATIVE panel (no corrections in the path)
+        # Measure the NATIVE panel: enter-neutral (calibration.enter + identity MHC), which fails
+        # hard on a refusal, and hardware-readiness then audits it (2026-12-14: clear-native
+        # swallowed a refusal and the DIP was learned from the calibrated stack).
+        try:
+            self.stage_enter_neutral()
+        except DesktopLutApiError as exc:
+            # DesktopLUT answered and refused (e.g. it cannot reach the display's calibration):
+            # an aborted run in its words, nothing measured, the DIP store untouched.
+            raise StageError(
+                "enter-neutral",
+                f"DesktopLUT refused to put monitor {self.monitor} ({self.mode}) into calibration mode: "
+                f"{exc}. Nothing was measured and the display profile was not changed; fix that and "
+                "run characterize again.",
+                error=f"{type(exc).__name__}: {exc}") from exc
         self.stage_hardware_readiness()
         try:
             outcome = self.stage_characterize()
@@ -10817,13 +10899,13 @@ class Calibration:
             # just-written one when there was none) so a bad profile is never left silently active
             # and a rejected RE-characterization keeps the probe sections the prior record held
             # (refresh_response, peak_by_window), then RESTORE the display before re-raising — the
-            # operator's setup must come back even on the abort path (clear-native put it in
+            # operator's setup must come back even on the abort path (enter-neutral put it in
             # native). A live AdjudicationRequired pause is NOT a CalibrationAborted, so it skips
             # this and propagates to the pause (the panel stays native for the resuming run).
             self._restore_prior_dip()
             self._restore_user_setup(why="characterization rejected at review — nothing applied")
             raise
-        # Leave the display exactly as we found it (clear-native entered native via the pipe).
+        # Leave the display exactly as we found it (enter-neutral entered native via the pipe).
         display_restored = self._restore_user_setup(
             why="characterization complete — panel learned, nothing applied")
         dip = self._dip()
@@ -12105,7 +12187,7 @@ _FLOW_STAGE_SEQUENCES: dict[str, tuple[str, ...]] = {
     "repair-base": ("preflight", "repair-seed", "hardware-readiness", "measure:repair-audit", "repair-build",
                     "repair-install", "measure:repair-verify", "repair-verify"),
     "build-correction": ("preflight", "clear-native", "probe-match"),
-    "characterize": ("preflight", "clear-native", "hardware-readiness", "characterize"),
+    "characterize": ("preflight", "enter-neutral", "hardware-readiness", "characterize"),
     "peak-window": ("preflight", "enter-neutral", "hardware-readiness", "peak-window"),
     "refresh-response": ("preflight", "hardware-readiness", "refresh-response"),
     # verify-source / install-candidate only with --verify-patches-from / --verify-cube.

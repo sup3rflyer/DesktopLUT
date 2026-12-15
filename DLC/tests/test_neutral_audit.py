@@ -329,7 +329,7 @@ def test_audit_without_the_pipe_identity_notes_an_unresolved_section(tmp_path: P
     note = next(n for n in audit["notes"] if "could not be resolved" in n)
     assert "windows.query_monitors unavailable: ConnectionError" in note
     # an unresolved ini is a NOTE, never a violation (the association is still confirmed)
-    assert audit["gui_layers_enabled"] == [] and na.neutral_violations(audit) == []
+    assert audit["gui_layers_enabled"] == [] and na.neutral_violations(audit, require_session=False) == []
 
     ctrl.query_monitors = lambda: _qm(_LG)                  # lists index 0 only
     audit = na.neutral_state_audit(ctrl, 1, "HDR", ini_path=ini)
@@ -434,7 +434,7 @@ def test_audit_reads_gui_layer_flags_from_the_ini(tmp_path: Path):
     assert audit["gui_layers_enabled"] == ["HDR tonemap", "Desktop Gamma"]
     assert audit["ini_profile"] == "DesktopLUT-Mon0-HDR.icm"
     assert audit["notes"] == []
-    v = na.neutral_violations(audit)
+    v = na.neutral_violations(audit, require_session=False)
     assert len(v) == 2
     assert "HDR tonemap is still ON for 0:HDR" in v[0]
     assert "Desktop Gamma is still ON for 0:HDR" in v[1]
@@ -442,7 +442,7 @@ def test_audit_reads_gui_layer_flags_from_the_ini(tmp_path: Path):
     _associate(ctrl, 0, "SDR")
     sdr = na.neutral_state_audit(ctrl, 0, "SDR", ini_path=ini)
     assert sdr["gui_layers_enabled"] == ["GUI white balance"]
-    assert [x for x in na.neutral_violations(sdr)] == \
+    assert [x for x in na.neutral_violations(sdr, require_session=False)] == \
         ["GUI white balance is still ON for 0:SDR in DesktopLUT.ini after enter-neutral"]
 
     clean = na.neutral_state_audit(ctrl, 1, "HDR", ini_path=ini)   # [Monitor1] is all off
@@ -479,12 +479,12 @@ def test_audit_flags_the_fald_layer_and_records_the_render_path():
     assert audit["hook"] == {"active": True, "needs_check": False}
     # a FALD flag without a panel file (and not on the monitor's live mode) cannot run: the overlay stays asleep
     assert audit["overlay"] == {"awake": False, "dwm_hook_mode": False}
-    assert na.neutral_violations(audit) == \
+    assert na.neutral_violations(audit, require_session=False) == \
         ["FALD compensation layer is still ON for 0:HDR in DesktopLUT.ini after enter-neutral"]
 
     ctrl.set_layers(0, "HDR", fald=False)
     clean = na.neutral_state_audit(ctrl, 0, "HDR")
-    assert clean["gui_layers_enabled"] == [] and na.neutral_violations(clean) == []
+    assert clean["gui_layers_enabled"] == [] and na.neutral_violations(clean, require_session=False) == []
 
     # a pre-2026-09-13 build reports neither field: None, never a crash
     real_state = ctrl.state

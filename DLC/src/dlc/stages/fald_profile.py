@@ -994,7 +994,8 @@ def phase_preflight(args, ctx: RunContext, st: dict[str, Any], result: StageResu
             return
     audit = neutral_audit.neutral_state_audit(controller, args.monitor, mode)
     result.raw["neutral_audit"] = audit
-    violations = neutral_audit.neutral_violations(audit, require_profile=not args.no_native and not args.simulate)
+    violations = neutral_audit.neutral_violations(audit, require_profile=not args.no_native and not args.simulate,
+                                                  require_session=not args.no_native)
     if violations:
         result.block("not_neutral", "; ".join(violations))
         return
