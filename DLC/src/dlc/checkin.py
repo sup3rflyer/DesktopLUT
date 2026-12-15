@@ -218,12 +218,17 @@ def window_evidence(path: Any, pos: int, *,
     see :meth:`dlc.events.RunLog.patch_read`). ``max_dE`` / ``max_dE_patch`` (its label) /
     ``max_dE_read`` (where it was read: role, phase, code, signal, Y, xy) cover target-patch
     reads; ``scored_reads`` counts the reads that carried a ΔE. Build-probe reads are summarised
-    apart in ``probe`` (count + max ΔE at a drive), and warm-up reads are left out of both."""
+    apart in ``probe`` (count + max ΔE at a drive), and warm-up reads are left out of both.
+    During ``characterize``, any ``thermal_block``, ``noise_band``, ``eotf_point``, ``eotf_sweep``,
+    or ``settle`` events seen in the window are folded into an optional ``characterize`` summary
+    (omitted outside characterize)."""
     out: dict[str, Any] = {"reads": 0, "max_dE": None, "max_dE_patch": None, "warnings": []}
     scored = 0
     metric: Optional[str] = None
     worst: Optional[dict[str, Any]] = None
     probe: dict[str, Any] = {"reads": 0, "max_dE": None, "max_dE_patch": None}
+    char: dict[str, Any] = {"thermal_blocks": 0, "noise_bands": 0, "eotf_points": 0, "settle": 0}
+    char_seen = False
     try:
         with path.open("r", encoding="utf-8") as fh:
             fh.seek(pos or 0)
@@ -259,6 +264,39 @@ def window_evidence(path: Any, pos: int, *,
                 out["max_dE"] = round(de, 3)
                 out["max_dE_patch"] = data.get("label") or data.get("role") or data.get("signal")
                 worst = _worst_read(e, data)
+        elif ev == "thermal_block":
+            char_seen = True
+            char["thermal_blocks"] += 1
+            char["last_event"] = ev
+            tb = {k: data[k] for k in ("block", "state", "k", "ref_nits", "net", "gross",
+                                       "active_channel", "op_streak", "protection_limited")
+                  if k in data}
+            if tb:
+                char["latest_thermal_block"] = tb
+        elif ev == "noise_band":
+            char_seen = True
+            char["noise_bands"] += 1
+            char["last_event"] = ev
+            nb = {k: data[k] for k in ("nits", "sigma_de", "reads") if k in data}
+            if nb:
+                char["latest_noise_band"] = nb
+        elif ev == "eotf_point":
+            char_seen = True
+            char["eotf_points"] += 1
+            char["last_event"] = ev
+        elif ev == "eotf_sweep":
+            char_seen = True
+            char["last_event"] = ev
+            es = {k: data[k] for k in ("undershoot", "points", "clipped") if k in data}
+            if es:
+                char["eotf_sweep"] = es
+        elif ev == "settle":
+            char_seen = True
+            char["settle"] += 1
+            char["last_event"] = ev
+            st = {k: data[k] for k in ("patch_level", "settled", "settle_seconds", "reads") if k in data}
+            if st:
+                char["latest_settle"] = st
         elif ev in ("anomaly", "read_plausibility_anomaly", "stall"):
             if ev in skip_kinds or data.get("kind") in skip_kinds:
                 continue
@@ -274,6 +312,8 @@ def window_evidence(path: Any, pos: int, *,
         out["dE_metric"] = metric
     if probe["reads"]:
         out["probe"] = probe
+    if char_seen:
+        out["characterize"] = char
     # Per-type totals BEFORE any truncation, so the cap can never hide the SCALE of a
     # problem (25 shown of 400 read-anomalies is a different judgment than 25 of 26).
     counts: dict[str, int] = {}

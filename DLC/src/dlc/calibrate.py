@@ -1081,10 +1081,12 @@ class Calibration:
                 # curve from these. Defensive: the spec may not resolve yet at first emit.
                 spec = self._spec()
                 data["gamma"] = spec.gamma
-                # SDR: the calibrated white once known (the refine's / the installed MHC's), with
-                # the nominal alongside — the EOTF reference must be the curve the stack targets.
+                # SDR: the calibrated white once known (the refine's live or persisted target / the
+                # installed MHC's), with the nominal alongside — the EOTF reference must be the curve
+                # the stack targets.
                 data["luminance"] = (self._hdr_target().peak_nits if spec.is_hdr
-                                     else (self._sdr_refined_white_nits(capture=False)
+                                     else (getattr(self, "_live_sdr_white_nits", None)
+                                           or self._sdr_refined_white_nits(capture=False)
                                            or spec.luminance_nits))
                 if not spec.is_hdr:
                     data["luminance_nominal"] = spec.luminance_nits
@@ -4520,11 +4522,32 @@ class Calibration:
                 self._maybe_timed_checkin("characterize")
                 return reading
 
+            class _RunLogSink:
+                """Route characterize's EventWriter calls through self.runlog so runlog.tally
+                (and timed check-in since_last) reflects characterize progress alongside heartbeats."""
+                def __init__(self, runlog: RunLog, path: Path) -> None:
+                    self._runlog = runlog
+                    self.path = path
+
+                def write(self, level: str, stage: str, event: str, *,
+                          tier: Optional[str] = None, phase: Optional[str] = None,
+                          **data: Any) -> Event:
+                    if phase is not None and phase != self._runlog.phase:
+                        prev = self._runlog.phase
+                        self._runlog.phase = phase
+                        try:
+                            return self._runlog.emit(level, stage, event, tier=tier, **data)
+                        finally:
+                            self._runlog.phase = prev
+                    return self._runlog.emit(level, stage, event, tier=tier, **data)
+
+            char_events: Any = (_RunLogSink(self.runlog, self.ctx.events_path)
+                                if self.runlog is not None else EventWriter(self.ctx.events_path))
             result = run_characterization(
                 measure=instrumented_measure, transfer=transfer, config=cfg,
                 cold_channel=self.display.temperamental_channel,
                 display=self.display.name,
-                events=EventWriter(self.ctx.events_path),
+                events=char_events,
                 ndjson_path=meas_dir / "characterize.ndjson")
             # Stamp the provenance the store keys staleness + meter-pairing on, then persist.
             store = self._dip_store()
@@ -6915,180 +6938,187 @@ class Calibration:
                            "drift_rel": round(drift_rel, 6), "code_rel": round(code_rel, 6)},
                 "retargets": 0, "reach_log": []}
             measured_reaches: list[float] = []
+            self._live_sdr_white_nits = round(white_nits, 4)
+            self._emit_header()
 
             rnd = 0
-            while True:
-                rnd += 1
-                res = self._refine_measure("refine-mhc-grayscale", self._neutral_patches(), rnd,
-                                           ti3_name=f"refine_{rnd}.ti3",
-                                           ndjson_name=f"refine_{rnd}.ndjson")
-                samples = parse_ti3(Path(res.ti3_path)) if res.ti3_path else []
-                grey = [s for s in samples
-                        if abs(s.rgb[0] - s.rgb[1]) < 1e-6 and abs(s.rgb[1] - s.rgb[2]) < 1e-6]
-                de = self._grey_de_sdr(samples, (wx, wy))
-                # The measured white refines the reach (see the white-band block above).
-                top_s = max(grey, key=lambda smp: smp.rgb[0]) if grey else None
-                if (top_s is not None and top_s.rgb[0] >= 1.0 - 1e-6 and top_s.xyz
-                        and top_s.xyz[1] > 0.0):
-                    try:
-                        mreach = sdr_white_reach(
-                            primaries, (nwx, nwy), float(peak), rowsums, gamma=gamma,
-                            target_white_xy=(wx, wy), measured_top_xyz=tuple(top_s.xyz),
-                            top_signal=float(top_s.rgb[0]),
-                            current_curves=read_1d_cube(Path(installed_path)))
-                    except Exception as exc:  # noqa: BLE001 - evidence; the model reach stands
-                        mreach = {"reach_nits": None, "basis": "error",
-                                  "error": f"{type(exc).__name__}: {exc}"}
-                    log = {"round": rnd, "white_Y": round(top_s.xyz[1], 4), **mreach}
-                    if mreach.get("basis") == "measured" and mreach.get("reach_nits"):
-                        measured_reaches.append(float(mreach["reach_nits"]))
-                        first = not white_band.get("measured")
-                        rt = retarget_sdr_white(measured_reaches, white_nits, band, float(peak),
-                                                meter_rel=meter_rel, drift_rel=drift_rel,
-                                                code_rel=code_rel, first=first)
-                        log["retarget"] = {k: rt.get(k) for k in
-                                           ("retarget", "estimate_nits", "n", "sigma_nits",
-                                            "delta_nits", "threshold_nits", "white_nits", "status")}
-                        if rt["retarget"]:
-                            new_nits = float(rt["white_nits"])
-                            if not first and new_nits != white_nits:
-                                # A SIGNIFICANT change of the reach estimate: earlier rounds were
-                                # judged against a different white — restart the judgment + best
-                                # tracking from here.
-                                white_band["retargets"] += 1
-                                conv, scores = None, []
-                                best_path, best_avg = installed_path, float("inf")
-                            white_nits = new_nits
-                            white_band.update(
-                                measured=True, white_nits=round(white_nits, 4),
-                                status=rt["status"], reach_nits=rt.get("reach_nits"),
-                                reach_basis="measured", reach_n=rt.get("n"),
-                                reach_sigma_nits=rt.get("sigma_nits"),
-                                usable_nits=rt.get("usable_nits"),
-                                limiting_channel=mreach.get("limiting_channel"),
-                                dim_pct_vs_native=rt.get("dim_pct_vs_native"))
-                    white_band["reach_log"].append(log)
-                conv = self._refine_round_judgment(
-                    samples, res.ti3_path, conv, white_xy=(wx, wy), dark_floor_nits=dark_floor,
-                    top_nits=float(white_nits), channel_peak_xyz=channel_peak_xyz,
-                    materiality=materiality, top_anchor=True)
-                score = conv.get("band_avg") if conv.get("band_avg") is not None else de["avg"]
-                summary = self._refine_round_summary(conv)
-                rounds_log.append({"round": rnd, "grey_avg_de2000": de["avg"],
-                                   "grey_max_de2000": de["max"], "grey_n": de["n"],
-                                   "gamma_err_pct": de["gamma_err_pct"], "convergence": summary})
-                # Feed the round's grayscale quality + the physics judgment to the round check-in
-                # (non-blocking evidence) so a multi-round refine isn't metric-blind mid-run;
-                # since_last_round = the correctable-band improvement (prev - this; +ve = converging).
-                prev_avg = scores[-1] if scores else None
-                cur_best = (min(best_avg, score) if score is not None else best_avg)
-                self._last_refine = {
-                    "round": rnd, "grey_avg_de2000": de["avg"], "grey_max_de2000": de["max"],
-                    "gamma_err_pct": de["gamma_err_pct"], "grey_n": de["n"],
-                    "band_avg_de2000": score,
-                    "best_avg_de2000": (round(cur_best, 3) if cur_best != float("inf") else None),
-                    "since_last_round": (round(prev_avg - score, 3)
-                                         if prev_avg is not None and score is not None else None),
-                    "convergence": summary,
-                    "white_nits": round(white_nits, 3), "white_band_status": white_band["status"]}
-                round_ts = self._refine_round_thermal("refine-mhc-grayscale")   # viewing runs only
-                if round_ts is not None:
-                    self._last_refine["thermal_state"] = round_ts
-                self._emit_checkin("refine-mhc-grayscale", "refine_round")
-                if score is None:
-                    flags["unscored"] = True
-                    break
-                if conv.get("decision") == "unjudged":
-                    flags["unjudged"] = True             # no trustworthy evidence → LLM seam
-                    break
-                scores.append(score)
-                if score < best_avg:
-                    best_avg, best_path = score, installed_path
+            try:
+                while True:
+                    rnd += 1
+                    res = self._refine_measure("refine-mhc-grayscale", self._neutral_patches(), rnd,
+                                               ti3_name=f"refine_{rnd}.ti3",
+                                               ndjson_name=f"refine_{rnd}.ndjson")
+                    samples = parse_ti3(Path(res.ti3_path)) if res.ti3_path else []
+                    grey = [s for s in samples
+                            if abs(s.rgb[0] - s.rgb[1]) < 1e-6 and abs(s.rgb[1] - s.rgb[2]) < 1e-6]
+                    de = self._grey_de_sdr(samples, (wx, wy))
+                    # The measured white refines the reach (see the white-band block above).
+                    top_s = max(grey, key=lambda smp: smp.rgb[0]) if grey else None
+                    if (top_s is not None and top_s.rgb[0] >= 1.0 - 1e-6 and top_s.xyz
+                            and top_s.xyz[1] > 0.0):
+                        try:
+                            mreach = sdr_white_reach(
+                                primaries, (nwx, nwy), float(peak), rowsums, gamma=gamma,
+                                target_white_xy=(wx, wy), measured_top_xyz=tuple(top_s.xyz),
+                                top_signal=float(top_s.rgb[0]),
+                                current_curves=read_1d_cube(Path(installed_path)))
+                        except Exception as exc:  # noqa: BLE001 - evidence; the model reach stands
+                            mreach = {"reach_nits": None, "basis": "error",
+                                      "error": f"{type(exc).__name__}: {exc}"}
+                        log = {"round": rnd, "white_Y": round(top_s.xyz[1], 4), **mreach}
+                        if mreach.get("basis") == "measured" and mreach.get("reach_nits"):
+                            measured_reaches.append(float(mreach["reach_nits"]))
+                            first = not white_band.get("measured")
+                            rt = retarget_sdr_white(measured_reaches, white_nits, band, float(peak),
+                                                    meter_rel=meter_rel, drift_rel=drift_rel,
+                                                    code_rel=code_rel, first=first)
+                            log["retarget"] = {k: rt.get(k) for k in
+                                               ("retarget", "estimate_nits", "n", "sigma_nits",
+                                                "delta_nits", "threshold_nits", "white_nits", "status")}
+                            if rt["retarget"]:
+                                new_nits = float(rt["white_nits"])
+                                if not first and new_nits != white_nits:
+                                    # A SIGNIFICANT change of the reach estimate: earlier rounds were
+                                    # judged against a different white — restart the judgment + best
+                                    # tracking from here.
+                                    white_band["retargets"] += 1
+                                    conv, scores = None, []
+                                    best_path, best_avg = installed_path, float("inf")
+                                white_nits = new_nits
+                                white_band.update(
+                                    measured=True, white_nits=round(white_nits, 4),
+                                    status=rt["status"], reach_nits=rt.get("reach_nits"),
+                                    reach_basis="measured", reach_n=rt.get("n"),
+                                    reach_sigma_nits=rt.get("sigma_nits"),
+                                    usable_nits=rt.get("usable_nits"),
+                                    limiting_channel=mreach.get("limiting_channel"),
+                                    dim_pct_vs_native=rt.get("dim_pct_vs_native"))
+                                self._live_sdr_white_nits = round(white_nits, 4)
+                                self._emit_header()
+                        white_band["reach_log"].append(log)
+                    conv = self._refine_round_judgment(
+                        samples, res.ti3_path, conv, white_xy=(wx, wy), dark_floor_nits=dark_floor,
+                        top_nits=float(white_nits), channel_peak_xyz=channel_peak_xyz,
+                        materiality=materiality, top_anchor=True)
+                    score = conv.get("band_avg") if conv.get("band_avg") is not None else de["avg"]
+                    summary = self._refine_round_summary(conv)
+                    rounds_log.append({"round": rnd, "grey_avg_de2000": de["avg"],
+                                       "grey_max_de2000": de["max"], "grey_n": de["n"],
+                                       "gamma_err_pct": de["gamma_err_pct"], "convergence": summary})
+                    # Feed the round's grayscale quality + the physics judgment to the round check-in
+                    # (non-blocking evidence) so a multi-round refine isn't metric-blind mid-run;
+                    # since_last_round = the correctable-band improvement (prev - this; +ve = converging).
+                    prev_avg = scores[-1] if scores else None
+                    cur_best = (min(best_avg, score) if score is not None else best_avg)
+                    self._last_refine = {
+                        "round": rnd, "grey_avg_de2000": de["avg"], "grey_max_de2000": de["max"],
+                        "gamma_err_pct": de["gamma_err_pct"], "grey_n": de["n"],
+                        "band_avg_de2000": score,
+                        "best_avg_de2000": (round(cur_best, 3) if cur_best != float("inf") else None),
+                        "since_last_round": (round(prev_avg - score, 3)
+                                             if prev_avg is not None and score is not None else None),
+                        "convergence": summary,
+                        "white_nits": round(white_nits, 3), "white_band_status": white_band["status"]}
+                    round_ts = self._refine_round_thermal("refine-mhc-grayscale")   # viewing runs only
+                    if round_ts is not None:
+                        self._last_refine["thermal_state"] = round_ts
+                    self._emit_checkin("refine-mhc-grayscale", "refine_round")
+                    if score is None:
+                        flags["unscored"] = True
+                        break
+                    if conv.get("decision") == "unjudged":
+                        flags["unjudged"] = True             # no trustworthy evidence → LLM seam
+                        break
+                    scores.append(score)
+                    if score < best_avg:
+                        best_avg, best_path = score, installed_path
 
-                # --- stop conditions: the PANEL'S PHYSICAL FLOOR decides, not a fixed target or an
-                # arbitrary round count (DESIGN LAW: adapt until the monitor can give no more). Each just
-                # sets a flag + breaks; the UNIFIED best-revert below leaves the best measured cube
-                # installed on EVERY exit — so a within-tolerance uptick that doesn't trip the regression
-                # gate can't strand a worse-than-best (even worse-than-identity) correction (round 1
-                # always measures identity, so best is identity-or-better). ---
-                if len(scores) >= 2 and scores[-1] > scores[-2] + regress_tol:
-                    flags["regressed"] = True            # a round made grey WORSE → revert + LLM seam
-                    break
-                if conv.get("decision") == "converged":
-                    flags["converged"] = True            # the rest is within the floor / immaterial
-                    break
-                if conv.get("decision") == "floored":
-                    flags["floored"] = True              # real residual the refine can't remove → seam
-                    break
-                # Backstop for a pathological non-converging panel: NOT a silent cap — revert to best and
-                # raise a seam (handled after the stage) so the LLM adjudicates rather than the code.
-                if rnd >= safety_max_rounds:
-                    flags["safety_ceiling"] = True
-                    break
+                    # --- stop conditions: the PANEL'S PHYSICAL FLOOR decides, not a fixed target or an
+                    # arbitrary round count (DESIGN LAW: adapt until the monitor can give no more). Each just
+                    # sets a flag + breaks; the UNIFIED best-revert below leaves the best measured cube
+                    # installed on EVERY exit — so a within-tolerance uptick that doesn't trip the regression
+                    # gate can't strand a worse-than-best (even worse-than-identity) correction (round 1
+                    # always measures identity, so best is identity-or-better). ---
+                    if len(scores) >= 2 and scores[-1] > scores[-2] + regress_tol:
+                        flags["regressed"] = True            # a round made grey WORSE → revert + LLM seam
+                        break
+                    if conv.get("decision") == "converged":
+                        flags["converged"] = True            # the rest is within the floor / immaterial
+                        break
+                    if conv.get("decision") == "floored":
+                        flags["floored"] = True              # real residual the refine can't remove → seam
+                        break
+                    # Backstop for a pathological non-converging panel: NOT a silent cap — revert to best and
+                    # raise a seam (handled after the stage) so the LLM adjudicates rather than the code.
+                    if rnd >= safety_max_rounds:
+                        flags["safety_ceiling"] = True
+                        break
 
-                # --- one refine step toward D65 at the post-matrix abscissa, then reinstall ---
-                # Attach each level's measurement noise (SE of the mean chromaticity, or +inf if the
-                # level was flagged unstable; matched by nearest signal) so the refine smooths a
-                # noisy/unstable dark level's correction toward identity.
-                noise_entries = self._dark_noise_entries(res.ti3_path)
-                measured_neutral = []
-                for s in grey:
-                    noise = match_level_noise(noise_entries, s.rgb[0]) if noise_entries else None
-                    entry = (s.rgb[0], tuple(s.xyz))
-                    measured_neutral.append(entry + (noise,) if noise is not None else entry)
-                new_curves = refine_sdr_cube(
-                    read_1d_cube(Path(installed_path)), measured_neutral, primaries, (nwx, nwy),
-                    peak, rowsums, gamma=gamma, target_white_xy=(wx, wy), dark_floor_nits=dark_floor,
-                    target_white_nits=white_nits)
-                new_path = gen / f"mhc_base_{self.mode.lower()}.refine{rnd}.cube"
-                write_1d_cube(new_path, new_curves,
-                              title=f"DLC SDR MHC standalone-D65 refine r{rnd} (mon {self.monitor})")
-                self.controller.set_base_lut(self.monitor, self.mode, str(new_path.resolve()), 0.0)
-                self.controller.apply_mhc(self.monitor, self.mode)
-                installed_path = str(new_path)
+                    # --- one refine step toward D65 at the post-matrix abscissa, then reinstall ---
+                    # Attach each level's measurement noise (SE of the mean chromaticity, or +inf if the
+                    # level was flagged unstable; matched by nearest signal) so the refine smooths a
+                    # noisy/unstable dark level's correction toward identity.
+                    noise_entries = self._dark_noise_entries(res.ti3_path)
+                    measured_neutral = []
+                    for s in grey:
+                        noise = match_level_noise(noise_entries, s.rgb[0]) if noise_entries else None
+                        entry = (s.rgb[0], tuple(s.xyz))
+                        measured_neutral.append(entry + (noise,) if noise is not None else entry)
+                    new_curves = refine_sdr_cube(
+                        read_1d_cube(Path(installed_path)), measured_neutral, primaries, (nwx, nwy),
+                        peak, rowsums, gamma=gamma, target_white_xy=(wx, wy), dark_floor_nits=dark_floor,
+                        target_white_nits=white_nits)
+                    new_path = gen / f"mhc_base_{self.mode.lower()}.refine{rnd}.cube"
+                    write_1d_cube(new_path, new_curves,
+                                  title=f"DLC SDR MHC standalone-D65 refine r{rnd} (mon {self.monitor})")
+                    self.controller.set_base_lut(self.monitor, self.mode, str(new_path.resolve()), 0.0)
+                    self.controller.apply_mhc(self.monitor, self.mode)
+                    installed_path = str(new_path)
 
-            # Unified best-revert: reinstall the BEST measured cube on every terminal exit. A
-            # converged/floored/safety exit might otherwise strand a marginally-worse-than-best cube (an
-            # uptick within regress_tol never trips the regression gate); reinstalling best guarantees the
-            # standalone foundation never regresses below what was actually measured best (≥ the build base
-            # cube, since round 1 measures it).
-            if best_path != installed_path:
-                self.controller.set_base_lut(self.monitor, self.mode, str(Path(best_path).resolve()), 0.0)
-                self.controller.apply_mhc(self.monitor, self.mode)
-                installed_path = best_path
+                # Unified best-revert: reinstall the BEST measured cube on every terminal exit. A
+                # converged/floored/safety exit might otherwise strand a marginally-worse-than-best cube (an
+                # uptick within regress_tol never trips the regression gate); reinstalling best guarantees the
+                # standalone foundation never regresses below what was actually measured best (≥ the build base
+                # cube, since round 1 measures it).
+                if best_path != installed_path:
+                    self.controller.set_base_lut(self.monitor, self.mode, str(Path(best_path).resolve()), 0.0)
+                    self.controller.apply_mhc(self.monitor, self.mode)
+                    installed_path = best_path
 
-            # Point the SDR foundation at the final (best measured) cube so the deliverable + any resume
-            # install reference the refined result (mirrors stage_refine_mhc_cube). The cube owns the whole
-            # neutral correction; correctionGrayscale stays identity (the deprecated user slot).
-            if installed_path != base_lut.get("cube_path"):
-                base_lut["cube_path"] = str(installed_path)
-                params["base_lut"] = base_lut
+                # Point the SDR foundation at the final (best measured) cube so the deliverable + any resume
+                # install reference the refined result (mirrors stage_refine_mhc_cube). The cube owns the whole
+                # neutral correction; correctionGrayscale stays identity (the deprecated user slot).
+                if installed_path != base_lut.get("cube_path"):
+                    base_lut["cube_path"] = str(installed_path)
+                    params["base_lut"] = base_lut
+                    self._state["mhc_params"] = params
+                self._state["correction_grayscale"] = {
+                    "point_count": n_points, "points": grid, "deviations": ident}
+                _common.save_dlc_state(self.ctx, self._state)
+
+                final_avg = rounds_log[-1]["grey_avg_de2000"] if rounds_log else None
+                digest = {"rounds": len(rounds_log), "round_log": rounds_log,
+                          "grey_avg_de2000": final_avg,
+                          "band_avg_de2000": scores[-1] if scores else None,
+                          "best_band_avg_de2000": (
+                              round(best_avg, 3) if best_avg != float("inf") else None),
+                          "convergence": conv, "materiality": materiality,
+                          "rowsums": [round(v, 5) for v in rowsums],
+                          "white_band": white_band, **flags}
+                if white_band["status"] == "below_band":
+                    digest["white_band_below"] = True
+                thermal = self._refine_thermal_finish("refine-mhc-grayscale")  # viewing runs only
+                if thermal is not None:
+                    digest["thermal_state"] = thermal
+                # The white the refine delivered (what the 3D LUT / verify now sit on): recorded on the
+                # MHC params so a later flow (and the applied-stack registry) sees the chosen luminance.
+                params["sdr_white"] = {"white_nits": white_band["white_nits"],
+                                       "status": white_band["status"], "band": white_band["band"],
+                                       "reach_nits": white_band.get("reach_nits")}
                 self._state["mhc_params"] = params
-            self._state["correction_grayscale"] = {
-                "point_count": n_points, "points": grid, "deviations": ident}
-            _common.save_dlc_state(self.ctx, self._state)
-
-            final_avg = rounds_log[-1]["grey_avg_de2000"] if rounds_log else None
-            digest = {"rounds": len(rounds_log), "round_log": rounds_log,
-                      "grey_avg_de2000": final_avg,
-                      "band_avg_de2000": scores[-1] if scores else None,
-                      "best_band_avg_de2000": (
-                          round(best_avg, 3) if best_avg != float("inf") else None),
-                      "convergence": conv, "materiality": materiality,
-                      "rowsums": [round(v, 5) for v in rowsums],
-                      "white_band": white_band, **flags}
-            if white_band["status"] == "below_band":
-                digest["white_band_below"] = True
-            thermal = self._refine_thermal_finish("refine-mhc-grayscale")  # viewing runs only
-            if thermal is not None:
-                digest["thermal_state"] = thermal
-            # The white the refine delivered (what the 3D LUT / verify now sit on): recorded on the
-            # MHC params so a later flow (and the applied-stack registry) sees the chosen luminance.
-            params["sdr_white"] = {"white_nits": white_band["white_nits"],
-                                   "status": white_band["status"], "band": white_band["band"],
-                                   "reach_nits": white_band.get("reach_nits")}
-            self._state["mhc_params"] = params
-            _common.save_dlc_state(self.ctx, self._state)
+                _common.save_dlc_state(self.ctx, self._state)
+            finally:
+                self._live_sdr_white_nits = None
             return StageOutcome("refine-mhc-grayscale", "done", digest=digest,
                                 data={"rounds": len(rounds_log),
                                       "regressed": bool(flags.get("regressed")),

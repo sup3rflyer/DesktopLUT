@@ -109,11 +109,31 @@ def feed_entry(wire: dict[str, Any]) -> dict[str, Any]:
         n_warn = sum(1 for w in warnings if "truncated" not in w) + sum(
             int(w.get("truncated") or 0) for w in warnings)
         since = d.get("since_last") or {}
+        probe = evidence.get("probe") if isinstance(evidence.get("probe"), dict) else None
+        probe_max = _num(probe.get("max_dE")) if probe else None
+        probe_reads = probe.get("reads") if probe else None
+        ch = evidence.get("characterize") if isinstance(evidence.get("characterize"), dict) else None
+        tb = ch.get("latest_thermal_block") if ch else None
+        ch_bits = []
+        if ch:
+            if tb and tb.get("block") is not None:
+                st_label = str(tb.get("state") or "").split(":", 1)[0]
+                ch_bits.append(f"block {tb['block']}" + (f" {st_label}" if st_label else ""))
+            elif ch.get("thermal_blocks"):
+                ch_bits.append(f"{ch['thermal_blocks']} thermal")
+            if ch.get("noise_bands"):
+                ch_bits.append(f"{ch['noise_bands']} noise")
+            if ch.get("eotf_points"):
+                ch_bits.append(f"{ch['eotf_points']} EOTF")
+            if ch.get("settle"):
+                ch_bits.append(f"{ch['settle']} settle")
         text = _join(
             str(d.get("message")) if d.get("message") else None,
             f"max {max_de}" + (f" @ {evidence.get('max_dE_patch')}" if evidence.get("max_dE_patch") else "")
-            if max_de else None,
+            if max_de else (f"probe max {probe_max}" if probe_max else None),
+            f"{probe_reads} probes" if (not max_de and probe_reads) else None,
             f"{d.get('patches_done')}/{d.get('patches_total')}" if d.get("patches_total") else None,
+            _join(*ch_bits) if ch_bits else None,
             f"{n_warn} warnings" if n_warn else None,
             f"{since.get('drift_episodes')} drift" if since.get("drift_episodes") else None)
     elif ev == Ev.STALL:

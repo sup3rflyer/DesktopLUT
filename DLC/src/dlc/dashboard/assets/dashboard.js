@@ -689,7 +689,9 @@ const PREVIEW_TILES = ["cie", "eotf", "shadow", "dist", "graycct", "grayduv", "g
 function effectiveCharts(charts) {
   const bp = charts && charts.build_preview;
   if (!bp || !bp.active) return charts;
-  return Object.assign({}, charts, { cie: bp.cie, eotf: bp.eotf, grayscale: bp.grayscale });
+  const over = { cie: bp.cie, eotf: bp.eotf, grayscale: bp.grayscale };
+  if (bp.practical && bp.practical.n > 0) over.practical = bp.practical;
+  return Object.assign({}, charts, over);
 }
 
 // "N re-measured · M from <prev>" — how much of the current stage's charts is fresh vs still
@@ -719,9 +721,12 @@ function applyBuildPreviewUi(charts) {
     stage.textContent = bp.stage || "build";
     const opt = (charts.optimizer && charts.optimizer.length) ? charts.optimizer[charts.optimizer.length - 1] : null;
     build.hidden = false;
-    build.textContent = opt
-      ? `not final · iter ${opt.iteration} · max ΔE ${num(opt.measured_max_de, 2)}`
-      : "not final · converging…";
+    const parts = ["not final"];
+    if (bp.probe_iteration != null) parts.push(`pass ${bp.probe_iteration}`);
+    if (opt) parts.push(`iter ${opt.iteration}`, `max ΔE ${num(opt.measured_max_de, 2)}`);
+    else if (bp.practical && bp.practical.score != null) parts.push(`score ${num(bp.practical.score, 2)}`);
+    else parts.push("converging…");
+    build.textContent = parts.join(" · ");
   } else {
     label.textContent = "snapshot charts reflect";
     stage.textContent = (charts && charts.stage) ? charts.stage : "—";

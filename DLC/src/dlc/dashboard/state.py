@@ -354,6 +354,7 @@ class DashboardState:
     _live_de: dict[Any, dict] = field(default_factory=dict)
     # The last MEASUREMENT patch's {metric: scalar} (drives the "last" reading in the dE tile).
     _live_last: dict[str, float] = field(default_factory=dict)
+    _live_last_key: Any = None
 
     # -- optimizer / seams / anomalies / stall ------------------------------
     optimizer: dict[str, Any] = field(default_factory=dict)
@@ -399,6 +400,7 @@ class DashboardState:
     _preview_seq: list = field(default_factory=list)        # probe (build) stages, first-seen order
     _last_probe_iso: Optional[str] = None                   # newest probe read (build-preview freshness)
     _last_settled_iso: Optional[str] = None                 # newest charted real measurement read
+    _probe_iteration: Optional[int] = None                  # current build probe pass (from PROGRESS.iteration)
     # Cross-stage white-DRIFT time series. Primary = the dedicated neutral_ref checkpoints (a
     # FIXED neutral re-measured over the run — the clean thermal-drift signal). Fallback = white-
     # level (signal>=0.9) measurement neutrals, used only when a run emits no neutral_ref. Mid/low
@@ -431,6 +433,7 @@ class DashboardState:
         data = ev.data or {}
 
         if name == Ev.RUN_HEADER:
+            prev_ref = self._scoring_ref()
             self.header = dict(data)
             if data.get("verify_patches_file"):
                 self.verify_patches_file = str(data["verify_patches_file"])
@@ -450,6 +453,8 @@ class DashboardState:
             # the next run_done. (_clear_alarm deliberately does NOT resurrect terminal runs;
             # run_header is the stronger, explicit restart signal that may.)
             self.run_status = RUN_RUNNING
+            if self._scoring_ref() != prev_ref:
+                self._rescore_current_stage()
         elif name == Ev.PHASE:
             self.phase = data.get("phase_name", self.phase)
         elif name == Ev.STAGE_START:
@@ -463,6 +468,8 @@ class DashboardState:
             self._progress_marks.clear()
             self._live_de.clear()       # the live ΔE header tracks the CURRENT stage's patches
             self._live_last.clear()
+            self._live_last_key = None
+            self._probe_iteration = None
             self._clear_alarm()
         elif name == Ev.STAGE_ABORTED:
             # keep self.stage as the failing stage for the header
@@ -473,6 +480,8 @@ class DashboardState:
             # consistent with reads_ok/reads_failed (PROGRESS.reads resets each stage).
             self.patches_done = _as_int(data.get("patches_done"), self.patches_done)
             self.patches_total = _as_int(data.get("patches_total"), self.patches_total)
+            if data.get("iteration") is not None:
+                self._probe_iteration = _as_int(data.get("iteration"), self._probe_iteration)
             self._mark_progress(ev.time)
             self._clear_alarm()
             mark_t = _parse_iso(ev.time)
@@ -572,13 +581,18 @@ class DashboardState:
             key = _patch_key(data)
             mdict = {m: v["de"] for m, v in deltas["metrics"].items()}
             tgt = deltas.get("target")
+            sig = data.get("signal")
             # Carry the target chromaticity + luminance so the rolling summary can classify the
             # patch in- vs out-of-gamut against the panel's measured native gamut, and (HDR)
             # core vs limits against the content zone (done at summary time, so patches read
             # before the native primaries are known get classified retroactively).
             self._live_de[key] = {"m": mdict, "tx": (tgt or {}).get("x"),
-                                  "ty": (tgt or {}).get("y"), "tY": (tgt or {}).get("Y")}
+                                  "ty": (tgt or {}).get("y"), "tY": (tgt or {}).get("Y"),
+                                  "_sig": ([float(c) for c in sig[:3]] if sig and len(sig) >= 3 else None),
+                                  "_xy": ([float(xy[0]), float(xy[1])] if has_xy else None),
+                                  "_Y": _as_float(Y)}
             self._live_last = mdict
+            self._live_last_key = key
         # The most recent neutral read drives the live white-point readout (needs a usable xy
         # so the readout shape stays consistent with the enrichment gate above).
         if ok and has_xy and _is_neutral(data.get("rgb")):
@@ -682,6 +696,97 @@ class DashboardState:
         d = self._patch_deltas(data)
         return None if d is None else d["metrics"][d["scoring"]]["de"]
 
+    def _scoring_ref(self) -> tuple[bool, tuple[float, float], Optional[float], float]:
+        """Header reference values that _patch_deltas() depends on."""
+        hdr = _is_hdr_header(self.header)
+        w = (self.header.get("white") or {}).get("xy") or (0.3127, 0.3290)
+        wxy = (round(float(w[0]), 6), round(float(w[1]), 6)) if len(w) >= 2 else (0.3127, 0.3290)
+        lum = _as_float(self.header.get("luminance"))
+        gamma = _as_float(self.header.get("gamma")) or 2.2
+        return (hdr, wxy, round(lum, 6) if lum is not None else None, round(gamma, 6))
+
+    def _apply_cie_deltas(self, p: dict[str, Any], deltas: Optional[dict[str, Any]]) -> None:
+        tgt = (deltas or {}).get("target")
+        de = deltas["metrics"][deltas["scoring"]]["de"] if deltas else None
+        comp = deltas["metrics"][deltas["scoring"]] if deltas else {}
+        tint = (deltas or {}).get("tint") or {}
+        p["tx"] = round(tgt["x"], 5) if tgt else None
+        p["ty"] = round(tgt["y"], 5) if tgt else None
+        p["de"] = de
+        p["tY"] = _round_or_none(tgt.get("Y") if tgt else None, 5)
+        p["L"] = _round_or_none(comp.get("L"), 3)
+        p["C"] = _round_or_none(comp.get("C"), 3)
+        p["H"] = _round_or_none(comp.get("H"), 3)
+        p["tw"] = _round_or_none(tint.get("warm"), 3)
+        p["tm"] = _round_or_none(tint.get("magenta"), 3)
+        p["dY"] = _round_or_none((deltas or {}).get("dY_pct"), 3)
+        p["jnd"] = _round_or_none((deltas or {}).get("jnd_pct"), 3)
+        p["mc"] = self._measured_hex(p["x"], p["y"], p["Y"])
+
+    def _rescore_cie_map(self, cie_map: dict[Any, dict[str, Any]]) -> None:
+        for p in cie_map.values():
+            if p.get("carried"):
+                continue
+            sig = p.get("sig")
+            x, y, Y = p.get("x"), p.get("y"), p.get("Y")
+            if not sig or len(sig) < 3 or x is None or y is None or Y is None:
+                continue
+            deltas = self._patch_deltas({"signal": sig, "xy": [x, y], "Y": Y})
+            self._apply_cie_deltas(p, deltas)
+
+    def _rescore_gray_map(self, gray_map: dict[Any, dict[str, Any]]) -> None:
+        for level, entry in gray_map.items():
+            if entry.get("carried"):
+                continue
+            sig = [float(level), float(level), float(level)]
+            for s in entry.get("samples") or ():
+                x, y, Y = s.get("x"), s.get("y"), s.get("Y")
+                if x is None or y is None or Y is None:
+                    continue
+                deltas = self._patch_deltas({"signal": sig, "xy": [x, y], "Y": Y})
+                tgt = (deltas or {}).get("target")
+                tint = (deltas or {}).get("tint") or {}
+                s["de"] = deltas["metrics"][deltas["scoring"]]["de"] if deltas else None
+                s["tY"] = tgt.get("Y") if tgt else None
+                s["dY"] = (deltas or {}).get("dY_pct")
+                s["jnd"] = (deltas or {}).get("jnd_pct")
+                s["tw"] = tint.get("warm")
+                s["tm"] = tint.get("magenta")
+
+    def _rescore_current_stage(self) -> None:
+        """Recompute stored deltas on the active stage when the header's target luminance, white, or
+        gamma changes (e.g. SDR refine locking achieved white), keeping limits.target_peak, white.tY,
+        dY, offset_L, tone, and live ΔE consistent."""
+        active_names = {s for s in (self.stage, self.phase) if s}
+        stage = self._latest_chart_stage()
+        if stage and (not active_names or stage in active_names):
+            self._rescore_cie_map(self._cie_by_stage.get(stage, {}))
+            self._rescore_gray_map(self._gray_by_stage.get(stage, {}))
+        pstage = self._preview_seq[-1] if self._preview_seq else None
+        if pstage and (not active_names or pstage in active_names):
+            self._rescore_cie_map(self._preview_cie.get(pstage, {}))
+            self._rescore_gray_map(self._preview_gray.get(pstage, {}))
+        for v in self._live_de.values():
+            sig, xy, Y = v.get("_sig"), v.get("_xy"), v.get("_Y")
+            if not sig or not xy or Y is None:
+                continue
+            deltas = self._patch_deltas({"signal": sig, "xy": xy, "Y": Y})
+            if deltas is None:
+                v["m"] = {}
+                v["tx"] = v["ty"] = v["tY"] = None
+            else:
+                tgt = deltas.get("target")
+                v["m"] = {m: mv["de"] for m, mv in deltas["metrics"].items()}
+                v["tx"] = (tgt or {}).get("x")
+                v["ty"] = (tgt or {}).get("y")
+                v["tY"] = (tgt or {}).get("Y")
+        if self._live_last_key in self._live_de:
+            self._live_last = dict(self._live_de[self._live_last_key]["m"])
+        if self.last_read and self.last_read.get("ok"):
+            deltas = self._patch_deltas(self.last_read)
+            self.last_read["deltas"] = deltas
+            self.last_read["de"] = deltas["metrics"][deltas["scoring"]]["de"] if deltas else None
+
     def _elapsed_at(self, iso: Optional[str]) -> Optional[float]:
         t, start = _parse_iso(iso), _parse_iso(self.run_started_iso)
         if t is None or start is None:
@@ -769,40 +874,17 @@ class DashboardState:
         self._last_settled_iso = ev.time
         if stage not in self._cie_by_stage:
             self._open_stage_bucket(stage)
-        tgt = (deltas or {}).get("target")
-        de = deltas["metrics"][deltas["scoring"]]["de"] if deltas else None
-        comp = deltas["metrics"][deltas["scoring"]] if deltas else {}
-        tint = (deltas or {}).get("tint") or {}
         cie = self._cie_by_stage[stage]
         key = _patch_key(data)
         if key not in cie and len(cie) >= _CIE_CAP:
             cie.pop(next(iter(cie)))
-        cie[key] = {
-            "x": round(x, 5), "y": round(y, 5), "role": role, "neutral": neutral,
-            "c": (None if neutral else _sig_hex(sig)) if sig else None,
-            # intended (signal) + measured display colour → the worst-patches split swatches
-            "sc": _sig_hex(sig) if sig else None, "mc": self._measured_hex(x, y, Y),
-            # target chromaticity + scoring ΔE → the scatter draws the error vector and shows ΔE on hover
-            "tx": round(tgt["x"], 5) if tgt else None, "ty": round(tgt["y"], 5) if tgt else None,
-            "de": de, "label": data.get("label"), "origin": stage,
-            # the practical view (dashboard/practical.py): measured / target nits, the metric's signed
-            # L/C/H split, the tint direction, the luminance error in % and its 1-JND width, the content weight
-            "Y": _round_or_none(Y, 5), "tY": _round_or_none(tgt.get("Y") if tgt else None, 5),
-            "L": _round_or_none(comp.get("L"), 3), "C": _round_or_none(comp.get("C"), 3),
-            "H": _round_or_none(comp.get("H"), 3),
-            "tw": _round_or_none(tint.get("warm"), 3), "tm": _round_or_none(tint.get("magenta"), 3),
-            "dY": _round_or_none((deltas or {}).get("dY_pct"), 3),
-            "jnd": _round_or_none((deltas or {}).get("jnd_pct"), 3),
-            "sig": [round(_as_float(s) or 0.0, 4) for s in sig[:3]] if sig and len(sig) >= 3 else None,
-            "codes": list(rgb[:3]) if rgb and len(rgb) >= 3 else None}
+        cie[key] = self._make_cie_point(data=data, role=role, neutral=neutral,
+                                        x=x, y=y, Y=Y, deltas=deltas, origin=stage)
         level = _as_float(sig[0]) if (neutral and sig and len(sig) >= 1) else None
         if level is not None:
-            _fold_gray_sample(self._gray_by_stage[stage], round(level, 5), {
-                "Y": Y, "x": round(x, 5), "y": round(y, 5),
-                "cct": enriched.get("cct"), "duv": enriched.get("duv"), "de": de,
-                "tY": tgt.get("Y") if tgt else None, "dY": (deltas or {}).get("dY_pct"),
-                "jnd": (deltas or {}).get("jnd_pct"), "tw": tint.get("warm"), "tm": tint.get("magenta")},
-                origin=stage)
+            _fold_gray_sample(self._gray_by_stage[stage], round(level, 5),
+                              self._make_gray_sample(x=x, y=y, Y=Y, enriched=enriched, deltas=deltas),
+                              origin=stage)
         elif not neutral and sig and len(sig) >= 3 and Y is not None:
             # a colour patch: keep the latest measured Y per distinct signal for the
             # Colour Luminance chart (luminance error vs target is derived in charts()).
@@ -868,6 +950,35 @@ class DashboardState:
             self._carried_from[stage] = src
         self._stage_seq.append(stage)
 
+    def _make_cie_point(self, *, data: dict[str, Any], role: Any, neutral: bool,
+                        x: float, y: float, Y: Any, deltas: Optional[dict[str, Any]],
+                        origin: str) -> dict[str, Any]:
+        sig = data.get("signal")
+        rgb = data.get("rgb")
+        p: dict[str, Any] = {
+            "x": round(x, 5), "y": round(y, 5), "role": role, "neutral": neutral,
+            "c": (None if neutral else _sig_hex(sig)) if sig else None,
+            "sc": _sig_hex(sig) if sig else None, "mc": None,
+            "tx": None, "ty": None, "de": None, "label": data.get("label"), "origin": origin,
+            "Y": _round_or_none(Y, 5), "tY": None, "L": None, "C": None, "H": None,
+            "tw": None, "tm": None, "dY": None, "jnd": None,
+            "sig": [round(_as_float(s) or 0.0, 6) for s in sig[:3]] if sig and len(sig) >= 3 else None,
+            "codes": list(rgb[:3]) if rgb and len(rgb) >= 3 else None}
+        self._apply_cie_deltas(p, deltas)
+        return p
+
+    @staticmethod
+    def _make_gray_sample(*, x: float, y: float, Y: Any, enriched: dict[str, Any],
+                          deltas: Optional[dict[str, Any]]) -> dict[str, Any]:
+        tgt = (deltas or {}).get("target")
+        de = deltas["metrics"][deltas["scoring"]]["de"] if deltas else None
+        tint = (deltas or {}).get("tint") or {}
+        return {
+            "Y": Y, "x": round(x, 5), "y": round(y, 5),
+            "cct": enriched.get("cct"), "duv": enriched.get("duv"), "de": de,
+            "tY": tgt.get("Y") if tgt else None, "dY": (deltas or {}).get("dY_pct"),
+            "jnd": (deltas or {}).get("jnd_pct"), "tw": tint.get("warm"), "tm": tint.get("magenta")}
+
     def _accumulate_preview(self, ev: Event, data: dict[str, Any], x: float, y: float,
                             Y: Any, enriched: dict[str, Any], deltas: Optional[dict[str, Any]],
                             neutral: bool) -> None:
@@ -885,23 +996,17 @@ class DashboardState:
             self._preview_seq.append(stage)
         self._last_probe_iso = ev.time
         sig = data.get("signal")
-        tgt = (deltas or {}).get("target")
-        de = deltas["metrics"][deltas["scoring"]]["de"] if deltas else None
         cie = self._preview_cie[stage]
         key = _patch_key(data)
         if key not in cie and len(cie) >= _CIE_CAP:
             cie.pop(next(iter(cie)))
-        cie[key] = {
-            "x": round(x, 5), "y": round(y, 5), "role": "probe", "neutral": neutral,
-            "c": (None if neutral else _sig_hex(sig)) if sig else None,
-            "sc": _sig_hex(sig) if sig else None, "mc": self._measured_hex(x, y, Y),
-            "tx": round(tgt["x"], 5) if tgt else None, "ty": round(tgt["y"], 5) if tgt else None,
-            "de": de, "label": data.get("label"), "origin": stage}
+        cie[key] = self._make_cie_point(data=data, role="probe", neutral=neutral,
+                                        x=x, y=y, Y=Y, deltas=deltas, origin=stage)
         level = _as_float(sig[0]) if (neutral and sig and len(sig) >= 1) else None
         if level is not None:
-            _fold_gray_sample(self._preview_gray[stage], round(level, 5), {
-                "Y": Y, "x": round(x, 5), "y": round(y, 5),
-                "cct": enriched.get("cct"), "duv": enriched.get("duv"), "de": de}, origin=stage)
+            _fold_gray_sample(self._preview_gray[stage], round(level, 5),
+                              self._make_gray_sample(x=x, y=y, Y=Y, enriched=enriched, deltas=deltas),
+                              origin=stage)
 
     def _measured_hex(self, x: float, y: float, Y: Any) -> Optional[str]:
         """The patch's APPROXIMATE on-screen colour as actually measured (xyY → target-space RGB →
@@ -1043,24 +1148,9 @@ class DashboardState:
         tri = ((tuple(native["r"]), tuple(native["g"]), tuple(native["b"]))
                if native and all(k in native for k in ("r", "g", "b")) else None)
         peak = _as_float(luminance)
-        for p in cie_points:
-            cw = self._content_weight(p.get("codes"))   # applied here: weights may land after the reads
-            p["w"], p["crole"] = (cw[0], cw[1]) if cw else (None, None)
-            p["zone"] = self._zone(p, tri, hdr, peak)
-            jn = _practical.jncd(p.get("x"), p.get("y"), p.get("tx"), p.get("ty"))
-            p["jncd"] = round(jn, 2) if jn is not None else None
-            if p.get("sig") and not p.get("lsc"):
-                p["lsc"] = _lift_hex(p["sig"])
-                p["lmc"] = _lift_xy_hex(p.get("x"), p.get("y"))
+        self._enrich_cie_points(cie_points, tri=tri, hdr=hdr, peak=peak, apply_content_weights=True)
         measured = self._corner_primaries(stage)
-        target_prims = _REC2020_PRIMARIES if hdr else _SRGB_PRIMARIES
-        coverage = None
-        if measured and all(k in measured for k in ("r", "g", "b")):
-            mtri = [measured[k] for k in ("r", "g", "b")]
-            cov_t = _practical.coverage_uv(mtri, [target_prims[k] for k in ("r", "g", "b")])
-            cov_p3 = _practical.coverage_uv(mtri, _practical.P3_D65) if hdr else None
-            coverage = {"target": round(cov_t, 1) if cov_t is not None else None,
-                        "p3": round(cov_p3, 1) if cov_p3 is not None else None}
+        coverage = self._gamut_coverage(measured, hdr=hdr)
         return {
             "practical": self._practical_view(cie_points, gray, hdr=hdr, peak=peak),
             "stages_practical": self._stages_practical(hdr, peak),
@@ -1403,10 +1493,37 @@ class DashboardState:
         stage exists), so it degrades to that panel-through-MHC envelope."""
         return self._corner_primaries(self._stage_seq[0] if self._stage_seq else None)
 
+    def _enrich_cie_points(self, cie_points: list[dict[str, Any]], *, tri: Optional[tuple],
+                           hdr: bool, peak: Optional[float],
+                           apply_content_weights: bool = True) -> None:
+        for p in cie_points:
+            if apply_content_weights:
+                cw = self._content_weight(p.get("codes"))   # applied here: weights may land after the reads
+                p["w"], p["crole"] = (cw[0], cw[1]) if cw else (None, None)
+            else:
+                p["w"], p["crole"] = None, None
+            p["zone"] = self._zone(p, tri, hdr, peak)
+            jn = _practical.jncd(p.get("x"), p.get("y"), p.get("tx"), p.get("ty"))
+            p["jncd"] = round(jn, 2) if jn is not None else None
+            if p.get("sig") and not p.get("lsc"):
+                p["lsc"] = _lift_hex(p["sig"])
+                p["lmc"] = _lift_xy_hex(p.get("x"), p.get("y"))
+
+    @staticmethod
+    def _gamut_coverage(measured: Optional[dict[str, list[float]]], *, hdr: bool) -> Optional[dict[str, Any]]:
+        if not (measured and all(k in measured for k in ("r", "g", "b"))):
+            return None
+        target_prims = _REC2020_PRIMARIES if hdr else _SRGB_PRIMARIES
+        mtri = [measured[k] for k in ("r", "g", "b")]
+        cov_t = _practical.coverage_uv(mtri, [target_prims[k] for k in ("r", "g", "b")])
+        cov_p3 = _practical.coverage_uv(mtri, _practical.P3_D65) if hdr else None
+        return {"target": round(cov_t, 1) if cov_t is not None else None,
+                "p3": round(cov_p3, 1) if cov_p3 is not None else None}
+
     def _build_preview(self, *, hdr: bool, white: Any, gamma: Any,
                        luminance: Any) -> dict[str, Any]:
         """The live build-preview payload for the 3D-LUT build phase: the panel measured THROUGH
-        the current candidate cube (probe reads), shaped exactly like the snapshot ``cie`` /
+        the current candidate cube (probe reads), shaped like the snapshot ``practical`` / ``cie`` /
         ``grayscale`` / ``eotf`` keys so the same chart builders render it.
 
         ``active`` is True only while the build is the freshest activity — i.e. the newest probe is
@@ -1423,16 +1540,30 @@ class DashboardState:
         gray_map = self._preview_gray.get(stage, {})
         bal_white = tuple(white) if (white and len(white) >= 2) else (0.3127, 0.3290)
         gray = self._gray_rows(gray_map, hdr=hdr, bal_white=bal_white)
+        native = self._native_primaries()
+        tri = ((tuple(native["r"]), tuple(native["g"]), tuple(native["b"]))
+               if native and all(k in native for k in ("r", "g", "b")) else None)
+        peak = _as_float(luminance)
+        # Adaptive build probes are not the content-sampled verify set: keep them survey-weighted so
+        # a verify set's content_weights never filters away probe reads that don't share verify codes.
+        self._enrich_cie_points(cie_points, tri=tri, hdr=hdr, peak=peak, apply_content_weights=False)
+        measured = self._corner_primaries(self._stage_seq[-1] if self._stage_seq else None)
+        practical = _practical.summarize(cie_points, gray, hdr=hdr, target_peak=peak,
+                                         black_floor=self._black_floor())
+        practical["content"] = None
         return {
             "active": active,
             "stage": stage,
             "iterations": len(self._optimizer_history),
+            "probe_iteration": self._probe_iteration,
+            "practical": practical,
             "cie": {
                 "points": cie_points,
                 "white": white,
                 "primaries": _REC2020_PRIMARIES if hdr else _SRGB_PRIMARIES,
                 "gamut_label": "Rec.2020" if hdr else "Rec.709 / sRGB",
-                "measured": self._corner_primaries(self._stage_seq[-1] if self._stage_seq else None),
+                "measured": measured,
+                "coverage": self._gamut_coverage(measured, hdr=hdr),
                 "locus": [[round(x, 5), round(y, 5)] for (x, y) in planckian_locus_xy()],
             },
             "grayscale": gray,

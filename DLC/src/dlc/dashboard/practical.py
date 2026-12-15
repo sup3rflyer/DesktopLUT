@@ -32,6 +32,7 @@ HDR_BANDS = (("<1", 0.0, 1.0), ("1-10", 1.0, 10.0), ("10-100", 10.0, 100.0), ("1
 SDR_BANDS = (("<1", 0.0, 1.0), ("1-10", 1.0, 10.0), ("10-100", 10.0, 100.0), (">100", 100.0, INF))
 SURVEY_SHARE = {"hdr": (0.419, 0.293, 0.228, 0.038, 0.022), "sdr": (0.330, 0.281, 0.358, 0.031)}
 NEUTRAL_TINT = 1.0          # a grey whose tint is under this (metric units) reads neutral
+TONE_Y_FLOOR = 0.5          # nits: below this, sub-nit quantization dominates relative % dY error
 HUE_NAMES = ("red", "orange", "yellow", "lime", "green", "spring", "cyan", "azure", "blue", "violet",
              "magenta", "rose")
 FAMILIES = (("R", "red"), ("Y", "yellow"), ("G", "green"), ("C", "cyan"), ("B", "blue"), ("M", "magenta"))
@@ -49,6 +50,14 @@ def _f(v: Any) -> Optional[float]:
 
 def _r(v: Optional[float], nd: int = 3) -> Optional[float]:
     return None if v is None else round(v, nd)
+
+
+def _median(vals: Sequence[float]) -> Optional[float]:
+    if not vals:
+        return None
+    s = sorted(vals)
+    m = len(s) // 2
+    return s[m] if len(s) % 2 else 0.5 * (s[m - 1] + s[m])
 
 
 def _wmean(pairs: Sequence[tuple[float, float]]) -> Optional[float]:
@@ -172,13 +181,13 @@ def coverage_uv(measured: Sequence[Sequence[float]], target: Sequence[Sequence[f
 
 
 def tone_and_tint(grays: Sequence[dict], *, peak: Optional[float], black: Optional[float]) -> dict:
-    """Two plain readouts from the fresh greys: the mean tone error (%) in the darks (signal < 0.5) and the lights,
-    and how far the greys' tint wanders across the ramp (the largest tint difference between two greys at 1 nit
-    or more, metric units — DisplayCAL's grey range). Greys at the panel's limits or below the meter floor are
-    left out."""
+    """Two plain readouts from the fresh greys: the median tone error (%) in the darks (signal < 0.5) and the
+    lights (above TONE_Y_FLOOR so sub-nit meter quantization cannot skew the summary), and how far the greys' tint
+    wanders across the ramp (the largest tint difference between two greys at 1 nit or more, metric units —
+    DisplayCAL's grey range). Greys at the panel's limits or below the noise floor are left out."""
     def usable(g: dict) -> bool:
         ty = _f(g.get("tY")) or _f(g.get("Y"))
-        if ty is None or ty < 0.05:
+        if ty is None or ty < TONE_Y_FLOOR:
             return False
         if peak is not None and ty > peak * 1.02:
             return False
@@ -189,8 +198,8 @@ def tone_and_tint(grays: Sequence[dict], *, peak: Optional[float], black: Option
     tints = [(_f(g.get("tw")), _f(g.get("tm"))) for g in use
              if (_f(g.get("tY")) or _f(g.get("Y")) or 0.0) >= 1.0 and _f(g.get("tw")) is not None and _f(g.get("tm")) is not None]
     spread = max((math.hypot(a[0] - b[0], a[1] - b[1]) for i, a in enumerate(tints) for b in tints[i + 1:]), default=None)
-    return {"dark": _r(sum(dark) / len(dark), 2) if dark else None, "n_dark": len(dark),
-            "light": _r(sum(light) / len(light), 2) if light else None, "n_light": len(light),
+    return {"dark": _r(_median(dark), 2), "n_dark": len(dark),
+            "light": _r(_median(light), 2), "n_light": len(light),
             "tint_spread": _r(spread, 3)}
 
 
