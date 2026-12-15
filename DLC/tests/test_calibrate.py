@@ -2510,6 +2510,8 @@ def test_probe_match_command_uses_proven_recipe(tmp_path: Path):
     assert cc[-1].endswith(".ccmx")
     # white-SPD capture is a spectrometer-port spotread (double-duty)
     assert "-O" in cmds["white_spd_argv"] and "2" in cmds["white_spd_argv"]
+    # the window build is the default capture: nothing asks for native patches
+    assert calib._probe_capture_kind() == "window" and "probe_match_capture" not in calib.calib
 
 
 def test_probe_match_fullscreen_and_settle(tmp_path: Path):
@@ -2529,6 +2531,13 @@ def test_probe_match_fullscreen_and_settle(tmp_path: Path):
     # The rendered (copy-paste) command keeps the settle as ONE quoted argument, so its & and >
     # reach ccxxmake's system() call instead of the shell the operator pastes into.
     assert f'-C "{settle}"' in calib._probe_match_commands()["ccxxmake"]
+    assert "window_guard" not in calib._probe_match_commands()   # a backlit panel: the recipe's scale stands
+    # The same recipe on an emissive panel: the scaled-up window would be dimmed by its power
+    # limiter, so the scale is dropped and the commands say why (the settle stays).
+    calib.display = dc.replace(calib.display, panel=dc.replace(calib.display.panel, tech="QD-OLED"))
+    guarded = calib._probe_match_commands()
+    assert "-P" not in guarded["ccxxmake_argv"] and "-C" in guarded["ccxxmake_argv"]
+    assert "emissive" in guarded["window_guard"]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="the settle command is a cmd.exe line")

@@ -98,9 +98,23 @@ class CorrectionRecord:
     # recorded | owner-confirmed (a hand migration) | legacy-filename-tag | legacy-untagged-assumed-SDR
     # — only the legacy-* values are surfaced as inferences.
     mode_source: Optional[str] = None
+    # What the correction file IS (None on records written before these existed; left out of the
+    # saved file while None, so an untouched record round-trips byte for byte):
+    correction_kind: Optional[str] = None        # "ccmx" | "ccss"
+    correction_sha256: Optional[str] = None      # the file's hash when it was recorded
+    reference_instrument: Optional[str] = None   # the spectrometer (or the CCSS's source) it rests on
+    colorimeter_display_type: Optional[str] = None   # the Argyll -y type it was built for / must be read with
+    capture: Optional[str] = None                # "ccxxmake-window" | "native-patches" | "recorded-file"
+
+    _OPTIONAL_KEYS = ("correction_kind", "correction_sha256", "reference_instrument",
+                      "colorimeter_display_type", "capture")
 
     def as_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        for key in self._OPTIONAL_KEYS:
+            if payload.get(key) is None:
+                payload.pop(key, None)
+        return payload
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "CorrectionRecord":
@@ -118,6 +132,11 @@ class CorrectionRecord:
             strength=(float(d["strength"]) if d.get("strength") is not None else None),
             updated=d.get("updated"),
             mode_source=d.get("mode_source"),
+            correction_kind=d.get("correction_kind"),
+            correction_sha256=d.get("correction_sha256"),
+            reference_instrument=d.get("reference_instrument"),
+            colorimeter_display_type=d.get("colorimeter_display_type"),
+            capture=d.get("capture"),
         )
 
 
@@ -235,6 +254,14 @@ class CorrectionStore:
         rec.mode = _normalize_mode(rec.mode)
         if rec.mode_source is None:
             rec.mode_source = MODE_RECORDED
+        # A writer that re-records the slot around the SAME correction file (the white-point
+        # stage updates the white beside it) keeps what is known about that file: the facts
+        # describe the file, not the write.
+        prev = self._records.get((rec.display, rec.mode))
+        if prev is not None and prev.correction_file and prev.correction_file == rec.correction_file:
+            for key in CorrectionRecord._OPTIONAL_KEYS:
+                if getattr(rec, key) is None:
+                    setattr(rec, key, getattr(prev, key))
         self._records[(rec.display, rec.mode)] = rec
         if save:
             self.save()

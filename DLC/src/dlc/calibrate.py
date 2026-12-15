@@ -137,6 +137,7 @@ from .mhc import SRGB_PRIMARIES, parse_ti3, white_xyz
 from . import hook_routing
 from . import neutral_audit
 from . import panel_emission
+from . import probe_match_native
 from . import stack_registry
 from . import thermal_align
 from . import verify_holdout
@@ -477,6 +478,14 @@ PATCH_WINDOW_TOLERANCE_ABS = 0.5
 PATCH_WINDOW_TOLERANCE_REL = 0.10
 # The TV-cal ABL-safe window an emissive panel is advised to run at when its profile names none.
 ABL_SAFE_WINDOW_AREA_PCT = 10.0
+# Native probe-match: the colorimeter-to-spectrometer luminance ratio is about the same on white,
+# red, green and blue when both instruments read the same spot. What an uncorrected colorimeter
+# does on its own: the corrections made for five real displays imply a max/min of 1.01-1.04 on
+# LCDs (mini-LED and edge-lit) and up to 1.18 on a WOLED. A max/min above this says an instrument
+# was off the patch for part of the capture: the build seam then recommends keeping the current
+# correction. It cannot see an instrument that was off the patch for the WHOLE capture (every
+# ratio moves alike): the stage digest carries every patch's ratio for whoever judges that.
+NATIVE_PROBE_RATIO_SPREAD = 1.25
 
 
 def _same_window(a: Any, b: Any) -> bool:
@@ -3626,6 +3635,15 @@ class Calibration:
                         f"{others} only, which a {mode} run never borrows) and the profile YAML "
                         f"names none — this run would meter RAW. Abort and record/build the {mode} "
                         f"correction ({build}), or proceed raw?", "abort", "raw_other_mode")
+            if panel_emission.panel_class(self.display).is_emissive:
+                # An uncorrected colorimeter on an OLED's narrow primaries is a white-point error
+                # the whole calibration is then built on: not a default to proceed with.
+                return (f"no colorimeter correction exists for {name}, an emissive ({self.display.panel.tech}) "
+                        f"panel — this run would meter RAW, and an uncorrected colorimeter reads an OLED's "
+                        f"primaries and white wrong by a visible amount. Abort and give this display a "
+                        f"correction first: build one ({build}), or record a CCSS made for this panel type "
+                        f"(`python -m dlc.probe_match_native record`). Proceed raw only to look at the panel, "
+                        f"not to calibrate it.", "abort", "raw_none")
             return (f"no colorimeter correction exists for {name} — this run meters RAW (a mini-LED/"
                     f"QD/OLED panel's primaries read wrong without one). Proceed raw, or abort and "
                     f"build one first ({build})?", "proceed", "raw_none")
@@ -3942,8 +3960,19 @@ class Calibration:
         if pm.high_res:
             cc.append("-H")
         cc.append("-F")
-        if pm.patch_scale:                                  # -P ho,vo,ss: centered, scaled large ⇒ ~fullscreen
-            cc += ["-P", f"0.5,0.5,{pm.patch_scale:g}"]
+        # The window is guarded like the run's: a recipe that scales the patch up (a mini-LED
+        # wants every zone lit) would have an emissive panel's power limiter dim every patch the
+        # correction is built from. There the scale is dropped (Argyll's own window is a small
+        # one) and the digest says so.
+        window_guard: Optional[str] = None
+        patch_scale = pm.patch_scale
+        if patch_scale and patch_scale > 1.0 and panel_emission.panel_class(self.display).is_emissive:
+            window_guard = (f"the recipe's patch_scale {patch_scale:g} (a near full-screen patch) is not used "
+                            f"on an emissive panel: its power limiter dims a large bright picture, and the "
+                            f"correction would be built from dimmed reads. ccxxmake's own small window is used.")
+            patch_scale = None
+        if patch_scale:                                     # -P ho,vo,ss: centered, scaled large ⇒ ~fullscreen
+            cc += ["-P", f"0.5,0.5,{patch_scale:g}"]
         if pm.settle_seconds and pm.settle_seconds > 0:
             # ccxxmake runs -C each time a colour is SET (before measuring); use it as a
             # per-patch settle. ping is the reliable Windows sleep (n pings ≈ n-1 s).
@@ -3954,10 +3983,13 @@ class Calibration:
         cc += ["-I", name, "-E", desc, str(ccmx_out)]
         # white-SPD capture with the spectrometer (one high-res emissive read on a white field).
         sp: list[Any] = [spotread, "-c", pm.spectro_port, "-e", "-x", "-H", "-O", str(white_sp)]
-        return {"ccxxmake_argv": [str(a) for a in cc], "ccxxmake": _render_cmd(cc),
+        cmds = {"ccxxmake_argv": [str(a) for a in cc], "ccxxmake": _render_cmd(cc),
                 "ccmx_out": str(ccmx_out), "white_spd_argv": [str(a) for a in sp],
                 "white_spd_cmd": _render_cmd(sp), "white_sp": str(white_sp),
                 "kind": pm.kind, "display_tech": pm.display_tech, "spectro_port": pm.spectro_port}
+        if window_guard:
+            cmds["window_guard"] = window_guard
+        return cmds
 
     def _ingest_correction(self, data: dict[str, Any]) -> None:
         """Ingest the operator-produced ``.ccmx`` (+ optional ``white.sp``) and persist it
@@ -3992,7 +4024,14 @@ class Calibration:
             observer=(prior.observer if prior else None),
             anchor=(prior.anchor if prior else None),
             strength=(prior.strength if prior else None),
-            updated=self.run_date.isoformat()))
+            updated=self.run_date.isoformat(),
+            # What the file is, so a later run can tell a CCSS from a CCMX, see that the file
+            # changed under it, and read the colorimeter in the display type it was built for.
+            correction_kind=(ccmx.suffix.lower().lstrip(".") or None),
+            correction_sha256=probe_match_native.file_sha256(ccmx),
+            reference_instrument=data.get("reference_instrument"),
+            colorimeter_display_type=self.display.probe_match.colorimeter_display_type,
+            capture=data.get("capture") or "ccxxmake-window"))
         self.ctx.log(f"ingested {self.mode} correction {ccmx.name}"
                      + (f" + white SPD {white_sp.name} (SPD double-duty)" if spd_ok else ""))
 
@@ -4005,7 +4044,13 @@ class Calibration:
         to native by :meth:`stage_clear_native`. The operator follows the window's
         place→calibrate→measure→swap→measure prompts; on resume the core **ingests** the
         produced ``.ccmx`` → persists it to the store as the active correction. ``done``
-        ingests, ``skip`` keeps the current correction, ``abort`` ends the build."""
+        ingests, ``skip`` keeps the current correction, ``abort`` ends the build.
+
+        With native capture (``--probe-capture native``) the run's own patch generator and the
+        two instruments are read here instead (:meth:`_stage_probe_match_native`)."""
+        if self._probe_capture_kind() == "native":
+            return self._stage_probe_match_native()
+
         def run() -> StageOutcome:
             cmds = self._probe_match_commands()
             launch = self._probe_launcher(cmds)
@@ -4033,6 +4078,8 @@ class Calibration:
                       "spectro_port": cmds["spectro_port"], "ccxxmake": cmds["ccxxmake"],
                       "launched": opened, "launch": launch, "ccmx_out": cmds["ccmx_out"],
                       "white_sp": cmds["white_sp"], "checklist": checklist}
+            if cmds.get("window_guard"):
+                digest["window_guard"] = cmds["window_guard"]
             return StageOutcome("probe-match", "done", digest=digest, data=cmds)
 
         outcome = self._stage("probe-match", run)
@@ -4044,6 +4091,194 @@ class Calibration:
                       "Resume =done once the .ccmx is written and I'll ingest it."),
             options=("done", "skip", "abort"), recommendation="done", digest=outcome.digest)),
             stage="probe-match", message="aborted at the correction build")
+        if decision.choice == "done":
+            self._ingest_correction(outcome.data or outcome.digest)
+        return outcome
+
+    # -- native capture: the run's own patches, read by both instruments (dlc.probe_match_native) --
+    # Set by the live CLI after construction (tests inject them). ``probe_capture`` is "native" or
+    # None (the ccxxmake window). ``native_probe`` carries the seams: ``reference_measure`` (the
+    # spectrometer: presents a patch, reads XYZ + spectrum), ``target_measure`` (the colorimeter,
+    # uncorrected; not needed for a CCSS), their instrument names, and optionally ``runner`` (how
+    # ``ccxxmake -f`` is run).
+    probe_capture: Optional[str] = None
+    native_probe: Any = None
+
+    def _probe_capture_kind(self) -> str:
+        """``"native"`` or ``"window"`` for this build. A build that started native stays native:
+        the choice is in the run record, and a resume that does not ask for it again is refused
+        (the captured files would be ignored and a ccxxmake window opened instead)."""
+        stored = self.calib.get("probe_match_capture")
+        asked = "native" if str(self.probe_capture or "").lower() == "native" else None
+        if stored == "native" and asked is None:
+            raise CalibrationAborted(StageOutcome(
+                "probe-match", "aborted",
+                digest={"message": "this correction build captures native patches: resume it with "
+                                   "--probe-capture native (and the same --dogegen-server)."}))
+        if asked == "native" and stored != "native":
+            self.calib["probe_match_capture"] = "native"
+            self._save()
+        return "native" if asked else "window"
+
+    def _native_probe_transfer(self) -> Transfer:
+        """The transfer the native patches are encoded with: the mode's target, for its bit depth
+        and its signal-to-code map only (the panel is native; no white or gamma is applied)."""
+        target = self.target_name or self.display.target_name(self.mode)
+        if not target:
+            raise CalibrationAborted(StageOutcome(
+                "probe-match", "aborted",
+                digest={"message": f"display {self.monitor} has no {self.mode} target: it is needed only "
+                                   "for the patch encoding (bit depth); add one to the profile."}))
+        return self.profile.transfer_for(target, bit_depth=self.bit_depth)
+
+    def _native_capture(self, key: str, role: str) -> StageOutcome:
+        """One instrument's pass over the native patches, as a memoised stage (a resume after the
+        swap seam never re-reads the spectrometer). The reads live in the stage record; the
+        ``.ti3`` files are written at build time from both."""
+        def run() -> StageOutcome:
+            seams = self.native_probe
+            measure = getattr(seams, f"{role}_measure", None)
+            if measure is None:
+                raise CalibrationAborted(StageOutcome(
+                    key, "aborted", digest={"message": f"no {role} instrument is wired for native capture"}))
+            transfer = self._native_probe_transfer()
+            patches = probe_match_native.native_patches(
+                transfer, self.mode, signal=self.display.quirks.get("probe_match_signal"))
+            live = self.liveness
+
+            def instrumented(patch: MeasurePatch) -> Reading:
+                live.activity(key)
+                live.check(key)
+                reading = measure(patch)
+                if reading.ok:
+                    live.progress(key)
+                self.runlog.patch_read(key, seq=0, role=f"probe-{role}", label=patch.label,
+                                       rgb=list(patch.rgb), signal=[round(float(c), 5) for c in patch.signal],
+                                       Y=(round(reading.xyz[1], 4) if reading.ok and reading.xyz else None),
+                                       xy=_reading_xy(reading), ok=bool(reading.ok), disposition="probe")
+                return reading
+
+            try:
+                reads = probe_match_native.capture(
+                    instrumented, patches, max_cv=transfer.max_cv,
+                    need_spectrum=(role == "reference" and self.display.probe_match.kind == "ccss"))
+            except probe_match_native.CaptureError as exc:
+                raise CalibrationAborted(StageOutcome(
+                    key, "aborted", digest={"message": f"native probe-match capture ({role}): {exc}"}))
+            finally:
+                self._park_idle(f"{key} done")
+            rows = [{"label": r.label, "rgb": list(r.rgb), "device_pct": [round(v, 4) for v in r.device_pct],
+                     "xyz": [float(v) for v in r.xyz],
+                     "spectrum": ({"start_nm": r.spectrum.start_nm, "end_nm": r.spectrum.end_nm,
+                                   "values": list(r.spectrum.values)} if r.spectrum is not None else None)}
+                    for r in reads]
+            digest = {"role": role, "patches": [{"label": r.label, "rgb": list(r.rgb),
+                                                 "nits": round(r.xyz[1], 3),
+                                                 "spectrum_bands": r.spectrum.bands if r.spectrum else None}
+                                                for r in reads]}
+            return StageOutcome(key, "done", digest=digest, data={"reads": rows})
+        return self._stage(key, run)
+
+    @staticmethod
+    def _native_reads(outcome: StageOutcome) -> list[probe_match_native.NativeRead]:
+        out = []
+        for row in (outcome.data or {}).get("reads") or []:
+            spec = row.get("spectrum")
+            out.append(probe_match_native.NativeRead(
+                label=row["label"], rgb=tuple(row["rgb"]), device_pct=tuple(row["device_pct"]),
+                xyz=tuple(row["xyz"]),
+                spectrum=(probe_match_native.Spectrum(spec["start_nm"], spec["end_nm"], tuple(spec["values"]))
+                          if spec else None)))
+        return out
+
+    def _stage_probe_match_native(self) -> StageOutcome:
+        """The correction from the run's own native patches: the patch generator shows white, red,
+        green and blue in this mode (an HDR build shows HDR patches) in the run's window, the
+        spectrometer reads them, the operator swaps, the colorimeter reads them uncorrected, and
+        ``ccxxmake -f`` computes the file. Three seams: instrument placed, instruments swapped
+        (CCMX only), and the build's evidence before it is ingested."""
+        seams = self.native_probe
+        if seams is None:
+            raise CalibrationAborted(StageOutcome(
+                "probe-match", "aborted",
+                digest={"message": "native capture needs the patch generator and the instruments: start the "
+                                   "patch daemon and run `--flow build-correction --probe-capture native "
+                                   "--dogegen-server HOST:PORT`."}))
+        pm = self.display.probe_match
+        kind = pm.kind
+        cmds = self._probe_match_commands()
+        window = self._patch_window_size_check()
+        ref_name = getattr(seams, "reference_instrument", None) or "spectrometer"
+        tgt_name = getattr(seams, "target_instrument", None) or self.profile.meter.model or "colorimeter"
+        base = {"capture": "native-patches", "kind": kind, "mode": self.mode, "ccmx_out": cmds["ccmx_out"],
+                "window": {k: window.get(k) for k in ("known", "area_pct", "patch_size_pct", "emissive", "reasons")}}
+        # 1. the spectrometer is on the patch window (and the window is right for this panel)
+        window_note = (f" The patch window needs a decision first: {window['question']}" if window.get("seam") else "")
+        self._abort_if(self.adjudicate(AdjudicationRequest(
+            key="probe-match:reference", seam=SEAM_PROBE_MATCH, stage="probe-match",
+            question=(f"Native correction build for {self.display.name} ({self.mode}, {kind.upper()}): the patch "
+                      f"generator will show white, red, green and blue. Calibrate the spectrometer ({ref_name}) "
+                      f"on its tile, set it to measure, and place it flat on the patch window on monitor "
+                      f"{self.monitor}. Resume =ready when it is in place." + window_note),
+            options=("ready", "abort"),
+            recommendation=("abort" if window.get("seam") and window.get("recommendation") == "abort" else "ready"),
+            digest=base)), stage="probe-match", message="aborted before the reference capture")
+        reference = self._native_capture("probe-match:reference-capture", "reference")
+        target: Optional[StageOutcome] = None
+        if kind != "ccss":
+            # 2. the colorimeter takes the spectrometer's place
+            self._abort_if(self.adjudicate(AdjudicationRequest(
+                key="probe-match:swap", seam=SEAM_PROBE_MATCH, stage="probe-match",
+                question=(f"The spectrometer's reads are in. Lift it and put the colorimeter ({tgt_name}) on the "
+                          f"SAME spot of the patch window. Resume =ready when it is in place."),
+                options=("ready", "abort"), recommendation="ready",
+                digest={**base, "reference": reference.digest})),
+                stage="probe-match", message="aborted before the colorimeter capture")
+            target = self._native_capture("probe-match:target-capture", "target")
+
+        def run() -> StageOutcome:
+            argyll_dir = self.profile.paths.get("argyll")
+            ccxxmake = str(Path(argyll_dir) / "ccxxmake.exe") if argyll_dir else "ccxxmake.exe"
+            name = pm.display_name or self.display.name
+            built = probe_match_native.build_correction(
+                ccxxmake=ccxxmake, kind=kind, out_dir=self.ctx.root / "probe_match", output=cmds["ccmx_out"],
+                reference=self._native_reads(reference),
+                target=self._native_reads(target) if target is not None else None,
+                reference_instrument=ref_name, target_instrument=tgt_name,
+                colorimeter_display_type=pm.colorimeter_display_type,
+                colorimeter_base_id=self.display.quirks.get("probe_match_base_id"),
+                display_tech=pm.display_tech, display_name=name,
+                description=f"DLC {name} {self.mode} {kind.upper()} (native patches: {ref_name} x {tgt_name})",
+                runner=getattr(seams, "runner", None))
+            if not built.ok:
+                raise CalibrationAborted(StageOutcome(
+                    "probe-match", "aborted",
+                    digest={"message": f"ccxxmake could not build the correction from the native reads: "
+                                       f"{built.error}. The reads are kept ({built.reference_ti3}); see "
+                                       f"{built.log}.", "build": built.as_dict()}))
+            digest = {**base, "build": built.as_dict(), "reference": reference.digest,
+                      "target": target.digest if target is not None else None,
+                      "hardware_note": "native capture has not been compared against a ccxxmake window build on "
+                                       "this rig: compare the first one (python -m dlc.probe_match_native compare)"}
+            return StageOutcome("probe-match", "done", digest=digest,
+                                data={"ccmx_out": cmds["ccmx_out"], "white_sp": "", "capture": "native-patches",
+                                      "reference_instrument": ref_name})
+
+        outcome = self._stage("probe-match", run)
+        agreement = ((outcome.digest.get("build") or {}).get("agreement") or {})
+        spread = agreement.get("luminance_ratio_spread")
+        # The two instruments read the same light: a luminance ratio that differs by patch says one
+        # of them was not on the patch (or not on the same window) for part of the capture.
+        suspicious = bool(spread and spread > NATIVE_PROBE_RATIO_SPREAD)
+        decision = self._abort_if(self.adjudicate(AdjudicationRequest(
+            key="probe-match:build", seam=SEAM_PROBE_MATCH, stage="probe-match",
+            question=(f"The {kind.upper()} was built from native {self.mode} patches ({cmds['ccmx_out']}). "
+                      + (f"The colorimeter-to-spectrometer luminance ratio differs by patch (max/min {spread:g}): "
+                         f"one instrument may not have been on the patch for every read. " if suspicious else "")
+                      + "done = record it as this display's correction for this mode; skip = keep the current "
+                        "correction; abort = end the build."),
+            options=("done", "skip", "abort"), recommendation=("skip" if suspicious else "done"),
+            digest=outcome.digest)), stage="probe-match", message="aborted at the correction build")
         if decision.choice == "done":
             self._ingest_correction(outcome.data or outcome.digest)
         return outcome
@@ -14076,9 +14311,22 @@ def _auto_on_live_measuring_run(args: Any) -> bool:
     ONLY — never a hardware run (DESIGN LAW). ``main()`` always connects to the live pipe and builds a
     real meter + presenter for any MEASURING flow, so ``--auto`` there is the forbidden autonomous
     hardware run. True ⇒ refuse. ``build-correction`` is operator-driven ccxxmake (no autonomous
-    spotread measurement) and an ``--abort`` just reverts, so both are exempt."""
-    return bool(getattr(args, "auto", False)) and not getattr(args, "abort", False) \
-        and getattr(args, "flow", None) != "build-correction"
+    spotread measurement) and an ``--abort`` just reverts, so both are exempt. A build-correction
+    with NATIVE capture reads both instruments itself: it is a measuring run like any other."""
+    measuring = (getattr(args, "flow", None) != "build-correction"
+                 or str(getattr(args, "probe_capture", None) or "").lower() == "native")
+    return bool(getattr(args, "auto", False)) and not getattr(args, "abort", False) and measuring
+
+
+def meter_display_type_for(record: Any, correction: Optional[str], recipe_type: Optional[str]) -> Optional[str]:
+    """The Argyll display type (``-y``) the run's colorimeter is read with: the type recorded
+    with the ACTIVE correction file when the store's record is about that file, else the
+    display's probe-match recipe type, else None (no ``-y``)."""
+    recorded = getattr(record, "colorimeter_display_type", None)
+    if recorded and correction and getattr(record, "correction_file", None) \
+            and Path(str(record.correction_file)) == Path(str(correction)):
+        return str(recorded)
+    return str(recipe_type) if recipe_type else None
 
 
 def resolve_patch_server(cli_server: Optional[str], cli_keep: bool, state: Mapping[str, Any]) -> dict[str, Any]:
@@ -14372,6 +14620,13 @@ def main(argv: Optional[list[str]] = None) -> int:  # pragma: no cover - live wi
                         help="drive a PERSISTENT dogegen daemon (dlc.dogegen_server) over a local "
                              "socket instead of spawning a window per step — start it once, Alt+Enter "
                              "it fullscreen, reuse it across the whole run (required for 10-bit).")
+    parser.add_argument("--probe-capture", choices=("window", "native"), default=None, dest="probe_capture",
+                        help="build-correction only: how the instruments are read. window (default): Argyll "
+                             "ccxxmake opens its own test window and walks the operator through both "
+                             "instruments. native: the run's patch daemon shows white/red/green/blue in THIS "
+                             "mode (HDR patches for an HDR correction, in the run's window), the spectrometer "
+                             "and then the colorimeter are read here, and ccxxmake -f computes the file. Needs "
+                             "--dogegen-server; a resume must pass it again.")
     parser.add_argument("--keep-dogegen-server", action="store_true", dest="keep_dogegen_server",
                         help="do NOT stop the persistent dogegen daemon when the run finishes "
                              "(default: a terminal run sends it `quit`, closing its window). A "
@@ -14884,6 +15139,13 @@ def main(argv: Optional[list[str]] = None) -> int:  # pragma: no cover - live wi
             store = CorrectionStore.load(correction_store_path(profile, ctx.root))
             correction = active_correction(profile, store, profile.display_for(args.monitor).name, eff_mode)
             ccmx = Path(correction) if correction else None
+            # The colorimeter is read in the display type its correction was built for (Argyll -y:
+            # refresh or non-refresh integration, and the base calibration a CCMX sits on). The
+            # store's record of the active file wins; else the display's probe-match recipe, the
+            # type every correction built here used. Not stated anywhere: no -y, as before.
+            meter_display_type = meter_display_type_for(
+                store.get(profile.display_for(args.monitor).name, eff_mode), correction,
+                profile.display_for(args.monitor).probe_match.colorimeter_display_type)
             # DEFAULT (persistent_meter=True): hold ONE interactive spotread open across the whole
             # pass — calibrate once, one reading per trigger. A/B-validated as a true drop-in for the
             # per-spawn path (2026-06-23, PA32UCXR + i1Display3: dE2000 mean 0.030, max 0.087; no bias
@@ -14902,13 +15164,51 @@ def main(argv: Optional[list[str]] = None) -> int:  # pragma: no cover - live wi
                 # drop-in. The caller owns its lifecycle: closed in finally + _stall_kill.
                 if argyll is None:
                     raise SystemExit("measuring flows require profile paths.argyll (the spotread executable)")
-                persistent_meter = argyll.open_persistent(SpotreadRequest(port=port, ccmx_or_ccss=ccmx))
+                persistent_meter = argyll.open_persistent(SpotreadRequest(
+                    port=port, ccmx_or_ccss=ccmx, display_type=meter_display_type))
                 measure = make_persistent_spotread_meter(presenter=presenter, persistent=persistent_meter)
             else:
                 # --legacy-meter: re-spawn + re-calibrate spotread per read (the old per-spawn path).
                 measure = make_spotread_meter(presenter=presenter, spotread=argyll, port=port,
                                               output_dir=ctx.root / "measurements" / "probe",
-                                              ccmx_or_ccss=ccmx)
+                                              display_type=meter_display_type, ccmx_or_ccss=ccmx)
+        native_probe = None
+        if eff_flow == "build-correction" and args.probe_capture == "native":
+            # Native capture: the correction's patches come from the run's patch daemon and both
+            # instruments are read here, one spotread per patch (no persistent meter: the two
+            # instruments take turns, and nothing else holds the colorimeter in this flow).
+            argyll_dir = profile.paths.get("argyll")
+            if not patch_server["address"] or not argyll_dir:
+                print(json.dumps({"error": (
+                    "--probe-capture native needs the patch daemon and Argyll: start "
+                    f"`python -m dlc.dogegen_server --mode {eff_content} --bit-depth {bit_depth} --monitor "
+                    f"{args.monitor}`, pass --dogegen-server HOST:PORT, and set paths.argyll in the profile")}))
+                return 2
+            presenter, daemon_mode, refusal = open_patch_server(patch_server["address"], 0.5,
+                                                                remembered=patch_server["remembered"],
+                                                                log=ctx.log)
+            if refusal:
+                print(json.dumps({"error": refusal, "patch_server": patch_server}))
+                return 2
+            if daemon_mode is not None and (daemon_mode["mode"], daemon_mode["bit_depth"]) != (
+                    eff_content, int(bit_depth)):
+                presenter.close()
+                presenter = None
+                print(json.dumps({"error": (
+                    f"the dogegen daemon runs {daemon_mode['mode']} {daemon_mode['bit_depth']}-bit but this "
+                    f"correction is built from {eff_content} {bit_depth}-bit patches — restart it: python -m "
+                    f"dlc.dogegen_server --mode {eff_content} --bit-depth {bit_depth} --monitor {args.monitor}")}))
+                return 2
+            remember_patch_server(state, patch_server)
+            _common.save_dlc_state(ctx, state)
+            probe_display = profile.display_for(args.monitor)
+            native_probe = probe_match_native.live_seams(
+                presenter=presenter, argyll=Argyll(Path(argyll_dir) / "spotread.exe"),
+                spectro_port=probe_display.probe_match.spectro_port,
+                colorimeter_port=profile.meter.argyll_port, out_dir=ctx.root / "probe_match",
+                kind=probe_display.probe_match.kind, high_res=probe_display.probe_match.high_res,
+                colorimeter_display_type=probe_display.probe_match.colorimeter_display_type,
+                target_instrument=profile.meter.model or "colorimeter")
         # The presenter's patch window (OLED/ABL safety): a mechanical fact the preflight records and
         # guards (preflight:patch-window). An older daemon / unparsable reply → unknown, never a failure.
         patch_window_report: Optional[dict[str, Any]] = None
@@ -15037,6 +15337,8 @@ def main(argv: Optional[list[str]] = None) -> int:  # pragma: no cover - live wi
         # the read-only DisplayConfig reader (the refresh probe also switches modes through it, after its seams).
         # Park during in-process compute (an emissive panel only; Calibration._park_idle decides).
         calib.idle_park = _park
+        calib.probe_capture = args.probe_capture
+        calib.native_probe = native_probe
         if args.probe_spec is not None:
             calib.probe_spec = json.loads(Path(args.probe_spec).read_text(encoding="utf-8"))
         # Every flow records the display's refresh rate at preflight (read-only DisplayConfig); the probe flows also
