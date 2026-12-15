@@ -46,10 +46,11 @@
 // HOLDS: nothing changes during a calibration session, a live edit, an open MHC dialog or a pinned settings vector —
 // the wanted trim is not even updated (a measurement must see the stack it started with). Retried afterwards.
 //
-// RE-READING THE DIP: the DLC folder scan (dlc_scan.h, off the GUI thread) is asked for on every WM_DISPLAYCHANGE (a
-// refresh switch), the switch / RELOAD on the MHC tab, a layers.set refresh_trim, and by the DLC tab while it is shown;
-// a scan whose dip_store.json changed resolves every display again (dlc::SetDipListener). One synchronous read at
-// startup, so the first bakes already know the trim.
+// RE-READING THE DIP: a DIP-only refresh (dlc::RequestDipRefresh, off the GUI thread: dip_store.json alone, never the
+// DLC folder's runs or results) is asked for on every WM_DISPLAYCHANGE (a refresh switch), the switch / RELOAD on the
+// MHC tab and a layers.set refresh_trim; the DLC tab's full scans (while it is shown) read it too. Either one whose
+// dip_store.json changed resolves every display again (dlc::SetDipListener). One synchronous read at startup, so the
+// first bakes already know the trim; it seeds dlc::CurrentDip, the snapshot every reconcile reads.
 
 #include "types.h"
 #include "dlc/dlc_data.h"
@@ -130,12 +131,13 @@ struct RefreshTrimStatus {
 };
 std::vector<RefreshTrimStatus> GetRefreshTrimStatus();
 
-// GUI thread, once the main window exists, before anything bakes an HDR profile: the DIP listener, one synchronous read
-// of the DIP (the scan worker answers later), and a scan request.
+// GUI thread, once the main window exists, before anything bakes an HDR profile: the DIP listener and one synchronous
+// read of the DIP, seeded into dlc::CurrentDip. No scan of the DLC folder is asked for.
 void InitRefreshTrim();
 // Any thread: resolve every display again on the GUI thread (coalesced, WM_REFRESH_TRIM).
 void RequestRefreshTrim();
-// GUI thread: ask the DLC folder scan to read the folder again (the DIP); a changed DIP resolves every display again.
+// GUI thread: ask the scan worker to read dip_store.json again (dlc::RequestDipRefresh: that file only); a changed DIP
+// resolves every display again.
 void RequestRefreshTrimDipScan();
 // GUI thread: resolve each live display's trim (its rate, its DIP section) and put the matching HDR variant on.
 // Waits out the holds and the profile maintenance, backs off after a failed swap (REFRESH_TRIM_TIMER_ID); `why`

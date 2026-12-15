@@ -230,12 +230,6 @@ std::atomic<bool> g_requestPending{ false };
 std::mutex g_statusMutex;
 std::vector<RefreshTrimStatus> g_status;
 
-// The startup read (InitRefreshTrim), used until the first DLC folder scan publishes. GUI thread.
-bool g_primed = false;
-std::wstring g_primedFolder;
-bool g_primedDip = false;
-dlc::DipStoreData g_primedData;
-
 bool g_exiting = false;
 int g_failures = 0;
 ULONGLONG g_retryNotBefore = 0;
@@ -296,23 +290,25 @@ void RequestRefreshTrim() {
 }
 
 void RequestRefreshTrimDipScan() {
-    // The worker resolves the folder (the candidates' file checks never run on this thread) and scans it.
-    dlc::RequestScan(g_dlcFolder, dlc::FolderCandidates(ExeDir(), g_dlcFolderLast, dlc::UserHome()));
+    // The worker resolves the folder (the candidates' file checks never run on this thread) and reads its
+    // dip_store.json only: no run or results folder is listed (that is the DLC tab's full scan).
+    dlc::RequestDipRefresh(g_dlcFolder, dlc::FolderCandidates(ExeDir(), g_dlcFolderLast, dlc::UserHome()));
 }
 
 void InitRefreshTrim() {
     dlc::SetDipListener([]() { RequestRefreshTrim(); });
-    // One synchronous read before the first bakes (the worker's scan answers asynchronously): the folder the scan
-    // would read, its dip_store.json only.
-    bool detected = false;
-    g_primedFolder = dlc::ResolveFolder(g_dlcFolder, dlc::FolderCandidates(ExeDir(), g_dlcFolderLast, dlc::UserHome()), &detected);
+    // One synchronous read before the first bakes: the folder a scan would read, its dip_store.json only. It seeds the
+    // DIP snapshot (dlc::CurrentDip), so a later scan of the same file does not resolve every display again, and no
+    // scan is asked for here: the DLC folder's runs and results are read only when the DLC tab is shown.
+    const std::wstring folder =
+        dlc::ResolveFolder(g_dlcFolder, dlc::FolderCandidates(ExeDir(), g_dlcFolderLast, dlc::UserHome()));
+    dlc::DipStoreData data;
     uint64_t hash = 0;
-    g_primedDip = dlc::ReadDipStore(g_primedFolder, g_primedData, hash);
-    g_primed = true;
-    std::wcout << L"[Refresh trim] DIP " << (g_primedDip ? L"read from " : L"not found in ")
-               << (g_primedFolder.empty() ? std::wstring(L"(no DLC folder)") : g_primedFolder) << L": "
-               << g_primedData.refresh.size() << L" refresh response(s)" << std::endl;
-    RequestRefreshTrimDipScan();
+    const bool found = dlc::ReadDipStore(folder, data, hash);
+    dlc::SeedPrimedDip(folder, found, data, hash);
+    std::wcout << L"[Refresh trim] DIP " << (found ? L"read from " : L"not found in ")
+               << (folder.empty() ? std::wstring(L"(no DLC folder)") : folder) << L": "
+               << data.refresh.size() << L" refresh response(s)" << std::endl;
 }
 
 bool SetRefreshTrimEnabled(int monitor, bool on) {
@@ -380,12 +376,11 @@ void ReconcileRefreshTrim(const char* why) {
         if (!anyOn) return;
     }
 
-    // The DIP: the newest scan's, else the startup read.
-    const std::shared_ptr<const dlc::Data> d = dlc::Current();
-    const bool scanned = d->request != 0 || !g_primed;
-    const bool haveFolder = scanned ? !d->folder.empty() : !g_primedFolder.empty();
-    const bool dipFound = scanned ? d->dipFound : g_primedDip;
-    const std::vector<dlc::DipRefreshSection>& sections = scanned ? d->dip.refresh : g_primedData.refresh;
+    // The DIP: the newest read of it (the startup seed, a DIP-only refresh or a full scan of the DLC folder).
+    const std::shared_ptr<const dlc::DipSnapshot> dip = dlc::CurrentDip();
+    const bool haveFolder = !dip->folder.empty();
+    const bool dipFound = dip->found;
+    const std::vector<dlc::DipRefreshSection>& sections = dip->data.refresh;
     const std::string today = Today();
 
     // Holds (read before the settings lock: IsCalibrationOrLiveEditActive takes it). None at exit.

@@ -284,21 +284,24 @@ std::thread g_thread;
 bool g_stop = false;
 std::atomic<bool> g_cancel{ false };   // StopScanner: an in-flight scan returns early
 bool g_scanWanted = false;
+bool g_dipWanted = false;
 struct ScanRequest {
     std::wstring configured;
     std::vector<std::wstring> candidates;
     uint64_t seq = 0;
+    uint64_t order = 0;      // across both kinds of request: which came last
 };
-ScanRequest g_request;       // the newest request (a scan takes the newest one)
+ScanRequest g_request;       // the newest full-scan request (a scan takes the newest one)
+ScanRequest g_dipRequest;    // the newest DIP-only request
+uint64_t g_order = 0;
 std::wstring g_folder;       // the folder the last scan read (worker)
 std::deque<std::wstring> g_patchQueue;
 std::shared_ptr<const Data> g_current = std::make_shared<Data>();
 std::map<std::wstring, std::shared_ptr<const std::vector<Patch>>> g_patches;   // run dir -> patches
 std::function<void()> g_listener;
 std::function<void()> g_dipListener;
-uint64_t g_dipHashPublished = 0;   // the DIP of the last publish (worker; 0 = none)
-std::wstring g_dipFolderPublished;
-bool g_dipPublishedOnce = false;
+std::shared_ptr<const DipSnapshot> g_dip = std::make_shared<DipSnapshot>();   // CurrentDip
+bool g_dipPublishedOnce = false;   // g_dip came from a seed or a publish (the listener's baseline)
 
 void Notify() {
     std::function<void()> fn;
@@ -309,19 +312,30 @@ void Notify() {
     if (fn) fn();
 }
 
-// After a publish: the DIP listener hears of a DIP that differs from the last publish's (the first publish counts).
-void NotifyDip(const Data& d) {
+// Worker: publishes a DIP (a full scan's or a DIP-only refresh's); `answered` = the newest DIP-only request it answers
+// (0: none). The listener hears of a DIP that differs from the seed's or the last publish's (with neither, the first
+// publish counts), after it is readable through CurrentDip.
+void PublishDip(std::shared_ptr<DipSnapshot> s, uint64_t answered) {
     std::function<void()> fn;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        const bool changed = !g_dipPublishedOnce || d.dipHash != g_dipHashPublished ||
-                             NormPath(d.folder) != NormPath(g_dipFolderPublished);
+        s->refresh = answered > g_dip->refresh ? answered : g_dip->refresh;
+        const bool changed = !g_dipPublishedOnce || s->hash != g_dip->hash ||
+                             NormPath(s->folder) != NormPath(g_dip->folder);
         g_dipPublishedOnce = true;
-        g_dipHashPublished = d.dipHash;
-        g_dipFolderPublished = d.folder;
+        g_dip = std::move(s);
         if (changed) fn = g_dipListener;
     }
     if (fn) fn();
+}
+
+std::shared_ptr<DipSnapshot> DipOf(const Data& d) {
+    auto s = std::make_shared<DipSnapshot>();
+    s->folder = d.folder;
+    s->found = d.dipFound;
+    s->data = d.dip;
+    s->hash = d.dipHash;
+    return s;
 }
 
 void WorkerMain() {
@@ -329,21 +343,42 @@ void WorkerMain() {
     for (;;) {
         ScanRequest req;
         std::wstring patchRun;
-        bool scan = false;
+        bool scan = false, dipOnly = false;
+        uint64_t dipAnswered = 0;   // the DIP-only request this job answers (0: none)
         {
             std::unique_lock<std::mutex> lock(g_mutex);
-            g_cv.wait(lock, [] { return g_stop || g_scanWanted || !g_patchQueue.empty(); });
+            g_cv.wait(lock, [] { return g_stop || g_scanWanted || g_dipWanted || !g_patchQueue.empty(); });
             if (g_stop) return;
             if (g_scanWanted) {
                 scan = true;
                 g_scanWanted = false;
                 req = g_request;
+                // The full scan reads dip_store.json too: it answers a pending DIP-only request made before it, or one
+                // for the same folder setting. A later one for another setting still runs after it.
+                if (g_dipWanted && (g_dipRequest.order < req.order ||
+                                    (g_dipRequest.configured == req.configured && g_dipRequest.candidates == req.candidates))) {
+                    g_dipWanted = false;
+                    dipAnswered = g_dipRequest.seq;
+                }
+            } else if (g_dipWanted) {
+                dipOnly = true;
+                g_dipWanted = false;
+                req = g_dipRequest;
+                dipAnswered = req.seq;
             } else {
                 patchRun = g_patchQueue.front();
                 g_patchQueue.pop_front();
             }
         }
-        if (scan) {
+        if (dipOnly) {
+            // dip_store.json and nothing else: no run or results folder is listed, Current stays as it is.
+            const std::wstring resolved = ResolveFolder(req.configured, req.candidates);
+            auto s = std::make_shared<DipSnapshot>();
+            s->folder = !resolved.empty() && IsDir(resolved) ? resolved : std::wstring();   // as ScanFolder sees it
+            s->found = ReadDipStore(s->folder, s->data, s->hash);
+            if (g_cancel.load()) return;
+            PublishDip(std::move(s), dipAnswered);
+        } else if (scan) {
             // Resolved here, not by the caller: a candidate (the last folder used) may sit on a slow or absent drive.
             bool detected = false;
             const std::wstring folder = ResolveFolder(req.configured, req.candidates, &detected);
@@ -362,7 +397,7 @@ void WorkerMain() {
                 g_current = d;
             }
             Notify();
-            NotifyDip(*d);
+            PublishDip(DipOf(*d), dipAnswered);
         } else {
             std::vector<Patch> patches;
             const std::wstring path = PatchMetricsPath(patchRun);
@@ -401,11 +436,47 @@ uint64_t RequestScan(const std::wstring& configured, const std::vector<std::wstr
         g_request.configured = configured;
         g_request.candidates = candidates;
         seq = ++g_request.seq;
+        g_request.order = ++g_order;
         g_scanWanted = true;
         EnsureWorkerLocked();
     }
     g_cv.notify_one();
     return seq;
+}
+
+uint64_t RequestDipRefresh(const std::wstring& configured, const std::vector<std::wstring>& candidates) {
+    uint64_t seq = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_stop) return 0;
+        g_dipRequest.configured = configured;
+        g_dipRequest.candidates = candidates;
+        seq = ++g_dipRequest.seq;
+        g_dipRequest.order = ++g_order;
+        g_dipWanted = true;
+        EnsureWorkerLocked();
+    }
+    g_cv.notify_one();
+    return seq;
+}
+
+void SeedPrimedDip(const std::wstring& folder, bool found, const DipStoreData& data, uint64_t hash) {
+    auto s = std::make_shared<DipSnapshot>();
+    s->folder = !folder.empty() && IsDir(folder) ? folder : std::wstring();   // as ScanFolder sees it
+    s->found = found && !s->folder.empty();
+    if (s->found) {
+        s->data = data;
+        s->hash = hash;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_dipPublishedOnce) return;   // the worker already read it: newer than the caller's read
+    g_dipPublishedOnce = true;
+    g_dip = std::move(s);
+}
+
+std::shared_ptr<const DipSnapshot> CurrentDip() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_dip;
 }
 
 void StopScanner() {
@@ -446,13 +517,15 @@ void ResetScannerForTest() {
     g_stop = false;
     g_cancel.store(false);
     g_scanWanted = false;
+    g_dipWanted = false;
     g_request = ScanRequest();
+    g_dipRequest = ScanRequest();
+    g_order = 0;
     g_folder.clear();
     g_patchQueue.clear();
     g_current = std::make_shared<Data>();
     g_patches.clear();
-    g_dipHashPublished = 0;
-    g_dipFolderPublished.clear();
+    g_dip = std::make_shared<DipSnapshot>();
     g_dipPublishedOnce = false;
 }
 

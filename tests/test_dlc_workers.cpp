@@ -3,7 +3,9 @@
 #include "dlc/dlc_scan.h"
 
 #include <windows.h>
+#include <atomic>
 #include <cstdio>
+#include <fstream>
 #include <memory>
 #include <string>
 
@@ -117,4 +119,202 @@ TEST_CASE("dlc workers: a stop is final, a test reset starts them again") {
     CHECK(dlc::RequestScan(L"", {}) != 0);
     dlc::ResetScannerForTest();
     dlc::ResetLiveWatchForTest();
+}
+
+// ============================================================================
+// The DIP alone (dlc::RequestDipRefresh, dlc::SeedPrimedDip, dlc::CurrentDip): the refresh trim re-reads
+// dip_store.json on every display change. It used to ask for a full scan, which lists every runs\* and results\*
+// folder (hundreds) at startup, minimized, and on every refresh switch. A DIP-only refresh reads that one file and
+// leaves the full scan's snapshot (Current) alone; the startup read is a seed, so a later full scan of the same file
+// does not resolve every display again.
+// ============================================================================
+
+namespace {
+
+std::wstring DipFixtureDir(const wchar_t* tag) {
+    wchar_t base[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, base);
+    const std::wstring dir = std::wstring(base) + L"dlut_dlc_dip_" + tag + L"_" + std::to_wstring(GetCurrentProcessId());
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+void WriteText(const std::wstring& path, const std::string& text) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f << text;
+}
+
+void RemoveDipFixture(const std::wstring& dir) {
+    DeleteFileW((dir + L"\\dip_store.json").c_str());
+    DeleteFileW((dir + L"\\calibration_profile.yaml").c_str());
+    RemoveDirectoryW(dir.c_str());
+}
+
+// The worker runs one job at a time, a patch list after every scan and DIP refresh asked for before it: once a patch
+// list asked for now is in, every earlier job (and its listener call) is done.
+bool DrainWorker() {
+    static int n = 0;
+    return WaitAnswered(MissingRun() + L"_drain" + std::to_wstring(++n), true, false);
+}
+
+bool WaitDip(uint64_t seq) {
+    for (int i = 0; i < 3000; i++) {
+        if (dlc::CurrentDip()->refresh >= seq) return DrainWorker();
+        Sleep(10);
+    }
+    return false;
+}
+
+bool WaitScan(uint64_t seq) {
+    for (int i = 0; i < 3000; i++) {
+        if (dlc::Current()->request >= seq) return DrainWorker();
+        Sleep(10);
+    }
+    return false;
+}
+
+std::atomic<int> g_dipCalls{ 0 };
+void CountDipCalls() {
+    g_dipCalls = 0;
+    dlc::SetDipListener([] { g_dipCalls++; });
+}
+
+constexpr const char* kDipA = "{\"displays\": {}}";
+constexpr const char* kDipB = "{\"displays\": {}, \"schema\": 2}";
+
+}  // namespace
+
+TEST_CASE("dlc workers: a DIP-only refresh reads dip_store.json and never the full scan") {
+    if (ProbeRequested()) return;
+    dlc::ResetScannerForTest();
+    CountDipCalls();
+    const std::wstring dir = DipFixtureDir(L"refresh");
+    DeleteFileW((dir + L"\\dip_store.json").c_str());
+    const std::shared_ptr<const dlc::Data> before = dlc::Current();
+
+    // No file yet: published (the first publish counts with no seed), nothing found.
+    uint64_t seq = dlc::RequestDipRefresh(dir, {});
+    REQUIRE(seq != 0);
+    REQUIRE(WaitDip(seq));
+    CHECK(g_dipCalls.load() == 1);
+    CHECK(dlc::NormPath(dlc::CurrentDip()->folder) == dlc::NormPath(dir));
+    CHECK_FALSE(dlc::CurrentDip()->found);
+    CHECK(dlc::CurrentDip()->hash == 0);
+
+    // The file appears: the listener hears of it.
+    WriteText(dir + L"\\dip_store.json", kDipA);
+    REQUIRE(WaitDip(seq = dlc::RequestDipRefresh(dir, {})));
+    CHECK(g_dipCalls.load() == 2);
+    CHECK(dlc::CurrentDip()->found);
+    const uint64_t hashA = dlc::CurrentDip()->hash;
+    CHECK(hashA != 0);
+
+    // Read again, unchanged: silent. Found through the candidates (the same folder): silent too.
+    REQUIRE(WaitDip(seq = dlc::RequestDipRefresh(dir, {})));
+    CHECK(g_dipCalls.load() == 2);
+    WriteText(dir + L"\\calibration_profile.yaml", "display: x\n");
+    REQUIRE(WaitDip(seq = dlc::RequestDipRefresh(L"", { dir + L"\\missing", dir })));
+    CHECK(g_dipCalls.load() == 2);
+    CHECK(dlc::NormPath(dlc::CurrentDip()->folder) == dlc::NormPath(dir));
+
+    // The file changes: heard.
+    WriteText(dir + L"\\dip_store.json", kDipB);
+    REQUIRE(WaitDip(seq = dlc::RequestDipRefresh(dir, {})));
+    CHECK(g_dipCalls.load() == 3);
+    CHECK(dlc::CurrentDip()->hash != hashA);
+
+    // A folder that is not there is no folder (as a full scan sees it): heard, nothing found.
+    REQUIRE(WaitDip(seq = dlc::RequestDipRefresh(dir + L"\\missing", {})));
+    CHECK(g_dipCalls.load() == 4);
+    CHECK(dlc::CurrentDip()->folder.empty());
+    CHECK_FALSE(dlc::CurrentDip()->found);
+
+    // The full scan's snapshot was never touched: no scan ran, the interface sees none.
+    CHECK(dlc::Current() == before);
+    CHECK(dlc::Current()->request == 0);
+    CHECK(dlc::Current()->folder.empty());
+
+    dlc::ResetScannerForTest();
+    RemoveDipFixture(dir);
+}
+
+TEST_CASE("dlc workers: the startup seed is the baseline a later full scan is compared with") {
+    if (ProbeRequested()) return;
+    dlc::ResetScannerForTest();
+    CountDipCalls();
+    const std::wstring dir = DipFixtureDir(L"seed");
+    WriteText(dir + L"\\dip_store.json", kDipA);
+
+    dlc::DipStoreData data;
+    uint64_t hash = 0;
+    REQUIRE(dlc::ReadDipStore(dir, data, hash));
+    dlc::SeedPrimedDip(dir, true, data, hash);
+    CHECK(g_dipCalls.load() == 0);                                   // a seed is the caller's own read: never heard
+    CHECK(dlc::CurrentDip()->found);
+    CHECK(dlc::CurrentDip()->hash == hash);
+    CHECK(dlc::CurrentDip()->refresh == 0);
+    CHECK(dlc::Current()->request == 0);                      // no scan ran
+
+    // The DLC tab's full scan reads the same file: no spurious reconcile.
+    uint64_t seq = dlc::RequestScan(dir, {});
+    REQUIRE(WaitScan(seq));
+    CHECK(g_dipCalls.load() == 0);
+    CHECK(dlc::Current()->request == seq);
+    CHECK(dlc::CurrentDip()->hash == hash);
+
+    // The file changes: the next full scan is heard and publishes the DIP.
+    WriteText(dir + L"\\dip_store.json", kDipB);
+    REQUIRE(WaitScan(seq = dlc::RequestScan(dir, {})));
+    CHECK(g_dipCalls.load() == 1);
+    CHECK(dlc::CurrentDip()->found);
+    CHECK(dlc::CurrentDip()->hash != hash);
+    CHECK(dlc::CurrentDip()->hash == dlc::Current()->dipHash);
+
+    // A seed after a publish is older than what the worker read: ignored.
+    dlc::SeedPrimedDip(L"", false, dlc::DipStoreData(), 0);
+    CHECK(dlc::CurrentDip()->found);
+
+    // A full scan asked for with a DIP refresh answers it, whichever the worker takes first.
+    const uint64_t dipSeq = dlc::RequestDipRefresh(dir, {});
+    seq = dlc::RequestScan(dir, {});
+    REQUIRE(WaitScan(seq));
+    REQUIRE(WaitDip(dipSeq));
+    CHECK(g_dipCalls.load() == 1);
+
+    dlc::ResetScannerForTest();
+    RemoveDipFixture(dir);
+}
+
+TEST_CASE("dlc workers: a test reset forgets the DIP snapshot and the seed") {
+    if (ProbeRequested()) return;
+    dlc::ResetScannerForTest();
+    CountDipCalls();
+    const std::wstring dir = DipFixtureDir(L"reset");
+    WriteText(dir + L"\\dip_store.json", kDipA);
+    REQUIRE(WaitDip(dlc::RequestDipRefresh(dir, {})));
+    CHECK(g_dipCalls.load() == 1);
+    CHECK(dlc::CurrentDip()->found);
+
+    dlc::ResetScannerForTest();
+    CHECK(dlc::CurrentDip()->folder.empty());
+    CHECK_FALSE(dlc::CurrentDip()->found);
+    CHECK(dlc::CurrentDip()->hash == 0);
+    CHECK(dlc::CurrentDip()->refresh == 0);
+
+    // The listener went with it, and a seed is accepted again (nothing published since the reset).
+    dlc::DipStoreData data;
+    uint64_t hash = 0;
+    REQUIRE(dlc::ReadDipStore(dir, data, hash));
+    dlc::SeedPrimedDip(dir, true, data, hash);
+    CHECK(dlc::CurrentDip()->hash == hash);
+    const uint64_t seq = dlc::RequestDipRefresh(dir, {});
+    CHECK(seq == 1);                                          // the request numbers start again
+    REQUIRE(WaitDip(seq));
+    CHECK(g_dipCalls.load() == 1);
+
+    // After a stop nothing is asked for.
+    dlc::StopScanner();
+    CHECK(dlc::RequestDipRefresh(dir, {}) == 0);
+    dlc::ResetScannerForTest();
+    RemoveDipFixture(dir);
 }
