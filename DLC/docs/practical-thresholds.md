@@ -25,44 +25,55 @@ convention for ΔE2000. Amber means "likely visible where content lives", never 
 
 **What it is.** ERROR BY LEVEL, the score and WORST MISSES weight errors by where film content lives. A run that
 measured a content-sampled set (`results/practical_sequence_2026-10-09`) uses its per-patch weights. Otherwise the
-band shares come from the 2026-10-09 survey of the owner's library (`results/practical_score_2026-10-09`): HDR live
-action < 1 / 1–10 / 10–100 / 100–203 / > 203 nit = 51.9 / 25.7 / 17.9 / 2.7 / 1.8 %. That is 27 titles, title-equal,
-letterbox bars excluded.
+band shares come from the 2026-10-16 survey (`results/practical_score_2026-10-16`, page
+https://claude.ai/artifact/XQwvmWR6MsJXnLK15KhX9e):
 
-**How stable it is** (per-title histograms; `results/practical_score_2026-10-09/sensitivity.py`, 2026-10-15):
+* **HDR live action** = the owner's library (27 titles) + the `HT Demos` films (178 films from 293 scene clips, one
+  title per film), every film counted once, end credits and letterbox bars excluded: < 1 / 1–10 / 10–100 / 100–203 /
+  > 203 nit = **41.9 / 29.3 / 22.8 / 3.8 / 2.2 %**.
+* **SDR live action** (47 titles, γ 2.4 at 116 nit as mpv shows SDR in HDR): < 1 / 1–10 / 10–100 / > 100 nit =
+  **33.0 / 28.1 / 35.8 / 3.1 %**. The 2026-10-15 constant had 38 / 1 for the top two bands, a rounding.
 
-| | < 1 | 1–10 | 10–100 | 100–203 | > 203 |
-|---|---|---|---|---|---|
-| survey (27 titles) | 51.9 | 25.7 | 17.9 | 2.7 | 1.8 |
-| 95 % bootstrap over titles | 45.5–58.4 | 22.9–28.3 | 14.6–21.1 | 1.6–4.0 | 0.6–3.6 |
-| leave one title out | 50.4–53.1 | 25.2–26.5 | 17.4–18.5 | 2.4–2.8 | 1.0–1.9 |
-| one title, darkest–brightest | 20.6–90.8 | 5.9–37.6 | 2.5–31.1 | 0–10.4 | 0–21.5 |
-| + 3 animation-like titles (the library's HDR animation profile) | 49.6 | 26.3 | 19.4 | 2.9 | 1.8 |
-| + 3 of the brightest live-action profiles | 49.0 | 26.1 | 19.0 | 3.3 | 2.6 |
+**The mixes compared** (`reference.py`; 95 % interval of the < 1 nit share from resampling titles):
 
-Adding three bright titles moves the shares by 2–3 points. The score of the 2026-10-14 HDR verify moves
-1.185 → 1.183: its error is about even across levels, so any weighting gives about the same number. The
-weighting matters when the error sits at one level. In a shadow-heavy example (band means 2.0 / 1.0 / 0.6 / 0.6 / 1.0)
-the same three titles move it 1.436 → 1.406 (−2 %).
+| mix | titles | < 1 | 1–10 | 10–100 | 100–203 | > 203 | 95 % < 1 |
+|---|---|---|---|---|---|---|---|
+| shipped 2026-10-15: library, 2026-10-09 survey | 27 | 51.9 | 25.7 | 17.9 | 2.7 | 1.8 | 45.5–58.4 |
+| library, credits checked (Mortal Kombat II out, Obsession in) | 27 | 52.4 | 25.6 | 17.6 | 2.7 | 1.8 | 45.7–59.1 |
+| HT Demos films only | 178 | 40.3 | 29.9 | 23.6 | 3.9 | 2.3 | 37.5–43.2 |
+| **library + demo films, every film once (shipped 2026-10-16)** | 205 | **41.9** | **29.3** | **22.8** | **3.8** | **2.2** | 39.3–44.5 |
+| library half, demo films half | 205 | 46.4 | 27.7 | 20.6 | 3.3 | 2.0 | 42.7–49.9 |
+| re-weighted to the madVR catalogue's frame-average quartiles | 205 | 42.2 | 29.8 | 22.5 | 3.5 | 2.0 | 40.6–43.8 |
 
-**How general the library is.** Published data put it on the dark side:
+The weighting matters when a calibration's error sits at one level: with an even error any weighting gives about the
+same score (the 2026-10-14 HDR verify moved 1.185 → 1.183 for +3 bright titles), while a shadow-heavy error
+(band means 2.0 / 1.0 / 0.6 / 0.6 / 1.0) moved 1.436 → 1.406 for the same three titles.
 
-* A community madVR measurement sheet of 2112 HDR titles (not peer reviewed) gives a catalogue-median frame
-  average of about 9.5 nit. The survey's equivalent is about 2 nit, between the 5th and 25th percentile.
+**End credits.** None of the 2026-10-09 survey's live-action frames sat in end credits (0 / 624 HDR, 0 / 1,128 SDR):
+credits start at ≥ 89 % of a file and that survey's last frame was at 83–88 %. Animation caught a few (one Star Wars:
+Visions credits card; 3 of 2,856 anime frames). Every sampling window now ends 20 s before the detected credits.
+
+**How general it is.**
+
+* A community madVR measurement sheet (2,119 HDR titles, not peer reviewed) lists each title's average frame light:
+  the per-frame mean in PQ (of maxRGB, by the overlap check), averaged over the title; median 9.6 nit. On 8 titles
+  both measured the survey reads 0.76× that.
+* In catalogue units the library's median title sits at about 7.5 nit, the catalogue's ~40th percentile; the demo
+  films at ~10.9 (~55th), the shipped mix at ~10.3 (~53rd). This replaces the 2026-10-15 reading (about 2 nit,
+  5th–25th percentile), which used a different statistic.
+* Demo clips are about as bright as their films: on 139 films in the catalogue, clips read 0.80× the whole film
+  against the 0.76× scale, so the chosen scenes are ~5 % brighter on average (wide spread: IQR 0.48–1.49×).
+* Re-weighting the 205 titles to the catalogue's quartiles lands within 0.5 point of counting every film once, so
+  the shipped mix already spreads its brightness like the catalogue.
 * Animation is brighter: 111 animated titles median about 34 nit (Pixar / Disney / DreamWorks median 28,
-  Illumination about 99).
+  Illumination about 99). Animation stays out of the reference and is reported beside it.
 * ITU-R BT.2408-8 Annex 2 (Technicolor, 107 graded stills, brighter than films) has 6.6–13 % of pixels above 203 nit
-  (survey: 1.8 %).
-* Modelled shift to a general catalogue (two bracketing models, not published band shares): < 1 nit about 20–34 %,
-  10–100 nit about 24–30 %, > 100 nit about 13–19 % (three times the survey).
+  (shipped mix: 2.2 %). The 2026-10-15 model of a general catalogue (< 1 nit about 20–34 %) overstated the shift: the
+  measured general mix is 42 %.
 
-**Reading.** As a general weighting the library is dark, by about one catalogue quartile. The weighting is robust to a
-few added titles. A more general mix would move weight from < 1 nit to 10–200 nit, so it matters for calibrations
-whose error depends on level.
-
-**Owner decision (2026-10-15).** One content reference, meant to be general; the owner's library is a fine start. No
-second profile and no dual score. If it is revisited, the way forward is widening the one reference toward a general
-mix (more and brighter titles, checked against published catalogue data), not a second reference.
+**Owner decisions.** 2026-10-15: one content reference, meant to be general; no second profile and no dual score;
+widen it toward a general mix checked against published catalogue data. 2026-10-16: widened with the HT Demos films,
+every film counted once (the pooled mix above).
 
 ## Sources
 
