@@ -21,10 +21,10 @@ from pathlib import Path
 
 import pytest
 
-from dlc.drift import CHANNELS, balance_share, normalized_channels
+from dlc.drift import CHANNELS, balance_share, normalized_channels, xyz_to_linear_srgb
 from dlc.engine.patches import Transfer
-from dlc.measure_loop import (MeasureLoopConfig, Reading, SyntheticPanel, _SESSION_THERMAL, SESSION_WARM_GAP_S,
-                              run_measure_loop, session_known_warm, session_thermal_note)
+from dlc.measure_loop import (MeasureLoopConfig, Reading, SyntheticPanel, _Loop, _NdjsonWriter, _SESSION_THERMAL,
+                              SESSION_WARM_GAP_S, run_measure_loop, session_known_warm, session_thermal_note)
 from dlc.thermal import ThermalConfig, ThermalController, _slope_stats, net_over_gross
 
 _FIX = Path(__file__).parent / "fixtures" / "thermal_resoak_hdr_2026-12-14.json"
@@ -265,6 +265,100 @@ def test_soak_not_allowed_holds_the_load_on_a_cold_panel():
     assert _soaks(blocks) == [] and all(b["k"] == 1.0 for b in blocks)
 
 
+# ---------------------------------------------------------------------------- the cold channel at the peak
+# Red-team 2026-12-15: with the cold channel AT the peak of the peak-normalised balance (blue after the
+# MHC: 1.0 by construction) a warm-in shows only as the other two channels FALLING. The balance rule
+# still asked for a RISING mover, so a cold panel whose DIP names its cold channel got no heat at all
+# and left the preheat unconverged at the 12-block settled-panel budget.
+_SRGB_TO_XYZ = ((0.4124, 0.3576, 0.1805), (0.2126, 0.7152, 0.0722), (0.0193, 0.1192, 0.9505))
+
+
+def _cold_panel_run(rg: float, *, cold_channel=None):
+    """The cold synthetic panel (blue is its cold channel: 0.80 of its warm level at the start) read
+    through a pipeline state that takes ``rg`` off red and green, as a profile's matrix does to the
+    reference. Returns ``(result, blocks, peaks, panel)``; ``peaks`` is the peak channel of each
+    reference read."""
+    transfer = Transfer.power(gamma=2.2, peak_nits=120.0)
+    panel = SyntheticPanel(transfer=transfer, white_nits=120.0, cold_blue_gain=0.80, load_thermal=True,
+                           thermal_rate=0.005, start_temp=0.0)
+    peaks: list[str] = []
+
+    def measure(patch):
+        lin = xyz_to_linear_srgb(panel(patch).xyz)
+        rgb = (lin[0] * rg, lin[1] * rg, lin[2])
+        xyz = tuple(sum(row[j] * rgb[j] for j in range(3)) for row in _SRGB_TO_XYZ)
+        if patch.role == "neutral_ref":
+            balance = normalized_channels(xyz)
+            peaks.append(max(CHANNELS, key=lambda ch: balance[ch]))
+        return Reading(xyz=xyz, yxy=(xyz[1], 0.3127, 0.329), ok=True)
+
+    content = [(round(f * transfer.max_cv),) * 3 for f in (0.3, 0.5, 0.7, 0.9)]
+    blocks: list[dict] = []
+    ctrl = ThermalController(measure=measure, transfer=transfer, content=content, ref_nits=60.0,
+                             balance_noise=0.0008, clock=_Clock(), emit=blocks.append, cold_channel=cold_channel,
+                             config=ThermalConfig(load_reads_per_block=8, max_blocks=240))
+    return ctrl.run(), blocks, peaks, panel
+
+
+def test_a_cold_panel_whose_cold_channel_is_the_peak_is_soaked_and_converges():
+    result, blocks, peaks, panel = _cold_panel_run(0.70, cold_channel="B")
+    assert set(peaks) == {"B"}                                     # blue is 1.0 in every reference read
+    soaks = _soaks(blocks)
+    assert len(soaks) >= 2 and result.converged and result.regime == "convergent"
+    by_block = {b["block"]: b for b in blocks}
+    assert all(abs(by_block[s]["k"] - 1.0) < 0.05 for s in soaks)   # each decided at operating load
+    scales = [by_block[s + 1]["k"] for s in soaks]
+    assert scales[0] == 1.6 and all(1.05 <= k <= 1.6 for k in scales)
+    # The re-soak is scaled by a RATE (the mover falls here, so its slope is negative): heat tapers.
+    assert scales == sorted(scales, reverse=True) and scales[-1] < 1.4
+    assert result.final_k < 1.05 and result.digest["soaks"] == len(soaks)
+    assert result.digest["warm_anchor"] == {"channel": "B", "sign": 1, "source": "cold_channel"}
+    assert result.digest["drift_direction"] is None and not result.flags
+    # It lands where the same panel lands when blue is below the peak (the case that always worked).
+    _plain, plain_blocks, plain_peaks, plain_panel = _cold_panel_run(1.0, cold_channel="B")
+    assert "B" not in plain_peaks and len(_soaks(plain_blocks)) == len(soaks)
+    assert panel.temp == pytest.approx(plain_panel.temp, abs=0.02) and panel.temp > 0.3
+
+
+def test_a_cold_channel_that_becomes_the_peak_during_the_warm_in_keeps_being_soaked():
+    result, blocks, peaks, _panel = _cold_panel_run(0.84, cold_channel="B")
+    assert peaks[0] != "B" and peaks[-1] == "B"                    # blue overtakes red and green on the way
+    crossing = next(i for i, ch in enumerate(peaks) if ch == "B") // 3 + 1     # three reference reads a block
+    soaks = _soaks(blocks)
+    assert soaks and soaks[0] < crossing                           # the first soak: blue rising under the peak
+    assert any(s > crossing for s in soaks)                        # and heat still goes in after the crossing
+    assert result.converged and result.final_k < 1.05
+    by_block = {b["block"]: b for b in blocks}
+    scales = [by_block[s + 1]["k"] for s in soaks]
+    assert scales == sorted(scales, reverse=True) and scales[-1] < 1.4
+
+
+def test_without_a_known_cold_channel_a_falling_mover_names_no_direction():
+    """Nothing says which way is warm, and "the mover falls" is also what a cooling panel shows. The
+    rising mover stays the reading of an unanchored run: no soak, the flagged budget exit as before."""
+    result, blocks, peaks, _panel = _cold_panel_run(0.70)
+    assert set(peaks) == {"B"} and _soaks(blocks) == []
+    assert not result.converged and result.blocks == 12 and result.needs_adjudication
+
+
+def test_a_cooling_panel_is_not_soaked_when_its_cold_channel_falls_under_another_peak():
+    # Red is the peak; blue, the cold channel, loses 0.0012 a block: the mover FALLS by more than the
+    # drift threshold. A fall alone never soaks: the cold channel's share must be the one that gains.
+    state = {"reads": 0}
+
+    def measure(patch):
+        if patch.role != "neutral_ref":
+            return Reading(xyz=(50.0, 50.0, 50.0), yxy=(50.0, 0.3127, 0.329), ok=True)
+        block = state["reads"] // 3
+        state["reads"] += 1
+        xyz = _xyz(1.0, 0.985, 0.96 - 0.0012 * block, REF_NITS)
+        return Reading(xyz=xyz, yxy=(xyz[1], 0.3127, 0.329), ok=True)
+
+    result, blocks = _controller(measure, cold_channel="B", k_start=1.6)
+    assert _soaks(blocks) == [] and all(b["k"] == 1.0 for b in blocks)
+    assert result.digest["drift_direction"] == "cooling"
+
+
 # ---------------------------------------------------------------------------- warm carry-over
 def test_the_session_memory_needs_a_settled_panel_and_a_recent_read():
     _SESSION_THERMAL.pop("t-session", None)
@@ -323,3 +417,50 @@ def test_a_panel_that_may_not_be_soaked_is_never_driven_above_its_content():
     result, soaked = _loop_run(None, start_temp=0.0, allow=False)
     assert not soaked
     assert (result.digest.get("preheat") or {}).get("soak_policy") == {"allow_soak": False, "carried_warm": False}
+
+
+def _rewarm_in_a_warm_session(session, *, allow=True):
+    """The mid-stage re-warm (what the drift checkpoint calls when the reference moved) of a stage
+    whose run remembers the panel as warm, on a panel that reads cold. Returns ``(the soak's policy,
+    was the panel driven above its content)``."""
+    def grey(n):
+        return (PQ.nits_to_cv(n),) * 3
+
+    patches = [grey(n) for n in (1.0, 3.0, 9.0, 30.0, 110.0, 300.0)] * 4
+    panel = SyntheticPanel(transfer=PQ, load_thermal=True, start_temp=0.0)
+    loads: list[int] = []
+
+    def measure(patch):
+        if patch.label == "thermal_load":
+            loads.append(max(patch.rgb))
+        return panel(patch)
+
+    loop = _Loop(patches=patches, transfer=PQ, measure=measure, ndjson=_NdjsonWriter(None), events=None,
+                 config=MeasureLoopConfig(preheat="always", thermal_session=session, preheat_allow_soak=allow))
+    session_thermal_note(session, settled=True)          # the preheat of this stage settled moments ago
+    assert session_known_warm(session)
+    loop._rewarm(phase="main")
+    return loop.soak_policy, any(cv > max(max(p) for p in patches) for cv in loads)
+
+
+def test_a_mid_stage_rewarm_may_still_inject_heat_in_a_session_known_warm():
+    """Red-team 2026-12-15: the stage's own reads keep the session "known warm", so the carry-over
+    switched the heat off in the one soak that answers a drift the checkpoint had just measured."""
+    session = "run-rewarm"
+    _SESSION_THERMAL.pop(session, None)
+    policy, soaked = _rewarm_in_a_warm_session(session)
+    assert policy == {"allow_soak": True, "carried_warm": False}
+    assert soaked                                                      # the cold panel got its heat
+    # The START of the next stage is still carried: same session, same cold-reading panel, no heat.
+    session_thermal_note(session, settled=True)
+    _second, soaked_at_stage_start = _loop_run(session, start_temp=0.0)
+    assert not soaked_at_stage_start
+    _SESSION_THERMAL.pop(session, None)
+
+
+def test_a_mid_stage_rewarm_never_injects_heat_into_a_panel_that_may_not_be_soaked():
+    session = "run-rewarm-emissive"
+    _SESSION_THERMAL.pop(session, None)
+    policy, soaked = _rewarm_in_a_warm_session(session, allow=False)   # an emissive panel's config
+    assert policy == {"allow_soak": False, "carried_warm": False} and not soaked
+    _SESSION_THERMAL.pop(session, None)

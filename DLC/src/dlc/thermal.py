@@ -513,7 +513,13 @@ class ThermalController:
                 _, _, _, share_disp = _slope_stats([balance_share(b, share_ch) for b in ev_window], sigma_bal)
             final_share_disp = share_disp if anchor_ch else None
             toward_warm = anchor_ch is None or anchor_sign * share_disp > 0.0
-            warm_bal = (z_bal >= cfg.slope_z and disp_bal > 0.0 and disp_bal >= threshold and toward_warm)
+            # With an anchor the direction is the anchored share's alone, so the mover may move
+            # either way: when the cold channel IS the peak (1.0 by construction, e.g. blue after
+            # the MHC) its warm-in shows only as the other channels FALLING. Asking for a rising
+            # mover there refused every soak of a cold panel. Without an anchor nothing names a
+            # direction yet, and the rising mover is the reading of it, as before.
+            moving_warm = disp_bal > 0.0 if anchor_ch is None else toward_warm
+            warm_bal = (z_bal >= cfg.slope_z and abs(disp_bal) >= threshold and moving_warm)
             warm_y = (z_y >= cfg.slope_z and disp_y > 0.0 and disp_y >= cfg.drift_sigma_mult * sigma_y)
             warming_signal = warm_bal or warm_y
             directional_streak = directional_streak + 1 if warming_signal else 0
@@ -524,7 +530,7 @@ class ThermalController:
                 # Rule 4: scale the re-soak to what is left of the warm-in.
                 fractions = []
                 if warm_bal and first_rate.get("bal", 0.0) > 0.0:
-                    fractions.append(slope_bal / first_rate["bal"])
+                    fractions.append(abs(slope_bal) / first_rate["bal"])   # a rate: the mover may fall
                 if warm_y and first_rate.get("y", 0.0) > 0.0:
                     fractions.append(slope_y / first_rate["y"])
                 fraction = min(1.0, max(fractions)) if fractions else 1.0
@@ -536,14 +542,14 @@ class ThermalController:
                     # The first soak fixes what "warming" means for this run: the rates a re-soak is
                     # scaled against and, with no cold channel from the caller, the direction.
                     if warm_bal:
-                        first_rate["bal"] = slope_bal
+                        first_rate["bal"] = abs(slope_bal)
                     if warm_y:
                         first_rate["y"] = slope_y
                     if anchor_ch is None and mover is not None and warm_bal:
                         anchor_ch = mover
                         anchor_sign = -1.0 if share_disp < 0.0 else 1.0
                 else:
-                    first_rate.setdefault("bal", slope_bal if warm_bal else 0.0)
+                    first_rate.setdefault("bal", abs(slope_bal) if warm_bal else 0.0)
                     first_rate.setdefault("y", slope_y if warm_y else 0.0)
                 k = soak_k                                          # SOAK: inject heat
                 last_soak_k = soak_k

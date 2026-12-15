@@ -2184,7 +2184,12 @@ class _Loop:
         # Heat is injected only into a panel that may be cold. Not into one the run already had warm
         # (the stage before settled under load moments ago: a drift now is the panel relaxing to this
         # stage's load), and never into an emissive one (preheat_allow_soak).
-        carried_warm = session_known_warm(self.cfg.thermal_session)
+        # The carry-over is a statement about the START of a stage. A mid-stage re-warm runs because
+        # the drift checkpoint tripped: the panel moved AFTER it had settled, and this stage's own
+        # reads keep the session "known warm" the whole time, so the memory would switch off the one
+        # soak whose job is to answer that drift. There the controller decides (its own rules keep a
+        # cooling panel from being soaked); only the panel class can still forbid heat.
+        carried_warm = phase != "rewarm" and session_known_warm(self.cfg.thermal_session)
         if carried_warm or not self.cfg.preheat_allow_soak:
             tcfg_kw["allow_soak"] = False
         self.soak_policy = {"allow_soak": tcfg_kw.get("allow_soak", True), "carried_warm": carried_warm}
