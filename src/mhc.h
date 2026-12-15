@@ -26,6 +26,11 @@ struct MHC2ProfileParams {
     float reportedPeakNits = 0.0f;        // HDR: the peak the luminance tags tell Windows (lumi, MHC2 max luminance)
                                           //   instead of peakNits, which keeps scaling the curves — the Windows tone
                                           //   map bypass (PERM_PEAK_MAX). 0 = peakNits. MhcReportedPeakNits.
+    float fullFrameNits = 0.0f;           // HDR: the display's max FULL-FRAME luminance for the `lumi` tag, which Windows
+                                          //   reads as MaxFullFrameLuminance (not the peak: that is the MHC2 tag). 0 =
+                                          //   unknown -> lumi carries the peak as before. Filled from the EDID's CTA-861.3
+                                          //   max frame-average (BuildMHC2ParamsForPerm); a measured value plugs in here.
+                                          //   MhcLumiNits; docs/NAMING.md §1.
 
     // Per-channel TRC from ICC file (when set, overrides grayscale for LUT generation)
     // Each vector holds the display's measured transfer curve: signal(0-1) → linear(0-1)
@@ -81,6 +86,12 @@ bool GenerateMHC2Profile(const MHC2ProfileParams& params, std::vector<uint8_t>& 
 // The peak an HDR profile's luminance tags carry (lumi, MHC2 max luminance): reportedPeakNits when set, else
 // peakNits. SDR profiles pin 80 nits in the writer.
 float MhcReportedPeakNits(const MHC2ProfileParams& params);
+// What an HDR profile's `lumi` tag carries (Windows: MaxFullFrameLuminance, read by apps that tone map large bright
+// areas: mpv max_fall, Chromium, Unity / Unreal full-frame). Under the Windows tone map bypass (reportedPeakNits set)
+// the reported peak, like the MHC2 tag: DesktopLUT's tone map then owns the whole range, and a truthful full-frame
+// value would make those apps compress large bright areas a second time (oled-plan-2026-10-16 Q3). Otherwise the
+// display's full-frame luminance, at most the peak; the peak when it is unknown (the bytes of before).
+float MhcLumiNits(const MHC2ProfileParams& params);
 
 // Write profile binary data to disk
 bool WriteMHC2Profile(const std::vector<uint8_t>& data, const std::wstring& filePath);

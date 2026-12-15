@@ -2662,3 +2662,52 @@ TEST_CASE("BuildMHC2Params: an unreadable imported source file is reported, not 
     MHC2ProfileParams hdrIcc;
     CHECK(BuildMHC2Params(m, /*isHDR=*/true, 0, hdrIcc));
 }
+
+// OLED plan 2026-10-16 §2.1 (F-A): Windows reads `lumi` as the display's max FULL-FRAME luminance and the MHC2 tag as
+// its peak. The profile used to put the peak in both (DXGI reported "1729 incl. full-frame" on the PA32; ~250 on a
+// QD-OLED is the truth). Under the Windows tone map bypass lumi keeps the reported 10000 (Q3); unknown keeps the peak.
+TEST_CASE("MHC lumi: full-frame luminance, the bypass keeps the reported peak, unknown keeps today's bytes") {
+    auto tags = [](const MHC2ProfileParams& p, float& lumi, float& maxCll, std::vector<uint8_t>& data) {
+        REQUIRE(GenerateMHC2Profile(p, data));
+        uint32_t off = 0, size = 0;
+        REQUIRE(tFindTag(data, "lumi", off, size));
+        lumi = ReadS15Fixed16(data.data() + off + 12);
+        REQUIRE(tFindTag(data, "MHC2", off, size));
+        maxCll = ReadS15Fixed16(data.data() + off + 16);
+    };
+    MHC2ProfileParams base = BuildIdentityMHC2Params(true, 1000.0f, L"OLED");
+    float lumi = 0, maxCll = 0;
+    std::vector<uint8_t> before, after;
+    tags(base, lumi, maxCll, before);
+    CHECK(lumi == doctest::Approx(1000.0f).epsilon(1e-4));          // unknown: the peak, as before
+    CHECK(MhcLumiNits(base) == 1000.0f);
+
+    MHC2ProfileParams ff = base;
+    ff.fullFrameNits = 250.0f;
+    tags(ff, lumi, maxCll, after);
+    CHECK(lumi == doctest::Approx(250.0f).epsilon(1e-4));           // full-frame in lumi...
+    CHECK(maxCll == doctest::Approx(1000.0f).epsilon(1e-4));        // ...the peak stays in MHC2
+    CHECK(before.size() == after.size());                          // only the lumi value moved
+    size_t diff = 0;
+    for (size_t i = 0; i < before.size(); i++) diff += before[i] != after[i];
+    CHECK(diff <= 4 + 16 + 12);                                    // lumi Y + the header's MD5 profile ID + creation time
+
+    MHC2ProfileParams bypass = ff;
+    bypass.reportedPeakNits = kWindowsToneMapBypassNits;
+    tags(bypass, lumi, maxCll, after);
+    CHECK(lumi == doctest::Approx(kWindowsToneMapBypassNits).epsilon(1e-4));
+    CHECK(maxCll == doctest::Approx(kWindowsToneMapBypassNits).epsilon(1e-4));
+
+    MHC2ProfileParams above = base;                                // never above the peak, never a bad number
+    above.fullFrameNits = 4000.0f;
+    CHECK(MhcLumiNits(above) == 1000.0f);
+    above.fullFrameNits = NAN;
+    CHECK(MhcLumiNits(above) == 1000.0f);
+    above.fullFrameNits = -1.0f;
+    CHECK(MhcLumiNits(above) == 1000.0f);
+
+    MHC2ProfileParams sdr = BuildIdentityMHC2Params(false, 1000.0f, L"SDR");
+    sdr.fullFrameNits = 250.0f;                                    // SDR pins 80 nits
+    tags(sdr, lumi, maxCll, after);
+    CHECK(lumi == doctest::Approx(80.0f).epsilon(1e-4));
+}

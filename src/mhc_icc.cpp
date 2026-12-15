@@ -1051,8 +1051,9 @@ bool GenerateMHC2Profile(const MHC2ProfileParams& params, std::vector<uint8_t>& 
     // chad - chromatic adaptation matrix (D65 -> D50 Bradford)
     WriteSf32Tag(tagChad, g_bradfordD65toD50);
 
-    // lumi - peak luminance (what Windows reports to apps; the curves above were scaled to params.peakNits)
-    float peakLum = params.isHDR ? MhcReportedPeakNits(params) : 80.0f;
+    // lumi - what Windows reports to apps as the max FULL-FRAME luminance (the peak is the MHC2 tag's); the curves
+    // above were scaled to params.peakNits. MhcLumiNits: the peak when the full-frame value is unknown.
+    float peakLum = params.isHDR ? MhcLumiNits(params) : 80.0f;
     WriteXYZTag(tagLumi, 0.0f, peakLum, 0.0f);  // Only Y component used for luminance
 
     // MHC2 - the correction data
@@ -1249,6 +1250,13 @@ bool IsMhcIdentityProfileName(const std::wstring& name, bool* outIsHDR) {
 float MhcReportedPeakNits(const MHC2ProfileParams& params) {
     return (std::isfinite(params.reportedPeakNits) && params.reportedPeakNits > 0.0f) ? params.reportedPeakNits
                                                                                        : params.peakNits;
+}
+
+float MhcLumiNits(const MHC2ProfileParams& params) {
+    const float reported = MhcReportedPeakNits(params);
+    if (std::isfinite(params.reportedPeakNits) && params.reportedPeakNits > 0.0f) return reported;   // the bypass
+    if (!std::isfinite(params.fullFrameNits) || !(params.fullFrameNits > 0.0f)) return reported;
+    return (std::min)(params.fullFrameNits, reported);
 }
 
 MHC2ProfileParams BuildIdentityMHC2Params(bool isHDR, float peakNits, const std::wstring& monitorName) {

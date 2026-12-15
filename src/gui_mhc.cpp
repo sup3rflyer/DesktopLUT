@@ -492,6 +492,28 @@ bool MhcPermTrimBakedAt(const MHCSettings& mhc, bool isHDR, int perm) {
 // Starts from the full MHCSettings, then disables corrections not in the bitmask. A bypassed stage gets
 // exactly the identity profile's fields (BuildIdentityMHC2Params) while the luminance metadata stays what
 // the full profile carries, so a stage switch never changes the peak Windows reports to HDR apps.
+// The display's max full-frame luminance as its EDID declares it (CTA-861.3 max frame-average; 0 = not declared or
+// unreadable). An EDID does not change under a device path, so the registry read happens once per display (live HDR
+// edit previews rebuild these params on every slider move); a failed read is not remembered (tried again next time).
+static float MhcEdidFullFrameNits(int monitorIndex) {
+    DisplayInfo di;
+    if (monitorIndex < 0 || !GetDisplayInfoForMonitor(monitorIndex, di) || di.devicePath.empty()) return 0.0f;
+    static std::mutex cacheMutex;
+    static std::map<std::wstring, float> cache;
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        auto it = cache.find(di.devicePath);
+        if (it != cache.end()) return it->second;
+    }
+    std::vector<BYTE> edid;
+    if (!ReadEDIDForDisplay(di, edid)) return 0.0f;
+    EdidHdrLuminance lum;
+    const float nits = ParseEDIDHdrLuminance(edid.data(), edid.size(), lum) ? lum.maxFrameAvgNits : 0.0f;
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    cache[di.devicePath] = nits;
+    return nits;
+}
+
 bool BuildMHC2ParamsForPerm(const MHCSettings& mhc, bool isHDR, int monitorIndex,
                             uint8_t perm, MHC2ProfileParams& params) {
     perm = NormalizeMhcPerm(perm);
@@ -547,6 +569,9 @@ bool BuildMHC2ParamsForPerm(const MHCSettings& mhc, bool isHDR, int monitorIndex
 
     // The Windows tone map bypass: only the luminance tags say 10000 nits; every curve stays scaled to the panel.
     params.reportedPeakNits = (isHDR && (perm & MHCSettings::PERM_PEAK_MAX)) ? kWindowsToneMapBypassNits : 0.0f;
+    // The lumi tag's max full-frame luminance (Windows reads lumi as MaxFullFrameLuminance; it used to carry the peak):
+    // the EDID's frame-average where the display declares one (MhcLumiNits; the bypass above keeps 10000).
+    params.fullFrameNits = isHDR ? MhcEdidFullFrameNits(monitorIndex) : 0.0f;
 
     // The refresh-rate trim the display's live rate asks for (HDR). Part of the grayscale stage: the stage bypass
     // leaves it out, like desktop gamma (bypassed means nobody does it).
