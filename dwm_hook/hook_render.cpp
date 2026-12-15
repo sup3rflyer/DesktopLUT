@@ -403,6 +403,10 @@ void CacheContextPositionEx(void* context, int left, int top, int method) {
 // worse than no FALD, because it pre-distorts for the other panel's LEDs. The .cube path tolerates
 // this risk today; the correction does not get to.
 static bool FaldRoutingTrusted(void* context) {
+	// Before 25H2 the context carries its own monitor position (GetMonitorPositionFromContext reads its DeviceClipBox):
+	// there is no twin guess to refuse. The cache there is only a by-product of ApplyLUT (filled once per context, never
+	// refreshed by a present), so a context it missed or evicted must not lose its FALD layer or standing MHC stage.
+	if (!isWindows11_25h2) return true;
 	const int ci = FindCacheIndex(context);
 	if (ci < 0) return false;
 	const int method = g_contextPosCache[ci].method;

@@ -142,6 +142,21 @@ inline std::wstring MhcHardwareHolds(const std::wstring& ownDefault, bool fileEx
     return everHeld;
 }
 
+// The live index of the display a standing stage was built for: `index` while livePaths[index] is still that display,
+// else wherever the display is now, -1 when it is not connected. A stage built without a device path (identity
+// unknown) keeps its index while it is in range. A re-enumeration between the fallback pass and a write to the hook
+// (an injection) must never draw one display's calibration on another.
+inline int ResolveMhcStandingDisplay(int index, const std::wstring& devicePath,
+                                     const std::vector<std::wstring>& livePaths) {
+    const int n = (int)livePaths.size();
+    if (devicePath.empty()) return index >= 0 && index < n ? index : -1;
+    auto same = [&](int i) { return MhcFallbackNameEquals(livePaths[(size_t)i], devicePath); };
+    if (index >= 0 && index < n && same(index)) return index;
+    for (int i = 0; i < n; i++)
+        if (same(i)) return i;
+    return -1;
+}
+
 struct MhcStagedTarget {
     bool staged = false;
     bool haveDisplay = false;

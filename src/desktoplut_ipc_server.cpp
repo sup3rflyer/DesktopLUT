@@ -1720,6 +1720,24 @@ void DoMhcSetBaseLut(const JsonValue& p, JsonValue& result, std::string& error) 
     result.set("mhc", mo);
 }
 
+// A calibration session holds the live-layer reconcile until calibration.exit (act::LiveLayersBusy), so a profile DLC
+// applies to a display Windows cannot reach (mhc_fallback.h: the DWM hook stands in) waited there unseen, and the
+// session measured the bare panel as the calibrated one. The pipe brings the hook up itself, as ReapplyProcessing does
+// for every other layer it applies; a user Suspend gives way to it, visibly. Outside a session the reconcile does it.
+static void BringUpMhcFallbackHookForPipe(int mon, const char* why) {
+    if (!IsCalibrationOrLiveEditActive() || !g_dwmHookMode.load()) return;
+    MhcFallbackReport r;
+    if (!MhcFallbackReportFor(mon, r)) return;
+    if (r.state != MhcFallbackState::NotApplied || r.why != MhcFallbackWhy::HookDown) return;
+    if (act::LiveLayersSuspended()) {
+        act::ResumeLiveLayersForPipe();
+        ReconcileMhcFallback(why);   // not suspended any more: the display's stage is a live-layer need
+    }
+    if (!MhcFallbackWantsLiveLayers(mon) || g_gui.isRunning) return;   // running: a start / the watchdog owns the hook
+    ReapplyProcessing();             // starts the live layers; the injection carries the stage
+    ReconcileMhcFallback(why);
+}
+
 void DoMhcApply(const JsonValue& p, JsonValue& result, std::string& error) {
     int mon; bool isHDR;
     if (!ParseMonitorMode(p, mon, isHDR, error)) return;
@@ -1754,7 +1772,10 @@ void DoMhcApply(const JsonValue& p, JsonValue& result, std::string& error) {
     // Pipe handlers run on the GUI thread (WM_CALIB_CMD marshalling): the interface redraws from the settings.
     GuiNotifySettingsChanged(mon);
     UpdateMhcFlagsLive(mon);
-    if (!isHDR) ReconcileMhcFallback("mhc.apply");   // keeps maintenance.verify_mhc's fallback field fresh immediately
+    if (!isHDR) {
+        ReconcileMhcFallback("mhc.apply");   // keeps maintenance.verify_mhc's fallback field fresh immediately
+        BringUpMhcFallbackHookForPipe(mon, "mhc.apply");
+    }
     SaveSettings();
     JsonValue m = JObj();
     m.set("applied", JBool(true));

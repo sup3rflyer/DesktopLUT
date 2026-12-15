@@ -310,3 +310,19 @@ TEST_CASE("mhc fallback: acknowledgement timeout resets on HookDown/held -> Soft
     CHECK(NextMhcFallbackStagedTick(true, MhcFallbackState::NotApplied, MhcFallbackWhy::HookSilent, false,
                                     MhcFallbackState::Software, t0, t10) == t0);
 }
+
+TEST_CASE("mhc fallback: a standing stage follows its display, never the index, across a re-enumeration") {
+    const std::wstring benq = LR"(\\?\DISPLAY#BNQ802E#5&1&UID1#{e6f07b5f})";
+    const std::wstring pa32 = LR"(\\?\DISPLAY#AUS322A#5&1&UID2#{e6f07b5f})";
+    // Built for the BenQ at index 1; nothing moved.
+    CHECK(ResolveMhcStandingDisplay(1, benq, { pa32, benq }) == 1);
+    // Re-enumerated: index 1 is the PA32 now, the BenQ is at 0 -> follow it (case-insensitive like Windows).
+    CHECK(ResolveMhcStandingDisplay(1, benq, { LR"(\\?\display#bnq802e#5&1&uid1#{E6F07B5F})", pa32 }) == 0);
+    // The BenQ left: no position at all (never the PA32 that inherited its index).
+    CHECK(ResolveMhcStandingDisplay(1, benq, { pa32, LR"(\\?\DISPLAY#GSM84CD#x)" }) == -1);
+    CHECK(ResolveMhcStandingDisplay(0, benq, {}) == -1);
+    // No identity recorded: the index, while in range.
+    CHECK(ResolveMhcStandingDisplay(1, L"", { pa32, benq }) == 1);
+    CHECK(ResolveMhcStandingDisplay(2, L"", { pa32, benq }) == -1);
+    CHECK(ResolveMhcStandingDisplay(-1, L"", { pa32 }) == -1);
+}

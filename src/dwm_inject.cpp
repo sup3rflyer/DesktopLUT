@@ -10,6 +10,7 @@
 #include "globals.h"
 #include "gui.h"
 #include "mhc_preview.h"   // MhcPreviewHolds
+#include "mhc_fallback.h"  // ResolveMhcStandingDisplay
 #include "fald.h"
 #include "lut.h"   // LoadLUT + WriteCanonicalCube: the staged cube is the host's parse
 #include "dwmcore_scan.h"   // the pre-flight: the hook's anchor patterns in the on-disk dwmcore
@@ -1520,6 +1521,15 @@ struct MhcStandWanted {
     uint32_t contentGen = 0;
 };
 static MhcStandWanted g_mhcStandWanted[MAX_DWM_HOOK_MONITORS];   // index = the block's slot
+// The live index of the display a stage was built for (g_monitorSettingsMutex held): mhc_fallback.h
+// ResolveMhcStandingDisplay over the live displays' device paths.
+static int ResolveMhcStandMonitor(const DwmHookMhcStandingStage& s) {
+    const size_t n = std::min(g_gui.monitors.size(), g_gui.monitorSettings.size());
+    std::vector<std::wstring> paths;
+    paths.reserve(n);
+    for (size_t i = 0; i < n; i++) paths.push_back(g_gui.monitorSettings[i].identity.devicePath);
+    return ResolveMhcStandingDisplay(s.monitorIndex, s.devicePath, paths);
+}
 static uint32_t WriteWantedMhcStandingBlock();      // below (SetDwmHookMhcStanding)
 
 static DwmHookTonemapCurve ConvertTonemapCurve(int curve) {
@@ -2007,13 +2017,17 @@ bool CreateDwmHookSharedMemory()
         std::lock_guard<std::mutex> settingsLock(g_monitorSettingsMutex);
         for (MhcStandWanted& w : g_mhcStandWanted) {
             if (!w.used) continue;
-            if (w.stage.monitorIndex >= 0 && w.stage.monitorIndex < (int)g_gui.monitors.size()) {
-                MONITORINFO info = { sizeof(info) };
-                if (GetMonitorInfo(g_gui.monitors[w.stage.monitorIndex], &info)) {
-                    w.left = info.rcMonitor.left;
-                    w.top = info.rcMonitor.top;
-                }
+            // The index may name another display by now (a re-enumeration the fallback pass has not seen yet): follow
+            // the display, and drop a stage whose display is gone (the next pass publishes what is right).
+            const int idx = ResolveMhcStandMonitor(w.stage);
+            MONITORINFO info = { sizeof(info) };
+            if (idx < 0 || !GetMonitorInfo(g_gui.monitors[(size_t)idx], &info)) {
+                w = MhcStandWanted{};
+                continue;
             }
+            w.stage.monitorIndex = idx;
+            w.left = info.rcMonitor.left;
+            w.top = info.rcMonitor.top;
             if (++g_mhcStandContentCounter == 0) ++g_mhcStandContentCounter;
             w.contentGen = g_mhcStandContentCounter;
         }
@@ -2458,6 +2472,9 @@ bool SetDwmHookMhcStanding(const std::vector<DwmHookMhcStandingStage>& stages)
             for (const DwmHookMhcStandingStage& s : stages) {
                 if (placed.size() >= MAX_DWM_HOOK_MONITORS) break;
                 if (s.monitorIndex < 0 || s.monitorIndex >= (int)g_gui.monitors.size()) continue;
+                // The index must still name the display the stage was built for (else it is skipped here and the
+                // next fallback pass, which sees the new enumeration, publishes it where it belongs).
+                if (ResolveMhcStandMonitor(s) != s.monitorIndex) continue;
                 if (s.lutSize < 2 || s.lutSize > DWM_HOOK_MHC_PREVIEW_LUT_MAX) continue;
                 if ((int)s.lut[0].size() < s.lutSize || (int)s.lut[1].size() < s.lutSize ||
                     (int)s.lut[2].size() < s.lutSize)
@@ -2474,6 +2491,7 @@ bool SetDwmHookMhcStanding(const std::vector<DwmHookMhcStandingStage>& stages)
             for (int i = 0; i < MAX_DWM_HOOK_MONITORS; i++)
                 if (g_mhcStandWanted[i].used && !kept[i] &&
                     g_mhcStandWanted[i].stage.monitorIndex == placed[p].stage->monitorIndex &&
+                    _wcsicmp(g_mhcStandWanted[i].stage.devicePath.c_str(), placed[p].stage->devicePath.c_str()) == 0 &&
                     g_mhcStandWanted[i].stage.isHdr == placed[p].stage->isHdr) {
                     slotOf[p] = i;
                     kept[i] = true;

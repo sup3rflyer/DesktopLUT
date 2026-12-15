@@ -1241,3 +1241,57 @@ def test_cpp_calibration_exit_validates_params_before_it_changes_anything():
     assert check != -1 and type_check != -1, "DoExitCalibration no longer refuses unknown keys"
     assert check < first_change and type_check < first_change
     assert body[check:first_change].count("return;") >= 2
+
+
+_FALLBACK_KEYS = {"state", "why", "shown", "hardware_profile"}
+
+
+def test_verify_mhc_fallback_shape_on_a_foreign_store():
+    """maintenance.verify_mhc on a display whose colour store is another monitor's (C++ DoVerifyMhc +
+    src/mhc_fallback.h): never verified, store not its own, and `fallback` carries exactly the spec's keys
+    (the C++ sets the same four)."""
+    ctrl = CalibrationController.mock()
+    ctrl.enter_neutral(0, "SDR", "C:/dlc/sRGB.icm")
+    ctrl.set_primaries(0, "SDR", {"rx": 0.64, "ry": 0.33, "gx": 0.30, "gy": 0.60, "bx": 0.15, "by": 0.06})
+    ctrl.apply_mhc(0, "SDR")
+    assert ctrl.verify_mhc(0, "SDR")["fallback"] is None
+    server = ctrl.client.transport.server
+    server.state.mhc_fallback["0:SDR"] = {"state": "software", "why": "", "shown": True, "hardware_profile": None}
+    out = ctrl.verify_mhc(0, "SDR")
+    assert out["verified"] is False and out["store"]["own"] is False
+    assert set(out["fallback"]) == _FALLBACK_KEYS
+    assert ctrl.verify_mhc(0, "HDR")["fallback"] is None             # SDR only
+    body = _cpp_handler_bodies().get("maintenance.verify_mhc", "")
+    assert set(re.findall(r'fbj\.set\("([^"]+)"', body)) == _FALLBACK_KEYS
+    spec = _spec_methods()["maintenance.verify_mhc"]["result"]["fallback"]
+    assert all(k in spec for k in _FALLBACK_KEYS)
+
+
+@pytest.mark.parametrize("fallback,verdict,code", [
+    ({"state": "software", "why": "", "shown": True, "hardware_profile": None}, "measure_post_mhc", "applied_by_hook"),
+    ({"state": "software", "why": "", "shown": False, "hardware_profile": None}, "investigate", "verify_failed"),
+    ({"state": "not_applied", "why": "hook_down", "shown": False, "hardware_profile": None}, "investigate", "verify_failed"),
+    ({"state": "stale", "why": "", "shown": False, "hardware_profile": "Vendor.icm"}, "investigate", "verify_failed"),
+])
+def test_install_mhc_reads_the_software_fallback(tmp_path, monkeypatch, fallback, verdict, code):
+    """A profile the DWM hook draws (the display's store is foreign, hardware empty) is on screen: measure it, with
+    a medium anomaly saying why Windows did not verify. Anything else on a foreign store stays a verify failure, with
+    the fallback's state in the message."""
+    from dlc.runs import create_run
+    from dlc.stages import _common, install_mhc
+
+    ctrl = CalibrationController.mock()
+    ctrl.client.transport.server.state.mhc_fallback["0:SDR"] = fallback
+    ctx = create_run("SDR", display="test", run_dir=tmp_path / "run")
+    _seed_mhc_params(ctx)
+    monkeypatch.setattr(_common, "make_controller", lambda args, ctx: ctrl)
+    result = install_mhc.build(_install_args(ctx), ctx)
+    assert result.metrics["applied"] is True and result.metrics["verified"] is False
+    assert result.metrics["fallback"] == fallback
+    codes = {a.code: a for a in result.anomalies}
+    assert code in codes
+    assert result.advice["default_policy_verdict"] == verdict
+    if code == "verify_failed":
+        assert fallback["state"] in codes[code].detail
+    else:
+        assert result.metrics["applied_by"] == "dwm_hook" and codes[code].severity == "medium"

@@ -124,6 +124,8 @@ uint32_t DwmHookMhcPreviewGen();
 // A display's MHC profile applied by the hook for as long as it is wanted (not an edit: no hold, no scanout change).
 struct DwmHookMhcStandingStage {
     int monitorIndex = -1;           // its desktop position is the block's key, resolved at every write
+    std::wstring devicePath;         // the display it was built for: an index that now names another display is
+                                     // re-resolved by this (or the stage dropped) before a position is written
     bool isHdr = false;              // the mode it is for
     float applied[9] = {};           // MhcScanout::applied
     int lutSize = 0;

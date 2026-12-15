@@ -84,7 +84,17 @@ std::wstring NameOf(const MonitorSettings& ms) {
 // The profile file's head (its tag table): exists + carries a calibration.
 void ProbeProfileFile(const std::wstring& name, bool& exists, bool& hasCalibrationTags) {
     exists = hasCalibrationTags = false;
-    const std::wstring path = ColorDir() + name;
+    // Windows lists a profile of the colour directory by its file name; another tool may have written a full path.
+    // Prefixing that gave an invalid name, read as "present, carries a calibration" even for a deleted or tagless file.
+    // A drive path is opened as it is. A UNC / device path is never opened by this elevated process (it could make
+    // it authenticate to a remote host): it fails closed, as present with a calibration.
+    auto isSep = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+    if (name.size() >= 2 && isSep(name[0]) && isSep(name[1])) {
+        exists = hasCalibrationTags = true;
+        return;
+    }
+    const bool drivePath = name.size() >= 3 && name[1] == L':' && isSep(name[2]);
+    const std::wstring path = drivePath ? name : ColorDir() + name;
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) {
@@ -324,6 +334,7 @@ void ReconcileMhcFallback(const char* why) {
         bool fald = false;
         bool previewing = false;    // a live edit preview runs on its SDR profile (mhc_preview.h)
         std::wstring name;
+        std::wstring devicePath;    // the display this entry is (the hook's stage follows it, not the index)
     };
     std::vector<Mon> mons;
     std::vector<std::pair<std::wstring, std::wstring>> known;   // {devicePath, name} of every display we know
@@ -339,6 +350,7 @@ void ReconcileMhcFallback(const char* why) {
             m.fald = ms.sdrColorCorrection.fald.enabled && !ms.sdrColorCorrection.fald.paramsPath.empty();
             m.previewing = !ms.sdrMHC.previewScanoutName.empty();
             m.name = NameOf(ms);
+            m.devicePath = ms.identity.devicePath;
             mons.push_back(std::move(m));
             known.push_back({ ms.identity.devicePath, NameOf(ms) });
         }
@@ -445,6 +457,7 @@ void ReconcileMhcFallback(const char* why) {
             } else {
                 DwmHookMhcStandingStage st;
                 st.monitorIndex = i;
+                st.devicePath = mons[(size_t)i].devicePath;
                 st.isHdr = false;
                 memcpy(st.applied, c->second.scan.applied, sizeof(st.applied));
                 st.lutSize = c->second.scan.lutSize;

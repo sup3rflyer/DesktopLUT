@@ -1413,6 +1413,19 @@ TEST_CASE("hook: a standing MHC stage is drawn on its display in its mode, ackno
         CacheContextPositionEx(rig.fakeCtx, 0, 0, CTXPOS_UNIQUE);
     }
 
+    // Before 25H2 the context carries its own position (GetMonitorPositionFromContext reads it; no twin guess): a
+    // context the routing cache never held or evicted (ApplyLUT fills it once per context, a failed
+    // GetContainingOutput never retries, a present never refreshes it) still draws and acknowledges its stage.
+    {
+        isWindows11_25h2 = false;                        // (the test exe's DeviceClipBox offset reads fakeCtx: 0,0)
+        ResetContextRouting();
+        const uint32_t cLegacy = publish(6, 0, 0, false);
+        CHECK(maxAbs(present(), staged) < 1e-6);
+        CHECK(block.ackGen[6] == cLegacy);
+        isWindows11_25h2 = true;
+        CacheContextPositionEx(rig.fakeCtx, 0, 0, CTXPOS_UNIQUE);
+    }
+
     // Withdrawn: the plain frame again.
     publish(-1, 0, 0, false);
     CHECK(maxAbs(present(), plain) < 1e-6);

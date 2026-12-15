@@ -254,6 +254,11 @@ class MockDesktopLutState:
     # ``hook_pinned`` = a client swap/assign rewrote the file (entries report "pinned");
     # ``hook_confirmed`` = a client confirmed the assignment through the meter.
     hook_twins: bool = False
+    # The SDR software fallback per "monitor:SDR" (C++ src/mhc_fallback.h, maintenance.verify_mhc "fallback"):
+    # {state: hardware|software|not_applied|stale, why, shown, hardware_profile}. Set = the display's colour store is
+    # another monitor's (a standby TV listed first), so Windows never verifies the profile. There is no pipe verb for
+    # it (a Windows topology state); tests set it on the state directly.
+    mhc_fallback: dict[str, dict[str, Any]] = field(default_factory=dict)
     hook_routing_crossed: bool = False
     hook_pinned: bool = False
     hook_confirmed: bool = False
@@ -402,16 +407,19 @@ class MockDesktopLutServer:
                 # is what Windows applies. Staged-but-never-applied params must NOT verify
                 # (fable Phase 9 fidelity: the previous dict-non-empty check let a sim run
                 # pass a verify gate hardware would fail).
-                entry = self.state.mhc.get(self.key(params)) or {}
+                key = self.key(params)
+                entry = self.state.mhc.get(key) or {}
                 applied = bool(entry.get("applied"))
                 name = entry.get("profile_name") if applied else None
+                # A foreign store (the C++ never verifies there) carries the software-fallback report.
+                fallback = self.state.mhc_fallback.get(key) if key.endswith(":SDR") else None
                 return self.ok({
-                    "verified": applied,
+                    "verified": applied and fallback is None,
                     "expected_profile": name,
-                    "windows_default": name,
-                    "store": {"key": None, "device": "", "own": True, "shared": False, "yields": False,
+                    "windows_default": None if fallback is not None else name,
+                    "store": {"key": None, "device": "", "own": fallback is None, "shared": False, "yields": False,
                               "yields_sdr": False, "yields_hdr": False, "mode": "UNKNOWN", "shared_with": []},
-                    "fallback": None,
+                    "fallback": deepcopy(fallback) if fallback is not None else None,
                 })
             if method == "windows.query_profiles":
                 mon = params.get("monitor")

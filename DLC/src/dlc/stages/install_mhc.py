@@ -108,8 +108,22 @@ def build(args, ctx: RunContext) -> StageResult:
         result.anomaly("apply_unconfirmed",
                        "mhc.apply returned ok but did not confirm an applied profile", "high")
     verify_ok = bool(verified.get("verified")) if isinstance(verified, dict) else False
-    if not verify_ok:
-        result.anomaly("verify_failed", "maintenance.verify_mhc did not confirm an applied profile", "high")
+    # Windows never verifies a profile on a display whose colour store is another monitor's (a standby TV listed
+    # first): DesktopLUT's DWM hook then draws it (C++ src/mhc_fallback.h). Drawn = the meter sees the profile.
+    fallback = verified.get("fallback") if isinstance(verified, dict) else None
+    fallback = fallback if isinstance(fallback, dict) else None
+    via_hook = (not verify_ok and fallback is not None and fallback.get("state") == "software"
+                and fallback.get("shown") is True)
+    if via_hook:
+        result.anomaly("applied_by_hook",
+                       "Windows cannot reach this display's hardware (its colour store is another monitor's); "
+                       "DesktopLUT's DWM hook draws the profile instead, so measurements see it", "medium")
+    elif not verify_ok:
+        detail = ""
+        if fallback is not None:
+            why = fallback.get("why")
+            detail = f" (software fallback: {fallback.get('state')}{', ' + why if why else ''})"
+        result.anomaly("verify_failed", "maintenance.verify_mhc did not confirm an applied profile" + detail, "high")
 
     result.preconditions = {"params_present": True, "calibration_active": calibration_active}
     result.metrics = {
@@ -118,13 +132,17 @@ def build(args, ctx: RunContext) -> StageResult:
         "profile_name": profile_name,
         "applied": install_ok,
         "verified": verify_ok,
+        "applied_by": "windows" if verify_ok else ("dwm_hook" if via_hook else None),
+        "fallback": fallback,
         "base_grayscale_points": base["point_count"],
     }
     result.advice = {
-        "default_policy_verdict": "measure_post_mhc" if (install_ok and verify_ok) else "investigate",
+        "default_policy_verdict": "measure_post_mhc" if (install_ok and (verify_ok or via_hook)) else "investigate",
         "reasons": [
             "MHC installed and verified; measure to drive the refine loop"
             if (install_ok and verify_ok)
+            else "MHC installed and drawn by the DWM hook (Windows cannot reach this display); measure to drive "
+                 "the refine loop" if (install_ok and via_hook)
             else "install/verify incomplete (see anomalies)"
         ],
     }
