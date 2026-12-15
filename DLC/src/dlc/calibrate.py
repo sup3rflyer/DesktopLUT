@@ -104,6 +104,7 @@ from .adjudication import (
     MappingAdjudicator,
     SupervisedAdjudicator,
 )
+from . import _pq
 from . import calibration_profile as cp
 from . import checkin
 from . import refine_convergence
@@ -5260,21 +5261,14 @@ class Calibration:
             self.runlog.metrics_scored(
                 f"measure:{role}",
                 **metrics_scored_payload(summary, label=label, practical=practical))
-            worst = sorted(metrics, key=lambda m: m.de2000, reverse=True)[:5]
-            high_spikes = [m for m in metrics if m.de2000 >= 100.0]
-            high_fraction = len(high_spikes) / len(metrics) if metrics else 0.0
-            catastrophic_distribution = (
-                bool(high_spikes)
-                and (summary.avg_de2000 >= 100.0 or high_fraction >= 0.25)
-            )
-            patch_spike = bool(high_spikes) and not catastrophic_distribution
-            if catastrophic_distribution or patch_spike:
-                reason = "catastrophic_delta_e_distribution"
-                if patch_spike:
-                    reason = ("single_patch_delta_e_spike" if len(high_spikes) == 1
-                              else "localized_patch_delta_e_spike")
+            spike = score_spike_verdict(
+                metrics, peak_nits=(self._hdr_target().peak_nits if spec.is_hdr else None))
+            if spike is not None:
+                # The worst patches the seam shows are the ones the verdict judged: on HDR that leaves
+                # the headroom patches out (their large ΔE is the panel's clip, not a fault).
+                worst = sorted(spike["judged"], key=lambda m: m.de2000, reverse=True)[:5]
                 anomaly = {
-                    "reason": reason,
+                    "reason": spike["reason"],
                     "role": role,
                     "label": label,
                     "metric": metric_name,
@@ -5283,13 +5277,16 @@ class Calibration:
                     "p99_de2000": round(summary.p99_de2000, 3),
                     "max_de2000": round(summary.max_de2000, 3),
                     "white_de2000": round(summary.white_de2000, 3),
-                    "high_spike_count": len(high_spikes),
-                    "high_spike_fraction": round(high_fraction, 4),
+                    "high_spike_count": spike["high_spike_count"],
+                    "high_spike_fraction": spike["high_spike_fraction"],
                     "patch_count": summary.patch_count,
                     "worst": [{"rgb": [round(c, 4) for c in m.rgb],
                                "de2000": round(m.de2000, 3),
                                "gamut_clamped": m.gamut_clamped} for m in worst],
                 }
+                if spike["above_peak_excluded"]:
+                    anomaly["above_peak_excluded"] = spike["above_peak_excluded"]
+                    anomaly["judged_avg_de2000"] = spike["judged_avg"]
                 self.runlog.anomaly(
                     f"measure:{role}",
                     kind="score_anomaly",
@@ -13413,6 +13410,49 @@ def _ccxxmake_settle_command(settle_seconds: float) -> str:
     loopback echo fails; ``>nul 2>&1`` keeps the measurement console clean."""
     pings = max(2, int(round(float(settle_seconds))) + 1)
     return f"ping -n {pings} -w 1000 127.0.0.1 >nul 2>&1 & rem"
+
+
+# A patch this far from its target is not a calibration error: the measurement path is broken
+# (wrong mode, a dark panel, a stuck frame) or, on HDR, the patch asks for light above the panel.
+SCORE_SPIKE_DE = 100.0
+# HDR: a patch driven above the target peak by more than this factor is PQ headroom. The raw
+# pass sweeps the white ramp to signal 1.0 on purpose (it finds the panel's clip), so those
+# patches always score far off an absolute 10,000-nit target.
+SCORE_PEAK_HEADROOM = 1.05
+
+
+def score_spike_verdict(metrics: Sequence[Any], *, peak_nits: Optional[float] = None
+                        ) -> Optional[dict[str, Any]]:
+    """Whether a scored patch set shows a broken measurement path: any patch at or beyond
+    ``SCORE_SPIKE_DE``. ``None`` when it does not.
+
+    ``peak_nits`` (HDR only) is the target peak. Patches whose brightest channel is driven above
+    ``peak_nits * SCORE_PEAK_HEADROOM`` are left out: no panel can show them, so their ΔE measures
+    the clip, not a fault (2026-12-14: the six top white-ramp patches, 2,360 to 10,000 nits on a
+    1,785-nit panel, raised this seam on a clean run). Everything at or below the peak is judged
+    as before, so a dark panel, a wrong mode or a stuck frame still escalates.
+
+    Returns ``{"reason", "high_spike_count", "high_spike_fraction", "above_peak_excluded",
+    "judged_avg", "judged"}``: the reason code, the counts over the judged patches, how many
+    headroom patches were left out, and the judged patch list."""
+    judged = list(metrics)
+    excluded = 0
+    if peak_nits is not None and peak_nits > 0:
+        ceiling = float(peak_nits) * SCORE_PEAK_HEADROOM
+        judged = [m for m in metrics
+                  if _pq.eotf_norm(max(m.rgb)) * _pq.CONTAINER_NITS <= ceiling]
+        excluded = len(metrics) - len(judged)
+    high = [m for m in judged if m.de2000 >= SCORE_SPIKE_DE]
+    if not high:
+        return None
+    avg = sum(m.de2000 for m in judged) / len(judged)
+    fraction = len(high) / len(judged)
+    if avg >= SCORE_SPIKE_DE or fraction >= 0.25:
+        reason = "catastrophic_delta_e_distribution"
+    else:
+        reason = "single_patch_delta_e_spike" if len(high) == 1 else "localized_patch_delta_e_spike"
+    return {"reason": reason, "high_spike_count": len(high), "high_spike_fraction": round(fraction, 4),
+            "above_peak_excluded": excluded, "judged_avg": round(avg, 3), "judged": judged}
 
 
 def _console_wrapper_text(argv: Sequence[Any], *, cwd: Path, title: str) -> str:
