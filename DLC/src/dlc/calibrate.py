@@ -4268,8 +4268,13 @@ class Calibration:
             argyll_dir = self.profile.paths.get("argyll")
             ccxxmake = str(Path(argyll_dir) / "ccxxmake.exe") if argyll_dir else "ccxxmake.exe"
             name = pm.display_name or self.display.name
+            probe_dir = self.ctx.root / "probe_match"
+            durable_out = Path(cmds["ccmx_out"])
+            staged_out = probe_dir / "staged" / durable_out.name
+            if staged_out.resolve() == durable_out.resolve():
+                staged_out = probe_dir / f"probe_match_staged.{kind}"
             built = probe_match_native.build_correction(
-                ccxxmake=ccxxmake, kind=kind, out_dir=self.ctx.root / "probe_match", output=cmds["ccmx_out"],
+                ccxxmake=ccxxmake, kind=kind, out_dir=probe_dir, output=staged_out,
                 reference=self._native_reads(reference),
                 target=self._native_reads(target) if target is not None else None,
                 reference_instrument=ref_name, target_instrument=tgt_name,
@@ -4293,7 +4298,8 @@ class Calibration:
             white_capture = str(((reference.data or {}).get("spectral_files") or {})
                                 .get(probe_match_native.WHITE_LABEL) or "")
             return StageOutcome("probe-match", "done", digest=digest,
-                                data={"ccmx_out": cmds["ccmx_out"], "white_sp": "", "capture": "native-patches",
+                                data={"ccmx_out": cmds["ccmx_out"], "ccmx_staged": str(staged_out),
+                                      "white_sp": "", "capture": "native-patches",
                                       "reference_instrument": ref_name, "white_sp_capture": white_capture})
 
         outcome = self._stage("probe-match", run)
@@ -4307,15 +4313,48 @@ class Calibration:
             question=(f"The {kind.upper()} was built from native {self.mode} patches ({cmds['ccmx_out']}). "
                       + (f"The colorimeter-to-spectrometer luminance ratio differs by patch (max/min {spread:g}): "
                          f"one instrument may not have been on the patch for every read. " if suspicious else "")
-                      + "done = record it as this display's correction for this mode; skip = keep the current "
-                        "correction; abort = end the build."),
+                      + "done = publish and record it as this display's correction for this mode; skip = keep the "
+                        "current correction; abort = end the build."),
             options=("done", "skip", "abort"), recommendation=("skip" if suspicious else "done"),
             digest=outcome.digest)), stage="probe-match", message="aborted at the correction build")
         if decision.choice == "done":
             data = dict(outcome.data or outcome.digest)
+            if data.get("ccmx_staged"):
+                self._publish_native_correction(data["ccmx_staged"], cmds["ccmx_out"])
             data["white_sp"] = self._keep_native_white_spd(data.get("white_sp_capture"), cmds["white_sp"])
             self._ingest_correction(data)
         return outcome
+
+    def _publish_native_correction(self, staged: Any, durable: str) -> None:
+        """Atomically publish the staged native correction from the run folder to ``durable``
+        (copy-to-sibling-temp + ``os.replace``, safe across volumes). Run only when the build is
+        accepted so ``skip`` / ``abort`` never overwrites a working correction already on disk."""
+        src = Path(str(staged)) if staged else None
+        dst = Path(durable)
+        try:
+            usable = src is not None and src.is_file() and src.stat().st_size > 0
+        except OSError:
+            usable = False
+        if not usable:
+            raise CalibrationAborted(StageOutcome(
+                "probe-match", "aborted",
+                digest={"message": f"staged native correction missing or empty ({staged}); "
+                                   f"{durable} was left untouched"}))
+        tmp: Optional[Path] = None
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+            shutil.copyfile(src, tmp)
+            os.replace(tmp, dst)
+        except OSError as exc:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise CalibrationAborted(StageOutcome(
+                "probe-match", "aborted",
+                digest={"message": f"could not publish staged native correction ({src}) to {durable}: {exc}"}))
 
     def _keep_native_white_spd(self, captured: Any, durable: str) -> str:
         """The native capture's white spectrum, copied from the run folder to where a window build

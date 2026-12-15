@@ -547,12 +547,15 @@ def test_a_native_build_pauses_for_each_placement_and_never_rereads_an_instrumen
     digest = build.value.request.digest
     assert digest["capture"] == "native-patches" and digest["build"]["ok"] and digest["hardware_note"]
     assert calib._correction_store().get("Synthetic mini-LED", "SDR") is None        # nothing recorded yet
+    assert not Path(calib._probe_match_commands()["ccmx_out"]).exists()              # durable path stays untouched until done
 
     calib, log = _calibration(tmp_path, "native", {"probe-match:reference": "ready", "probe-match:swap": "ready",
                                                    "probe-match:build": "done"})
     result = calib.run("build-correction")
     assert result.status == "completed" and log == {"reference": [], "target": []}
     rec = calib._correction_store().get("Synthetic mini-LED", "SDR")
+    assert rec.correction_file == calib._probe_match_commands()["ccmx_out"]
+    assert Path(rec.correction_file).is_file() and not list(Path(rec.correction_file).parent.glob("*.tmp"))
     assert rec.correction_file.endswith(".ccmx") and rec.capture == "native-patches"
     assert rec.correction_kind == "ccmx" and rec.correction_sha256 == pmn.file_sha256(rec.correction_file)
     assert rec.reference_instrument == "X-Rite ColorMunki" and rec.colorimeter_display_type == "n"
@@ -692,13 +695,53 @@ def test_a_native_build_without_a_usable_white_spectrum_keeps_the_spd_the_store_
 
 
 def test_a_skipped_native_build_leaves_the_white_spd_beside_the_correction_alone(tmp_path: Path):
-    calib, _ = _calibration(tmp_path, "skip", {**_ALL_DONE, "probe-match:build": "skip"})
-    _with_spectral_files(calib, calib.ctx.root / "probe_match" / "reference")
-    durable = Path(calib._probe_match_commands()["white_sp"])
-    durable.write_text("the white SPD of the correction in use\n", encoding="utf-8")
+    for choice, expected_status in (("skip", "completed"), ("abort", "aborted")):
+        calib, _ = _calibration(tmp_path / choice, choice, {**_ALL_DONE, "probe-match:build": choice})
+        _with_spectral_files(calib, calib.ctx.root / "probe_match" / "reference")
+        cmds = calib._probe_match_commands()
+        ccmx_out = Path(cmds["ccmx_out"])
+        ccmx_out.parent.mkdir(parents=True, exist_ok=True)
+        ccmx_out.write_text("the correction already in use\n", encoding="utf-8")
+        durable = Path(cmds["white_sp"])
+        durable.write_text("the white SPD of the correction in use\n", encoding="utf-8")
+        assert calib.run("build-correction").status == expected_status, choice
+        assert ccmx_out.read_text(encoding="utf-8") == "the correction already in use\n", choice
+        assert durable.read_text(encoding="utf-8") == "the white SPD of the correction in use\n", choice
+        assert not list(ccmx_out.parent.glob("*.tmp")), choice
+        assert calib._correction_store().get("Synthetic mini-LED", "SDR") is None, choice
+
+
+def test_an_accepted_native_build_replaces_existing_ccmx_atomically_and_aborts_if_staged_missing(tmp_path: Path):
+    calib, _ = _calibration(tmp_path, "replace", _ALL_DONE)
+    ccmx_out = Path(calib._probe_match_commands()["ccmx_out"])
+    ccmx_out.parent.mkdir(parents=True, exist_ok=True)
+    ccmx_out.write_text("prior correction bytes\n", encoding="utf-8")
     assert calib.run("build-correction").status == "completed"
-    assert durable.read_text(encoding="utf-8") == "the white SPD of the correction in use\n"
-    assert calib._correction_store().get("Synthetic mini-LED", "SDR") is None
+    rec = calib._correction_store().get("Synthetic mini-LED", "SDR")
+    assert rec is not None and rec.correction_file == str(ccmx_out)
+    assert ccmx_out.read_text(encoding="utf-8") != "prior correction bytes\n"
+    assert rec.correction_sha256 == pmn.file_sha256(ccmx_out)
+    assert np.array(pmn.read_ccmx(ccmx_out)) == pytest.approx(np.linalg.inv(ERROR), abs=2e-4)
+    assert not list(ccmx_out.parent.glob("*.tmp"))
+
+    # Pause at probe-match:build, remove the staged artifact before resuming =done: must abort
+    # without touching the pre-existing durable correction or recording a broken store entry.
+    missing, _ = _calibration(tmp_path / "missing", "missing",
+                              {"probe-match:reference": "ready", "probe-match:swap": "ready"})
+    prior = Path(missing._probe_match_commands()["ccmx_out"])
+    prior.parent.mkdir(parents=True, exist_ok=True)
+    prior.write_text("prior correction kept intact\n", encoding="utf-8")
+    with pytest.raises(AdjudicationRequired) as paused:
+        missing.run("build-correction")
+    staged = Path(paused.value.request.digest["build"]["output"])
+    assert staged.is_file() and staged != prior
+    assert prior.read_text(encoding="utf-8") == "prior correction kept intact\n"
+    staged.unlink()
+    resumed, _ = _calibration(tmp_path / "missing", "missing", _ALL_DONE)
+    aborted = resumed.run("build-correction")
+    assert aborted.status == "aborted" and "left untouched" in aborted.digest["message"]
+    assert prior.read_text(encoding="utf-8") == "prior correction kept intact\n"
+    assert resumed._correction_store().get("Synthetic mini-LED", "SDR") is None
 
 
 def test_a_ccmx_without_a_base_calibration_is_refused_before_anyone_places_an_instrument(tmp_path: Path):
