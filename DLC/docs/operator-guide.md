@@ -379,26 +379,108 @@ Unfamiliar key? Read its `question` and `digest`. If it's ambiguous, ask the hum
 
 ## 15. FALD panel profiling (experimental, mini-LED only)
 
-DesktopLUT's experimental FALD compensation layer needs a panel file fitted to the user's exact monitor model. It
-applies only to full-array local-dimming LCDs: never OLED, never edge-lit. Profiling is a separate stage tool, not a
-`--flow`:
+DesktopLUT's experimental FALD compensation layer needs a panel file fitted to the user's exact monitor. Profiling is a
+separate stage tool, not a `--flow`. Each phase is one invocation and one judgment. Long phases stream check-ins and
+honour `control.json` cancel.
+
+**Prerequisites**
+- A full-array local-dimming LCD (mini-LED or FALD), with local dimming on in the mode being profiled.
+  - Never an OLED.
+  - Never an edge-lit panel. Preflight raises the `fald_profile:panel_class` seam for an OLED, for a panel without
+    local dimming on record, and for an edge-lit-looking zone grid: ≤ 2 columns or rows, fewer than 32 zones, or a
+    zone more than 4× longer than wide.
+- `--zones COLSxROWS` from the spec sheet is **required**. There is no default; a missing value blocks with
+  `zones_required`. Later phases read the zone grid from the run record.
+- `--diagonal-in` (or `--px-mm`).
+- The DWM hook on (the default). The layer runs inside the hook. Profiling reads are taken with the layer off, and
+  `augment` / `verify` follow the layer in the hook through `state.get`.
+- The patch daemon in the run's mode with `--stdin`, at 10 bits for HDR. Register (or drive, on an inherited run)
+  refuses a daemon that cannot draw multi-rectangle frames (`transport`).
+- The meter at one spot, in contact, for the whole run. Use `--phase aid` to place it.
+
+**Times**: preflight's `metrics.plan` estimates this run's reads (`minutes_est`, per phase in `minutes_by_phase`).
+The read-time model comes from the PA32UCXR run files: about 3.3 s a read, plus 6.5 s on a black field. The fit (a
+few minutes), the seams and the operator come on top; the full PA32 session is about 40 minutes.
+
+| Run | Phases | Reads (estimate, PA32) |
+|---|---|---|
+| Full | register, grid, drive, leak, rings, fit, heldout, export, verify | 21 min |
+| `--express` | the same phases with thinned plans; held-out and verify are not thinned | 16 min |
+| SDR with `--inherit <hdr run>` | drive (no dark patterns), rings, fit, heldout, export, verify | 9 min |
+
+Pattern sizes and gaps follow the zone pitch, and the fit's boxes and starts follow the panel's geometry. On the
+PA32UCXR (80 × 45-px zones) both are exactly what they were before.
 
 ```bash
 python -m dlc.stages.fald_profile --help
-python -m dlc.stages.fald_profile --phase preflight --monitor N --mode HDR --zones <cols>x<rows> --diagonal-in <inch>     --meter <x>,<y> --dogegen-server 127.0.0.1:28930 --profile calibration_profile.yaml
+python -m dlc.stages.fald_profile --phase preflight --monitor N --mode HDR --zones <cols>x<rows> --diagonal-in <inch> \
+    --meter <x>,<y> --dogegen-server 127.0.0.1:28930 --profile calibration_profile.yaml [--express]
 python -m dlc.stages.fald_profile --phase register --run runs/<dir>     # then grid, drive, leak, rings, fit,
                                                                        # heldout, export, verify, restore
 ```
-- Each phase is one invocation and one judgment.
-  - **Preflight** gates the panel class and the zone-cell pitch. A lattice the loader would refuse is a hard stop.
-  - **Fit** runs for several minutes.
-  - **Held-out** predictions are frozen before the held-out reads.
-- Check `--help` for the patch daemon mode this tool needs.
-- Expect about 40 minutes of measurement plus the fit, then an on-panel verify (layer off / identity / on).
-- Ship nothing the verify didn't confirm. The fitted `.bin` describes this one panel; never share it as a
-  "profile" for other units.
-- The human loads the file in DesktopLUT: **PIPELINE** → the display → HDR or SDR → **+ FALD** → *BROWSE…*. A file
-  belongs to the mode it was profiled in; the other mode refuses it.
+
+**`--express`** is recorded in the run and used by every later phase. It thins the register / grid steps, the flat
+sweep, the size ramp, the holes, the peaks, the leak gaps and the ring gaps. It keeps everything Stage A and Stage B
+need to be identifiable, and it keeps the held-out set and verify whole.
+
+**SDR after HDR: `--inherit <hdr run dir>`**
+- Run the SDR preflight on the same display without moving the meter, giving the same `--zones`. Leave out `--meter`:
+  the inherited registered sensor position is used.
+- What is inherited:
+  - The registered sensor position, the pixel pitch, and K_true (core, tail, share, p-norm).
+  - The meter aperture and tmin.
+  - The grid phase's measured origin offsets, recorded as evidence.
+- Where it is recorded: the run record `dlc_state.json` → `fald.inherit`, with the source run, its mode and its fit
+  JSON.
+- Phases:
+  - register, grid and leak report `skipped` and open no meter.
+  - drive starts with the transport check and takes the meter floor from its full-field black.
+  - fit holds Stage A at the inherited values; Stage B, A0 (from the rings), the drive curve and the SDR gamma are
+    this run's own.
+- Preflight refuses an inheritance:
+  - `inherit_mismatch` when the resolution, the zone grid or the pixel pitch (±2 %) differ;
+  - `inherit_source` when the source has no completed register and fit.
+
+**Fit**
+- Residuals are noise-weighted: σ = max(1 % · Y, 0.003 nits).
+- Ratios are drift-corrected by interpolating in time between each reference and its `_end` twin.
+- Stage B's sample phase starts from a 2-D grid of starts.
+- `--knot-smooth cv` picks the knots' smoothness weight by 3-fold cross-validation on the training reads; the
+  held-out set is never used.
+- `fald_fit_result.json` carries `diagnostics` (status, nfev, optimality, `cond_J`, parameters at a bound) and
+  `fit_warnings` for both stages. A run that did not converge or is ill-conditioned is a medium anomaly; under
+  `--quick` a run that did not converge is a note.
+- Without a boost table, the hole and peak reads (black-frame boost regime) are left out of Stage A whenever the
+  other absolute reads pin it. The exported model's errors on them stay in `stage_a_excluded`.
+
+**Boost table** (`--boost-table <boost_table.json>`, given at fit; the run remembers it)
+- This is the panel's black-frame LED boost, measured per panel and per mode. The table's `mode` and
+  `zones_total` must match the run.
+- With a table, Stage A fits the hole and peak reads, and the export carries the boost block: format FLD4.
+- Without one, the layer corrects boost-blind. `--boost-table none` clears a remembered table.
+
+**File formats**
+- An HDR export is FLD1 (FLD2 with a pedestal colour). An SDR export is FLD3 and needs `--lum-fade LO,HI` or `--lum-fade keep`, chosen from the
+  fit's `fade_report`. A file with the boost block is FLD4.
+- FLD5 is written only for a fit whose statistic is the context statistic (`stat_kind` `ctxpow`, research fits). A
+  DesktopLUT build older than that format refuses it rather than run the wrong statistic.
+- Every export is read back with the strict reader before it is kept.
+- `--write-identity-panel <path>` at preflight writes an identity file for this geometry: gain clamp 1..1, tmin 0.
+  It is used to check the pipeline or to take identity reads without a fitted file.
+
+**LED LAG** (DesktopLUT's FALD row, `temporalMode`) stays **OFF** (0) on every panel except the PA32UCXR. PANEL
+CLOCK (3) is that monitor's measured LED law. Other panels have not been measured, and the profiling flow does not
+measure it.
+
+**Loading and checking**
+- Ship nothing that `verify` did not confirm. Verify reads every pattern layer off / identity / on, and an
+  interrupted verify through the same file resumes.
+- The fitted `.bin` describes this one panel. Never share it as a "profile" for other units.
+- The human loads the file in DesktopLUT: **PIPELINE** → the display → HDR or SDR → **+ FALD** → *BROWSE…*.
+  - A file belongs to the mode it was profiled in; the other mode refuses it.
+  - Check that the FALD row shows the file loaded, with no refusal.
+  - Then compare it by eye against the layer off. FALD A/Bs are designed blind A/Bs (`agent_fald_ab.py`).
+- `restore` leaves calibration mode and gives the user's stack back.
 
 ## 16. Refresh-rate trim (HDR)
 

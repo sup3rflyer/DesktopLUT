@@ -79,10 +79,17 @@ bool FaldPanelClockStep(FaldTemporalState* r, long long nowQpc, long long qpcFre
     const unsigned long long k = kf >= 9.0e18 ? 9000000000000000000ull : (unsigned long long)kf;
     double res = x - kf;
     res = res < -0.5 ? -0.5 : (res > 0.5 ? 0.5 : res);
-    if (r->clkLockRuns < 1000000u) r->clkLockRuns++;
-    double gain = 1.0 / ((double)r->clkLockRuns + 1.0);
-    if (gain < FALD_CLOCK_LOCK_GAIN) gain = FALD_CLOCK_LOCK_GAIN;
-    if (k > FALD_CLOCK_MAX_REFRESHES) r->clkLockRuns = 0;          // a long pause: the phase is stale, acquire it again
+    // A long pause: the grid's phase is stale, so it carries no weight — this run locks onto its own frame time (gain 1,
+    // like the seed) and the acquisition restarts from it (1/2, 1/3, ... on the next runs). The reset comes BEFORE the
+    // gain: after it, the stale phase was still pulled in at the floor gain (FALD_CLOCK_LOCK_GAIN) by this run.
+    double gain = 1.0;
+    if (k > FALD_CLOCK_MAX_REFRESHES) {
+        r->clkLockRuns = 0;
+    } else {
+        if (r->clkLockRuns < 1000000u) r->clkLockRuns++;
+        gain = 1.0 / ((double)r->clkLockRuns + 1.0);
+        if (gain < FALD_CLOCK_LOCK_GAIN) gain = FALD_CLOCK_LOCK_GAIN;
+    }
     r->clkGridMs += (kf + gain * res) * period;
     r->clkResidual = res; r->clkGain = gain;
     const unsigned long long n = r->clkIndex + k;

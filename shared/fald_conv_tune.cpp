@@ -4,6 +4,7 @@
 #define NOMINMAX
 #endif
 #include "fald_conv_tune.h"
+#include "fald_d3d.h"
 
 #include <d3d11.h>
 #include <dxgi.h>
@@ -29,30 +30,7 @@ const char* FaldConvTuner::StateName(State s) {
 }
 
 std::string FaldConvTuneDeviceKey(ID3D11Device* dev) {
-    if (!dev) return "no device";
-    char name[160] = {};
-    unsigned int vendor = 0, device = 0;
-    unsigned long long umd = 0;
-    IDXGIDevice* dx = nullptr;
-    if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dx)) && dx) {
-        IDXGIAdapter* ad = nullptr;
-        if (SUCCEEDED(dx->GetAdapter(&ad)) && ad) {
-            DXGI_ADAPTER_DESC d = {};
-            if (SUCCEEDED(ad->GetDesc(&d))) {
-                WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, name, (int)sizeof(name) - 1, nullptr, nullptr);
-                vendor = d.VendorId; device = d.DeviceId;
-            }
-            LARGE_INTEGER v = {};
-            if (SUCCEEDED(ad->CheckInterfaceSupport(__uuidof(IDXGIDevice), &v))) umd = (unsigned long long)v.QuadPart;
-            ad->Release();
-        }
-        dx->Release();
-    }
-    for (char* c = name; *c; c++) if (*c == '|' || *c == '\t' || *c == '\n' || *c == '\r') *c = ' ';
-    char buf[320];
-    snprintf(buf, sizeof(buf), "%s|%04x:%04x|%u.%u.%u.%u", name[0] ? name : "unknown adapter", vendor, device,
-             (unsigned int)(umd >> 48), (unsigned int)((umd >> 32) & 0xFFFF), (unsigned int)((umd >> 16) & 0xFFFF), (unsigned int)(umd & 0xFFFF));
-    return buf;
+    return FaldAdapterKeyFromDevice(dev);
 }
 
 std::string FaldConvTuneKey(const std::string& deviceKey, unsigned int cols, unsigned int rows, unsigned int sub,
@@ -156,6 +134,7 @@ bool FaldConvTuneCacheStore(const std::string& path, const FaldConvTuneRecord& r
 void FaldConvTuner::UsePolicy(unsigned int policyVariant) {
     state_ = State::Policy;
     variant_ = policyVariant < FALD_CONV_TUNE_VARIANTS ? policyVariant : 0u;
+    policyVariant_ = variant_;
     for (unsigned int i = 0; i < FALD_CONV_TUNE_VARIANTS; i++) { n_[i] = 0; med_[i] = 0.0; }
 }
 
@@ -195,6 +174,8 @@ bool FaldConvTuner::Decide() {
         med_[i] = v[FALD_CONV_TUNE_SAMPLES / 2];
         if (med_[i] < med_[best]) best = i;
     }
+    // the incumbent (the policy's variant) stays unless the fastest is faster by more than the margin
+    if (best != policyVariant_ && !(med_[best] < med_[policyVariant_] * (1.0 - FALD_CONV_TUNE_SWITCH_MARGIN))) best = policyVariant_;
     variant_ = best;
     state_ = State::Tuned;
     return true;

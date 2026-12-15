@@ -626,11 +626,35 @@ void HandleStateGet(JsonValue& result) {
                 l.set("fald_star_nb_hi", JNum((double)fs.star.nbHi));
                 l.set("fald_core_mode", JNum((double)fs.coreMode));   // the always-on core's rule: 4 = KC5 (shared/fald_core_mode.h)
                 l.set("fald_core_mode_name", JStr(FaldCoreModeName(fs.coreMode)));   // "KC5"
+                // Peek transfer header once under the lock; derive both fald_file_transfer and the quick refusal from it.
+                uint32_t transfer = 0;
+                const bool haveTransfer = !fs.paramsPath.empty() && FaldPanelFileTransfer(fs.paramsPath, transfer);
                 {   // the core layer's rate-cap governor (shared/fald_core_governor.h; the overlay's or the hook's report)
                     JsonValue cj = JObj();
                     FaldCoreGovReport cg;
                     const HMONITOR hm2 = idx < g_gui.monitors.size() ? g_gui.monitors[idx] : nullptr;
-                    if (FaldCoreGovReportFor((int)idx, hm2, isHDR, cg)) {
+                    const bool cgKnown = FaldCoreGovReportFor((int)idx, hm2, isHDR, cg);
+                    // Why the layer refuses to run (additive, 2026-12-15): "none" unless it is switched on with a
+                    // panel file and either the host's cheap check of that file (missing; not a panel file / the other
+                    // mode's transfer) or the render path's report (a corrupt table, lattice does not fit, twin routing
+                    // unconfirmed, GPU setup failed, legacy SDR) says it cannot. fald_twin_drops = the render path's
+                    // twin-context borrow drops since its last build (0..7, saturated).
+                    uint32_t refusal = 0;
+                    if (fs.enabled) {
+                        if (fs.paramsPath.empty()) {
+                            refusal = DWM_HOOK_FALD_REFUSAL_NO_FILE;
+                        } else if (!haveTransfer) {
+                            const DWORD attr = GetFileAttributesW(fs.paramsPath.c_str());
+                            refusal = (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY))
+                                          ? DWM_HOOK_FALD_REFUSAL_NO_FILE : DWM_HOOK_FALD_REFUSAL_BAD_FILE;
+                        } else if (!FaldTransferMatchesMode(transfer, isHDR)) {
+                            refusal = DWM_HOOK_FALD_REFUSAL_BAD_FILE;
+                        }
+                        if (refusal == 0u && cgKnown) refusal = cg.refusal;
+                    }
+                    l.set("fald_refusal", JStr(FaldRefusalCode(refusal)));
+                    l.set("fald_twin_drops", JNum((double)(cgKnown ? cg.twinDrops : 0u)));
+                    if (cgKnown) {
                         cj.set("state", JStr(FaldCoreGovStateName(cg.state)));
                         cj.set("p90_ms", JNum(cg.p90Ms));
                         cj.set("budget_ms", JNum(cg.budgetMs));
@@ -652,8 +676,7 @@ void HandleStateGet(JsonValue& result) {
                 }
                 l.set("fald_ped_colour_in_file", JBool(FaldPanelFileHasPedColour(fs.paramsPath)));
                 l.set("fald_boost_in_file", JBool(FaldPanelFileHasBoost(fs.paramsPath)));   // FLD4: black-frame LED boost LUT (C12)
-                uint32_t transfer = 0;
-                if (FaldPanelFileTransfer(fs.paramsPath, transfer))
+                if (haveTransfer)
                     l.set("fald_file_transfer", JStr(transfer == FALD_TRANSFER_GAMMA ? "gamma" : "pq"));
                 layers.set(key, l);
             }
@@ -665,8 +688,9 @@ void HandleStateGet(JsonValue& result) {
     result.set("refresh_trim", RefreshTrimJson());
     result.set("hook", BuildHookStateJson());
     // Which path renders what a meter sees (DLC readiness evidence, fald-lessons item 5): the
-    // awake FP16 overlay reads 0.5-2.4 % below the sleeping one at low levels; in hook mode the
-    // overlay-only layers (tonemap, FALD) are off regardless of their flags.
+    // awake FP16 overlay reads 0.5-2.4 % below the sleeping one at low levels. In hook mode the hook
+    // draws tone mapping, the 3D LUT and FALD (the overlay then wakes only for analysis or an editor
+    // preview); otherwise the overlay draws them.
     JsonValue overlay = JObj();
     overlay.set("awake", JBool(g_gui.isRunning && !g_overlayAutoSleep.load()));
     overlay.set("dwm_hook_mode", JBool(g_dwmHookMode.load()));
@@ -1346,7 +1370,10 @@ void DoExitCalibration(const JsonValue& p, JsonValue& result, std::string& error
 //     RegenerateMhcIfActive (BuildMHC2Params bakes all three), like act::MhcSetWhiteBalanceEnabled /
 //     act::MhcSetCorrectionGsEnabled. Desktop Gamma also drives the live gamma atomics (act::MhcSetDesktopGamma).
 //   * tonemap (HDR) is the shader flag: act::SetTonemap's live update path.
-//   * fald is the shader flag of the addressed mode (HDR, or SDR under ACM): act::SetFaldEnabled's path.
+//   * fald is the shader flag of the addressed mode (HDR, or SDR under ACM): act::SetFaldEnabled's path, its checks
+//     included — switching it ON needs the mode's panel file to be there, parse, match the mode's transfer and fit the
+//     display (CheckFaldPanelFileForPipe); refused otherwise, and then nothing of the call is applied. FALD runs in both
+//     engines (the hook in hook mode, else the overlay).
 //   * hook mode, running: switching either ON then reconciles the live layers like the GUI's (re-injects the
 //     hook when it lacks what the layer needs; waits out a calibration session). OFF only updates the config.
 // Result: {monitor_mode, before:{...}, after:{...}, regenerated, profile_name}.
@@ -1365,6 +1392,9 @@ static void LayersJson(const MonitorSettings& s, bool isHDR, JsonValue& out) {
     out.set("bypass_grayscale", JBool(m.bypassGrayscale));
     out.set("refresh_trim", JBool(isHDR && m.refreshTrimEnabled));   // the refresh-rate trim's switch (HDR)
 }
+
+static bool CheckFaldPanelFileForPipe(int mon, const std::wstring& path, bool isHDR, const char* what,
+                                      uint32_t& transfer, std::string& error);   // below, with runtime.set_fald_params
 
 void DoLayersSet(const JsonValue& p, JsonValue& result, std::string& error) {
     FaldTrace("LayersSet: begin");
@@ -1398,6 +1428,30 @@ void DoLayersSet(const JsonValue& p, JsonValue& result, std::string& error) {
             return;
         }
         hasDg = hasTm = hasRt = false;
+    }
+    if (hasFd && fd) {
+        // Switching FALD ON takes the interface's checks (act::SetFaldEnabled): a file for the mode, there, parsing,
+        // the mode's transfer, a lattice that fits. Checked outside the settings lock (it reads the whole file and takes
+        // the lock itself), before anything of this call is applied. A layer already on is left alone (a client
+        // re-sending its captured layers must not fail on it).
+        std::wstring faldPath;
+        bool faldOn = false;
+        {
+            std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+            if (mon < 0 || mon >= (int)g_gui.monitorSettings.size()) { error = "monitor index out of range"; return; }
+            const MonitorSettings& ms = g_gui.monitorSettings[mon];
+            const FaldSettings& fs = isHDR ? ms.hdrColorCorrection.fald : ms.sdrColorCorrection.fald;
+            faldPath = fs.paramsPath;
+            faldOn = fs.enabled;
+        }
+        if (!faldOn) {
+            if (faldPath.empty()) {
+                error = "fald needs a panel file for this mode (runtime.set_fald_params first)";   // DLC mock: identical text
+                return;
+            }
+            uint32_t transfer = 0;
+            if (!CheckFaldPanelFileForPipe(mon, faldPath, isHDR, "the mode's panel file", transfer, error)) return;
+        }
     }
     JsonValue before = JObj(), after = JObj();
     bool mhcChanged = false, tmChanged = false, dgChanged = false, profileNamed = false;
@@ -1942,14 +1996,18 @@ void DoVerifyMhc(const JsonValue& p, JsonValue& result, std::string& error) {
     }
 }
 
-// FALD correction layer, per mode (HDR, and SDR under Windows ACM — 2026-09-14, work guide P7).
+// FALD correction layer, per mode (HDR, and SDR under Windows ACM — 2026-09-14, work guide P7). It runs in both engines:
+// the DWM hook in hook mode, the overlay otherwise.
 // runtime.set_fald_params {monitor, mode:"HDR"|"SDR", params_path}: the per-panel parameter file (DLC
-// `python -m dlc.fald.export`) for that mode; its transfer must match (PQ file <-> HDR, gamma file
-// <-> SDR: refused otherwise — the render side would refuse it too). Re-setting the SAME path bumps
-// reloadSeq so a file re-exported in place rebuilds. runtime.fald_debug {monitor, mode,
-// debug_mode 0..6}: 0 correct, 1 gain map (white 0, red brighten, blue darken, +-25 %), 2 B_true, 3 B_est, 4 identity passthrough, 5 pedestal term
-// x100, 6 per-channel-vs-white influence x100, 7 temporal settling, 8 the black-frame boost's non-black zone map (FLD4 files), 9 the starfield balancing zone map (not persisted); optional ped_mode 0|1 (persisted; the GUI "Per-channel pedestal" toggle: 1 = subtract the
-// FLD2 file's pedestal colour per channel, 0 = white pedestal as before). runtime.fald_dump {monitor, mode, dir}: next frame writes drive/B_true/B_est/
+// `python -m dlc.fald.export`) for that mode, checked as the interface's BROWSE checks it (CheckFaldPanelFileForPipe):
+// a local file, a FALD panel file whose transfer matches the mode (PQ file <-> HDR, gamma file <-> SDR), that parses in
+// full and whose lattice fits the display — refused otherwise, nothing stored. Re-setting the SAME path bumps reloadSeq
+// so a file re-exported in place rebuilds. params_path "" clears the mode's file and switches its layer off
+// (act::ClearFaldPanelFile). runtime.fald_debug {monitor, mode,
+// debug_mode 0..9}: 0 correct, 1 gain map (white 0, red brighten, blue darken, +-25 %), 2 B_true, 3 B_est, 4 identity passthrough, 5 pedestal term
+// x100, 6 per-channel-vs-white influence x100, 7 temporal settling, 8 the black-frame boost's non-black zone map (FLD4 files), 9 the starfield balancing zone map (not persisted); optional ped_mode 0|1 (persisted; the interface's
+// FALD PEDESTAL row, COLOUR / WHITE, shared by both modes there: 1 = subtract the panel file's pedestal colour per channel
+// (FLD2 and later; a no-op on an FLD1 file), 0 = white pedestal). runtime.fald_dump {monitor, mode, dir}: next frame writes drive/B_true/B_est/
 // frame (input) + fald_out (output) dumps to dir (reference comparison against the Python model).
 // Each of these also reaches the screen on a static desktop (render thread re-processes the last frame).
 static void FaldPropagate(int mon, bool isHDR) {
@@ -1968,26 +2026,79 @@ static void FaldPropagate(int mon, bool isHDR) {
     FaldTrace("FaldPropagate: end");
 }
 
-void DoSetFaldParams(const JsonValue& p, JsonValue& result, std::string& error) {
-    int mon; bool isHDR;
-    if (!ParseMonitorMode(p, mon, isHDR, error)) return;
-    std::wstring rawPath = Utf8ToWide(p.getStr("params_path"));
-    std::wstring path;
-    if (!ipc_val::ValidateLocalDiskPath(rawPath, /*expectDir=*/false, path, error, "params_path")) return;
-    // Require a valid FALD panel file (FLD1..FLD4) whose transfer matches the requested mode.
-    uint32_t transfer = 0;
-    const bool known = FaldPanelFileTransfer(path, transfer);
-    if (!known) {
-        error = "params_path is not a valid FALD panel file";
-        return;
+// The panel-file checks the interface makes (act::SetFaldPanelFile / act::SetFaldEnabled), for the pipe: a FALD panel
+// file (FLD1..FLD4) whose transfer matches the mode, that parses in full (tables included) and whose lattice fits the
+// display's live frame (FaldPanelFileRefusal; an unknown frame size leaves the lattice to the render path). `what`
+// names the file in the error. The first two texts are the DLC mock's, word for word; the mock checks the header only.
+static bool CheckFaldPanelFileForPipe(int mon, const std::wstring& path, bool isHDR, const char* what,
+                                      uint32_t& transfer, std::string& error) {
+    if (path.empty() || !FaldPanelFileTransfer(path, transfer)) {
+        error = std::string(what) + " is not a valid FALD panel file";
+        return false;
     }
     if (!FaldTransferMatchesMode(transfer, isHDR)) {
         error = std::string("panel file transfer ") + (transfer == FALD_TRANSFER_GAMMA ? "gamma (SDR fit)" : "pq (HDR fit)") +
                 " does not match mode " + (isHDR ? "HDR" : "SDR");   // DLC mock: identical text
-        return;
+        return false;
     }
+    HMONITOR hm = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+        if (mon >= 0 && mon < (int)g_gui.monitors.size()) hm = g_gui.monitors[(size_t)mon];
+    }
+    int w = 0, h = 0;
+    if (!FaldMonitorFrameSize(hm, w, h)) w = h = 0;
+    std::wstring why;
+    const uint32_t refusal = FaldPanelFileRefusal(path, isHDR, w, h, &why);
+    if (refusal == DWM_HOOK_FALD_REFUSAL_NONE) return true;
+    if (why.rfind(L"FALD: ", 0) == 0) why.erase(0, 6);   // the interface's status prefix
+    if (refusal == DWM_HOOK_FALD_REFUSAL_LATTICE) error = std::string(what) + " lattice does not fit the display: " + WideToUtf8(why);
+    else error = std::string(what) + " is not a usable FALD panel file: " + WideToUtf8(why);
+    return false;
+}
+
+void DoSetFaldParams(const JsonValue& p, JsonValue& result, std::string& error) {
+    int mon; bool isHDR;
+    if (!ParseMonitorMode(p, mon, isHDR, error)) return;
+    const JsonValue* pv = p.find("params_path");
+    if (pv && pv->type == JsonValue::Str && pv->str.empty()) {
+        // "" = take the mode's panel file away (act::ClearFaldPanelFile): the layer switches off with it, since a layer
+        // left on without a file would come back on with the next one.
+        uint32_t gen = 0;
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+            if (mon < 0 || mon >= (int)g_gui.monitorSettings.size()) { error = "monitor index out of range"; return; }
+            FaldSettings& fs = isHDR ? g_gui.monitorSettings[mon].hdrColorCorrection.fald : g_gui.monitorSettings[mon].sdrColorCorrection.fald;
+            changed = !fs.paramsPath.empty() || fs.enabled;
+            fs.paramsPath.clear();
+            fs.enabled = false;
+        }
+        bool live = false;
+        if (changed) {
+            SaveSettings();
+            live = FaldPanelFileChangedLive(mon, isHDR, &gen);   // a resident hook forgets the file (inert with the layer off)
+            FaldPropagate(mon, isHDR);
+            UpdateMhcFlagsLive(mon);   // as layers.set after a fald flag change
+        }
+        result.set("monitor_mode", JStr(MonitorModeKey(mon, isHDR)));
+        result.set("hook_delivery", JStr(live ? "live" : "none"));
+        result.set("hook_gen", JNum((double)gen));
+        result.set("params_path", JStr(""));
+        result.set("transfer", JStr("none"));
+        result.set("cleared", JBool(true));
+        return;
+    }
+    std::wstring rawPath = Utf8ToWide(p.getStr("params_path"));
+    std::wstring path;
+    if (!ipc_val::ValidateLocalDiskPath(rawPath, /*expectDir=*/false, path, error, "params_path")) return;
+    // Require a valid FALD panel file (FLD1..FLD4) whose transfer matches the requested mode, which parses in full and
+    // whose lattice fits the display (the interface's BROWSE checks).
+    uint32_t transfer = 0;
+    if (!CheckFaldPanelFileForPipe(mon, path, isHDR, "params_path", transfer, error)) return;
+    {
+        std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+        if (mon < 0 || mon >= (int)g_gui.monitorSettings.size()) { error = "monitor index out of range"; return; }
         FaldSettings& fs = isHDR ? g_gui.monitorSettings[mon].hdrColorCorrection.fald : g_gui.monitorSettings[mon].sdrColorCorrection.fald;
         fs.paramsPath = path;
         fs.reloadSeq++;   // same path re-set = "reload the file" (HW 2026-09-13: it did not rebuild before)
@@ -2006,7 +2117,7 @@ void DoSetFaldParams(const JsonValue& p, JsonValue& result, std::string& error) 
     result.set("hook_delivery", JStr(live ? "live" : (reinjected ? "reinject" : "none")));
     result.set("hook_gen", JNum((double)gen));
     result.set("params_path", JStr(WideToUtf8(path)));
-    result.set("transfer", JStr(known ? (transfer == FALD_TRANSFER_GAMMA ? "gamma" : "pq") : "unknown"));
+    result.set("transfer", JStr(transfer == FALD_TRANSFER_GAMMA ? "gamma" : "pq"));
 }
 
 void DoFaldDebug(const JsonValue& p, JsonValue& result, std::string& error) {

@@ -1,4 +1,6 @@
 // The change-driven path's pure decisions (shared/fald_change.h): the zones a present's rects touch, the preconditions.
+// The WARP cases on the owner's panel files need FALD_TEST_FADE_DIR (they report SKIPPED without it); the synthetic-panel
+// case (FaldSynthPanel / FaldSynthFrame, defined here, shared with test_fald_hook.cpp / test_fald_live.cpp) always runs.
 #include "doctest.h"
 #include "../shared/fald_change.h"
 #include "../shared/fald_core2.h"       // the always-on core: its textures in the hash list, the mode per layer
@@ -9,6 +11,7 @@
 #include "../shared/fald_shader.h"
 #include "../shared/peak_detect.h"
 #include <d3dcompiler.h>
+#include <DirectXPackedVector.h>
 
 #include <algorithm>
 #include <cmath>
@@ -199,7 +202,7 @@ void ChPatch(std::vector<uint16_t>& f, int W, const FaldChangeRect& rc, uint16_t
 // ring: the filtered maps move by themselves and are flagged on the GPU). The full-path context runs with the override.
 TEST_CASE("FALD change: the partial path equals the full path, field for field and in the output (WARP; FALD_TEST_FADE_DIR)") {
     const std::string cellDir = ChEnv("FALD_TEST_FADE_DIR");
-    if (cellDir.empty()) return;
+    if (cellDir.empty()) { MESSAGE("SKIPPED (local fixture absent): FALD_TEST_FADE_DIR not set"); return; }
     const std::wstring C = ChOwnerPanel(L"DLC\\results\\fald_candidate_2026-10-09\\candidate_C_fade3_only.bin");
     REQUIRE_FALSE(C.empty());
     const int W = 3840, H = 2160;
@@ -259,7 +262,7 @@ TEST_CASE("FALD change: the partial path equals the full path, field for field a
 // the output equal the full path's, and every step after the first is partial.
 TEST_CASE("FALD change: the partial path equals the full path with the always-on core on (KC5) (WARP; FALD_TEST_FADE_DIR)") {
     const std::string cellDir = ChEnv("FALD_TEST_FADE_DIR");
-    if (cellDir.empty()) return;
+    if (cellDir.empty()) { MESSAGE("SKIPPED (local fixture absent): FALD_TEST_FADE_DIR not set"); return; }
     const std::wstring C = ChOwnerPanel(L"DLC\\results\\fald_candidate_2026-10-09\\candidate_C_fade3_only.bin");
     REQUIRE_FALSE(C.empty());
     const int W = 3840, H = 2160;
@@ -313,6 +316,163 @@ TEST_CASE("FALD change: the partial path equals the full path with the always-on
                 CHECK_MESSAGE(partialRuns == expect, "core mode " << coreMode << " temporal " << temporal << " star " << star
                               << ": " << partialRuns << " partial runs, expected " << expect);
             }
+}
+
+// ---- the synthetic panel + frame (always on: no DLC/results fixture, no env) ----
+// Shared with tests/test_fald_hook.cpp and tests/test_fald_live.cpp (declared there): a deterministic FLD4 HDR panel file
+// (PQ, a power-law drive curve, separable exponential kernels normalised to a unit mean sum over the sub-offsets) and a
+// deterministic FP16 scRGB frame (a dim gradient, bright windows across zone borders, a small speck, a grey block).
+uint16_t FaldSynthHalf(float v) { return DirectX::PackedVector::XMConvertFloatToHalf(v); }
+
+std::vector<char> FaldSynthPanel(unsigned int cols, unsigned int rows, unsigned int cellW, unsigned int cellH, float curveExp,
+                                 float kernelScale) {
+    const uint32_t sub = 4, rT = 3, rE = 2, curveN = 256;
+    std::vector<uint32_t> h(104, 0);
+    auto U = [&](size_t i, uint32_t v) { h[i] = v; };
+    auto F = [&](size_t i, float v) { std::memcpy(&h[i], &v, 4); };
+    U(0, 0x464C4434u);                                                       // 'FLD4' (words 40.. zero: PQ, no boost)
+    U(1, cols); U(2, rows); U(3, sub); U(4, cellW); U(5, cellH); U(6, 0); U(7, 0);
+    U(8, rT); U(9, rT); U(10, rE); U(11, rE); U(12, curveN);
+    const float white = 1000.0f, lnMin = std::log(1e-2f), lnMax = std::log(10000.0f);
+    F(13, white); F(14, 1.0e-3f); F(15, 1150.0f);
+    F(16, 0.2627f); F(17, 0.678f); F(18, 0.0593f);
+    F(19, 0.25f); F(20, 4.0f); F(21, 0.5f);
+    F(22, lnMin); F(23, lnMax); F(24, -10.0f); F(25, -12.0f);
+    F(26, 0.004f); F(27, 0.03f); F(28, 0.7f); F(29, 0.5f); F(30, 5.0f);
+    std::vector<float> t;
+    for (uint32_t i = 0; i < curveN; i++) {
+        const float ln = lnMin + (lnMax - lnMin) * (float)i / (float)(curveN - 1);
+        float d = (ln - std::log(0.3f)) / (std::log(white) - std::log(0.3f));
+        d = d < 0.0f ? 0.0f : (d > 1.0f ? 1.0f : d);
+        t.push_back(std::pow(d, curveExp));
+    }
+    auto kernels = [&](uint32_t reach, double scale) {
+        std::vector<double> k;
+        double sum = 0.0;
+        const uint32_t KW = 2 * reach + 1;
+        for (uint32_t oy = 0; oy < sub; oy++)
+            for (uint32_t ox = 0; ox < sub; ox++)
+                for (uint32_t j = 0; j < KW; j++)
+                    for (uint32_t i = 0; i < KW; i++) {
+                        const double dx = ((int)i - (int)reach) + (ox + 0.5) / sub - 0.5;
+                        const double dy = ((int)j - (int)reach) + (oy + 0.5) / sub - 0.5;
+                        const double v = std::exp(-std::sqrt(dx * dx + 1.4 * dy * dy) / scale);
+                        k.push_back(v); sum += v;
+                    }
+        const double norm = sum / (double)(sub * sub);
+        for (double v : k) t.push_back((float)(v / norm));
+    };
+    kernels(rT, kernelScale);
+    kernels(rE, kernelScale * 0.667);
+    std::vector<char> b(h.size() * 4 + t.size() * 4);
+    std::memcpy(b.data(), h.data(), h.size() * 4);
+    std::memcpy(b.data() + h.size() * 4, t.data(), t.size() * 4);
+    return b;
+}
+
+std::vector<uint16_t> FaldSynthFrame(int W, int H) {
+    std::vector<uint16_t> f((size_t)W * H * 4);
+    const int sx = (int)(0.15f * W), sy = (int)(0.75f * H);
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            float v = 0.003f + 0.04f * (float)(x + 2 * y) / (float)(W + 2 * H);
+            if (x >= (int)(0.30f * W) && x < (int)(0.52f * W) && y >= (int)(0.22f * H) && y < (int)(0.52f * H)) v = 10.0f;
+            if (x >= (int)(0.66f * W) && x < (int)(0.73f * W) && y >= (int)(0.55f * H) && y < (int)(0.85f * H)) v = 5.0f;
+            if (x >= sx && x < sx + 4 && y >= sy && y < sy + 4) v = 25.0f;
+            if (x >= (int)(0.80f * W) && x < (int)(0.95f * W) && y >= (int)(0.10f * H) && y < (int)(0.30f * H)) v = 2.0f;
+            const size_t o = ((size_t)y * W + x) * 4;
+            f[o] = f[o + 1] = f[o + 2] = FaldSynthHalf(v);
+            f[o + 3] = FaldSynthHalf(1.0f);
+        }
+    return f;
+}
+
+namespace {
+// a synthetic panel written to %TEMP% for the life of a test (FaldSettings::paramsPath is a path)
+struct ChTempPanel {
+    std::wstring path;
+    ChTempPanel(const std::vector<char>& bytes, const wchar_t* tag) {
+        wchar_t dir[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, dir);
+        path = std::wstring(dir) + L"dlut_fald_change_" + tag + L"_" + std::to_wstring(GetCurrentProcessId()) + L".bin";
+        std::ofstream f(path, std::ios::binary);
+        f.write(bytes.data(), (std::streamsize)bytes.size());
+    }
+    ~ChTempPanel() { DeleteFileW(path.c_str()); }
+};
+// the seams this file's synthetic cases set, put back however the case ends
+struct ChSeamGuard {
+    int hold = g_faldCoreHoldOverride, partial = g_faldPartialOverride;
+    ~ChSeamGuard() { g_faldCoreHoldOverride = hold; g_faldPartialOverride = partial; }
+};
+uint64_t ChOutputHash(const std::vector<std::pair<std::string, uint64_t>>& h) {
+    for (const auto& e : h) if (e.first == "OUTPUT") return e.second;
+    return 0;
+}
+}  // namespace
+
+// Partial == full on the synthetic panel (8 x 6 zones of 80 x 45 px, a 640 x 270 frame), always on: the change-driven
+// path against the full path run for run — a small dark rect (no drive moves), a bright one (drives move), nothing moved
+// (the same frame without a rect, and the same pixels under a rect), several rects at once (a zone corner + specks), two
+// rects back to black, a one-pixel kick. Every field texture and the output equal, and every step after the first is
+// partial. The rate cap never holds a run here (g_faldCoreHoldOverride = 0): a held run is the full path's own business.
+TEST_CASE("FALD change: the partial path equals the full path on a synthetic panel (WARP, always on)") {
+    const ChSeamGuard guard;
+    g_faldCoreHoldOverride = 0;
+    const int W = 640, H = 270;
+    const ChTempPanel panel(FaldSynthPanel(8, 6, 80, 45, 1.3f, 0.9f), L"synth");
+    const std::vector<uint16_t> base = FaldSynthFrame(W, H);
+    ChWarp w;
+    REQUIRE(w.ok);
+    struct Step { std::vector<FaldChangeRect> rcs; std::vector<float> values; bool newContent; bool outputMoves; const char* what; };
+    const std::vector<Step> steps = {
+        { { { 100, 200, 140, 230 } }, { 0.004f }, true, false, "a dark 40 x 30 patch: no drive moves" },
+        { { { 250, 100, 280, 130 } }, { 12.0f }, true, true, "a bright 30 x 30 patch: drives move" },
+        { {}, {}, false, false, "the same frame again (no rect)" },
+        { { { 250, 100, 280, 130 } }, { 12.0f }, true, false, "the same pixels recomposed under a rect" },
+        { { { 79, 44, 81, 46 }, { 500, 30, 502, 32 }, { 600, 250, 604, 254 } }, { 3.0f, 25.0f, 0.5f }, true, true,
+          "three rects: a zone corner and two specks" },
+        { { { 250, 100, 280, 130 }, { 500, 30, 502, 32 } }, { 0.0f, 0.0f }, true, true, "two rects back to black" },
+        { { { 320, 135, 321, 136 } }, { 40.0f }, true, true, "a one-pixel kick" },
+    };
+    for (unsigned int coreMode : { FALD_CORE_MODE_C, FALD_CORE_MODE_KC5 })
+        for (int star = 0; star < 2; star++) {
+            ChLayer full(w, panel.path, W, H, star != 0, 0, 0, coreMode);    // the reference: the full path at every run
+            ChLayer part(w, panel.path, W, H, star != 0, 0, -1, coreMode);   // the change-driven path by its rules
+            REQUIRE(full.ok); REQUIRE(part.ok);
+            std::vector<uint16_t> frame = base;
+            unsigned long long key = 5000;
+            auto a = full.Run(w, frame, key, true, nullptr);
+            auto b = part.Run(w, frame, key, true, nullptr);
+            REQUIRE(a == b);
+            CHECK_FALSE(part.ctx.fald->lastPartial);
+            int partialRuns = 0;
+            std::vector<std::pair<std::string, uint64_t>> prev = a;
+            for (const Step& s : steps) {
+                if (s.newContent) {
+                    for (size_t i = 0; i < s.rcs.size(); i++) ChPatch(frame, W, s.rcs[i], FaldSynthHalf(s.values[i]));
+                    key++;
+                }
+                const std::vector<FaldChangeRect> none;
+                auto fa = full.Run(w, frame, key, s.newContent, nullptr);
+                auto pb = part.Run(w, frame, key, s.newContent, s.newContent ? &s.rcs : &none);
+                const bool same = fa == pb;
+                CHECK_MESSAGE(same, "core " << FaldCoreModeName(coreMode) << " star " << star << ": " << s.what);
+                if (!same)
+                    for (size_t i = 0; i < fa.size() && i < pb.size(); i++)
+                        if (fa[i] != pb[i]) MESSAGE("  differs: " << fa[i].first);
+                if (s.outputMoves)
+                    CHECK_MESSAGE(ChOutputHash(fa) != ChOutputHash(prev), "core " << FaldCoreModeName(coreMode) << " star " << star
+                                  << ": the output should move (" << s.what << ")");
+                if (!s.newContent || std::string(s.what).find("same pixels") != std::string::npos)
+                    CHECK_MESSAGE(fa == prev, "core " << FaldCoreModeName(coreMode) << " star " << star
+                                  << ": nothing moved, every field and the output stand (" << s.what << ")");
+                if (part.ctx.fald->lastPartial) partialRuns++;
+                prev = fa;
+            }
+            CHECK_MESSAGE(partialRuns == (int)steps.size(), "core " << FaldCoreModeName(coreMode) << " star " << star << ": "
+                          << partialRuns << " partial runs, expected " << steps.size());
+        }
 }
 
 TEST_CASE("FALD change: the partial path needs a complete state, the same settings, a known frame, the fused gain pass") {
@@ -369,7 +529,7 @@ void ChScaleAll(std::vector<uint16_t>& f, float k) {
 // agree field for field; without the word (the negative control) a whole-frame change under a small rect is wrong.
 TEST_CASE("FALD change: the frame-changed word (the dynamic peak) keeps the partial path exact when the whole frame moved (WARP; FALD_TEST_FADE_DIR)") {
     const std::string cellDir = ChEnv("FALD_TEST_FADE_DIR");
-    if (cellDir.empty()) return;
+    if (cellDir.empty()) { MESSAGE("SKIPPED (local fixture absent): FALD_TEST_FADE_DIR not set"); return; }
     const std::wstring C = ChOwnerPanel(L"DLC\\results\\fald_candidate_2026-10-09\\candidate_C_fade3_only.bin");
     REQUIRE_FALSE(C.empty());
     const int W = 3840, H = 2160;
@@ -540,7 +700,7 @@ void ChToneMap(const std::vector<uint16_t>& in, std::vector<uint16_t>& out, floa
 // and rightly so, the tone map moves every pixel then. (Before 2026-10-22 a dynamic peak keyed 0: never partial.)
 TEST_CASE("FALD change: a desktop with the dynamic peak (the real detector): the partial share, exact against the full path (WARP; FALD_TEST_FADE_DIR)") {
     const std::string cellDir = ChEnv("FALD_TEST_FADE_DIR");
-    if (cellDir.empty()) return;
+    if (cellDir.empty()) { MESSAGE("SKIPPED (local fixture absent): FALD_TEST_FADE_DIR not set"); return; }
     const std::wstring C = ChOwnerPanel(L"DLC\\results\\fald_candidate_2026-10-09\\candidate_C_fade3_only.bin");
     REQUIRE_FALSE(C.empty());
     const int W = 3840, H = 2160;

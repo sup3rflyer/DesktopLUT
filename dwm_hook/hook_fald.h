@@ -95,9 +95,12 @@ FaldMonitor* FaldAcquire(int left, int top, bool isHdr, unsigned int width, unsi
 void FaldReturn(FaldMonitor* m);
 
 // The layer's own full-size intermediate. The hook's LUT/tonemap pass renders the WHOLE frame here
-// instead of the back buffer (or, with neither configured, the back buffer is copied in), and
-// FaldRun reads it and writes the back buffer. It belongs to the monitor rather than being one
-// global: two FALD monitors of different sizes would otherwise recreate it on alternate frames.
+// instead of the back buffer, and FaldRun reads it and writes the back buffer. With no such pass the
+// layer reads its clean source directly (FaldRun useCleanAsSource) and the intermediate is never made:
+// it is created on the first call of either accessor (null = it could not be, logged once and latched
+// until the entry's frame part is rebuilt: the caller then runs no layer while a LUT pass is wanted).
+// It belongs to the monitor rather than being one global: two FALD monitors of different sizes would
+// otherwise recreate it on alternate frames.
 ID3D11RenderTargetView* FaldIntermediateRTV(FaldMonitor* m);
 ID3D11Texture2D* FaldIntermediateTexture(FaldMonitor* m);
 
@@ -136,9 +139,12 @@ bool HookRequestFullRecompose();
 // frame with it and drawn again with the view off.
 // coreForce: the core layer's rate-cap governor never caps the full path (faldFlags bit 11, INI [General] FaldCoreForce;
 // shared/fald_core_governor.h).
+// convHint: the host's cached conv variant for this display + 1 (faldFlags bits 20-23, DwmHookFaldConvHint; 0 = none):
+// used instead of timing the variants (an auto-tune still running ends), unless a test seam says otherwise
+// (g_faldConvTuneOverride 0 / 1). The variants' outputs are byte-identical: only the speed depends on it.
 void FaldSetLiveSettings(FaldMonitor* m, unsigned int debugMode, int pedMode, bool star,
                          const DwmHookFaldTuning* tuning, unsigned int monW = 0, unsigned int monH = 0,
-                         bool coreForce = false, unsigned int coreMode = 0);
+                         bool coreForce = false, unsigned int coreMode = 0, unsigned int convHint = 0);
 
 // Run the correction: read the frame left in this monitor's intermediate (full frame, FP16 scRGB,
 // 1.0 = 80 nits) and write the corrected frame into `dstRTV` (the back buffer). Leaves nothing
@@ -154,10 +160,22 @@ void FaldSetLiveSettings(FaldMonitor* m, unsigned int debugMode, int pedMode, bo
 // moved (shared/peak_detect.h: the smoothing pass's draw arguments, PEAK_ARGS_MOVED_OFFSET) — and 0 when it is the same
 // function as at the previous present; null = the pass is the same function whenever lutPassKey is equal. On a partial
 // run the layer copies it into its change flags (GPU to GPU, no readback) and its decide passes order full sweeps when set.
+// useCleanAsSource: no LUT / tone map / preview pass ran before the layer — every pass reads the clean copy itself
+// (FaldCleanSRV) as its source frame, and the caller copies nothing into the intermediate (whose content would be that
+// copy, byte for byte). On false the caller falls back to copying the CLEAN texture into the back buffer. The caller's
+// lutPassKey must tell the two apart (hook_render.cpp: the no-pass key is used only with this flag).
+// A held run (the core governor's cap) on a complete state draws only this present's rects (FaldUpdateClean's) with the
+// standing fields — outside them the back buffer already holds those fields' output over the same source — when the
+// lutPassKey equals the last run's and frameChanged is null; the next run that is not held re-sweeps the zones of every
+// held run's rects. Otherwise a held run draws the whole frame and the next run is full.
 #define FALD_RUN_HAS_FRAME_KEY 1
 #define FALD_RUN_HAS_FRAME_CHANGED 1
+#define FALD_RUN_HAS_CLEAN_SOURCE 1
 bool FaldRun(FaldMonitor* m, ID3D11RenderTargetView* dstRTV, bool newContent, unsigned long long lutPassKey = 0,
-             ID3D11Buffer* frameChanged = nullptr, unsigned int frameChangedOffset = 0);
+             ID3D11Buffer* frameChanged = nullptr, unsigned int frameChangedOffset = 0, bool useCleanAsSource = false);
+// Test seam (both builds; tests only): 0 = a held run always draws the whole frame (the behaviour before the held runs'
+// rects), -1 = the rule above.
+extern int g_faldHeldRectsOverride;
 
 // Microseconds the last FaldRun spent on the CPU side of the present path (QPC span around the
 // dispatches; the GPU work is asynchronous). Logged periodically so the frame cost is a number
@@ -177,6 +195,15 @@ void FaldPollDumpRequest();
 void FaldArmHookDump(int left, int top);
 
 void FaldReleaseAll();
+
+// Why the layer does not run for (left, top, mode) — dwm_hook_config.h DwmHookFaldRefusal — published in the status
+// section's core entry (DwmHookFaldCoreExtra bits 24-27, with the twin-drop count in bits 28-30) for the host's FALD
+// panel and state.get. Kept per (position, mode), not per entry (most refusals have no entry: no file, a twin guess, a
+// legacy SDR present). Change-gated: the section is written only when the reported pair moved (or a busy section made
+// an earlier write wait), never per present otherwise; never waits (try-locks only), no I/O, no heap. The layer's own
+// paths report the rest: FaldAcquire (NO_FILE, BAD_FILE, LATTICE, BUILD_FAILED; the twin-drop count when a twin
+// context's present finds the entry in use), and a run that succeeds clears it (NONE).
+void FaldReportRefusal(int left, int top, bool isHdr, uint32_t refusal);
 
 #ifdef DLUT_HOOK_TESTING
 // Test seams (tests/test_fald_hook.cpp; the test exe only, never the DLL): a live panel delivery without its named
@@ -235,4 +262,10 @@ bool FaldTestClockRestKnown(const FaldMonitor* m);
 unsigned int FaldTestClockRunSeq(const FaldMonitor* m);
 unsigned int FaldTestSettleLeft(const FaldMonitor* m);
 ID3D11Texture2D* FaldTestClockTex(FaldMonitor* m, unsigned int which);   // 0 / 1 the clocks' states, 2 the target, 3 B_true's map, 4 B_est's
+// The fast paths' state: the rects kept from held runs that drew only their rects (0 after a run that was not held),
+// whether the intermediate exists (made on demand), and whether every conv variant's tables / the tune scratch exist.
+unsigned int FaldTestHeldRectCount(const FaldMonitor* m);
+bool FaldTestHasIntermediate(const FaldMonitor* m);
+unsigned int FaldTestConvVariantsBuilt(const FaldMonitor* m);   // bit v = variant v's tables exist
+bool FaldTestHasTuneScratch(const FaldMonitor* m);
 #endif

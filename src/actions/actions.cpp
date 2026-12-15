@@ -12,6 +12,7 @@
 #include "dwm_inject.h"
 #include "displayconfig.h"
 #include "fald.h"
+#include "fald_core_status.h"   // FaldPanelFileRefusal / FaldMonitorFrameSize
 #include "mhc.h"
 #include "mhc_fallback.h"
 #include "desktoplut_ipc_server.h"   // IsCalibrationOrLiveEditActive
@@ -19,9 +20,12 @@
 #include "ui/ui_model.h"   // HdrMhcOnlyDesktopGamma (pure)
 #include <cmath>
 #include <cstdio>
+#include <cwchar>
 #include <cwctype>
 #include <iostream>
 #include <mutex>
+#include <string>
+#include <vector>
 
 namespace act {
 
@@ -68,10 +72,8 @@ ReconcileDecision PushFald(int mon, bool hdr, bool enabledNow) {
         }
     }
     SaveSettings();
-    const ReconcileDecision d = ReconcileLiveLayers("FALD");
-    if (enabledNow && g_dwmHookMode.load())
-        notify::Post(notify::Sev::Info, mon, L"fald", L"FALD in DWM hook mode: correction, Starfield and LED lag");
-    return d;
+    (void)enabledNow;   // both engines run the whole layer (correction, starfield, LED lag): nothing to announce
+    return ReconcileLiveLayers("FALD");
 }
 
 void RegenerateMhc(int mon, bool hdr) {
@@ -254,26 +256,50 @@ std::wstring FaldTransferMismatch(const std::wstring& path, bool hdr) {
                : L"FALD: this panel file is an HDR (PQ) fit - the SDR (ACM) row needs a gamma fit profiled in SDR";
 }
 
+namespace {
+
+// Why a panel file cannot run on this display in this mode (FaldPanelFileRefusal: there, parses, transfer of the mode,
+// lattice inside the display's live frame); empty = usable. The frame size is read now: an unknown size leaves the
+// lattice to the render path's own check.
+std::wstring FaldPanelFileProblem(int mon, const std::wstring& path, bool hdr) {
+    HMONITOR hm = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+        if (mon >= 0 && mon < (int)g_gui.monitors.size()) hm = g_gui.monitors[(size_t)mon];
+    }
+    int w = 0, h = 0;
+    if (!FaldMonitorFrameSize(hm, w, h)) w = h = 0;
+    std::wstring why;
+    if (FaldPanelFileRefusal(path, hdr, w, h, &why) == DWM_HOOK_FALD_REFUSAL_NONE) return {};
+    return why;
+}
+
+Result EditFaldSharedImpl(int mon, const std::function<bool(FaldSettings&)>& edit);
+
+}  // namespace
+
 Result SetFaldEnabled(int mon, bool hdr, bool on) {
-    if (!ValidMonitor(mon)) return Done(false);
+    if (!ValidMonitor(mon) || RefusedDuringCalibration(mon)) return Done(false);
     std::wstring path;
     {
         std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
         path = FaldOf(g_gui.monitorSettings[mon], hdr).paramsPath;
     }
     if (on && path.empty()) {
-        Result r = Fail(notify::Sev::Warning, hdr ? L"FALD compensation (HDR) needs a panel parameter file (…)"
-                                                  : L"FALD compensation (SDR) needs a panel parameter file profiled in SDR under ACM (…)");
+        Result r = Fail(notify::Sev::Warning, hdr ? L"FALD compensation (HDR) needs a panel file profiled in HDR: BROWSE to it first"
+                                                  : L"FALD compensation (SDR) needs a panel file profiled in SDR under ACM: BROWSE to it first");
         SetStatus(r.text.c_str());
         Finish(mon);
         return r;
     }
     if (on) {
-        std::wstring mismatch = FaldTransferMismatch(path, hdr);
-        if (!mismatch.empty()) {
-            SetStatus(mismatch.c_str());
+        // The same checks as BROWSE: a file moved, re-exported for the other mode or made for another resolution since
+        // it was picked is refused here, not switched on to be refused silently by the render path.
+        const std::wstring problem = FaldPanelFileProblem(mon, path, hdr);
+        if (!problem.empty()) {
+            SetStatus(problem.c_str());
             Finish(mon);
-            return Fail(notify::Sev::Warning, mismatch);
+            return Fail(notify::Sev::Warning, problem);
         }
     }
     {
@@ -286,12 +312,14 @@ Result SetFaldEnabled(int mon, bool hdr, bool on) {
 }
 
 Result SetFaldPanelFile(int mon, bool hdr, const std::wstring& path, bool reload) {
-    if (!ValidMonitor(mon)) return Done(false);
-    std::wstring mismatch = FaldTransferMismatch(path, hdr);
-    if (!mismatch.empty()) {
-        SetStatus(mismatch.c_str());
+    if (!ValidMonitor(mon) || RefusedDuringCalibration(mon)) return Done(false);
+    // Missing, unreadable, corrupt, the other mode's fit, or a lattice that does not fit the display: refused, the
+    // file the row had stays (an empty path is ClearFaldPanelFile's job, and is refused here too).
+    const std::wstring problem = FaldPanelFileProblem(mon, path, hdr);
+    if (!problem.empty()) {
+        SetStatus(problem.c_str());
         Finish(mon);   // the interface shows the file it keeps
-        return Fail(notify::Sev::Warning, mismatch);
+        return Fail(notify::Sev::Warning, problem);
     }
     bool changed = false, enabledNow = false;
     {
@@ -315,6 +343,7 @@ Result SetFaldPanelFile(int mon, bool hdr, const std::wstring& path, bool reload
 
 Result ClearFaldPanelFile(int mon, bool hdr) {
     if (!ValidMonitor(mon)) return Done(false);
+    if (RefusedDuringCalibration(mon)) return Done(false);
     {
         std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);   // the pipe thread reads this wstring
         FaldSettings& fald = FaldOf(g_gui.monitorSettings[mon], hdr);
@@ -326,6 +355,153 @@ Result ClearFaldPanelFile(int mon, bool hdr) {
     // held file is inert (act::DecideHookStale), and the next start stages none.
     FaldPanelFileChangedLive(mon, hdr);
     PushFald(mon, hdr, false);
+    Finish(mon);
+    return Done();
+}
+
+// ---- KEEP COPY: the panel file in DesktopLUT's own folder --------------------------------------------------------
+
+namespace {
+
+// "." / ".." resolved and separators unified, without touching the disk (PathCchCanonicalize's rules, by hand).
+std::wstring NormalizePathForCompare(const std::wstring& in) {
+    std::wstring p = in;
+    for (wchar_t& c : p) c = c == L'/' ? L'\\' : (wchar_t)towlower(c);
+    std::wstring prefix;
+    size_t at = 0;
+    if (p.rfind(L"\\\\?\\", 0) == 0) { prefix = L"\\\\?\\"; at = 4; }
+    else if (p.rfind(L"\\\\", 0) == 0) { prefix = L"\\\\"; at = 2; }
+    std::vector<std::wstring> parts;
+    while (at <= p.size()) {
+        size_t next = p.find(L'\\', at);
+        if (next == std::wstring::npos) next = p.size();
+        const std::wstring part = p.substr(at, next - at);
+        if (part == L"..") { if (parts.size() > 1) parts.pop_back(); }
+        else if (!part.empty() && part != L".") parts.push_back(part);
+        at = next + 1;
+    }
+    std::wstring out = prefix;
+    for (size_t i = 0; i < parts.size(); i++) {
+        if (i) out += L'\\';
+        out += parts[i];
+    }
+    return out;
+}
+
+// Same bytes? (both panel files are small; a read failure = different)
+bool SameFileBytes(const std::wstring& a, const std::wstring& b) {
+    auto read = [](const std::wstring& path, std::string& out) {
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER size = {};
+        bool ok = GetFileSizeEx(h, &size) && size.QuadPart >= 0 && size.QuadPart < (256ll << 20);
+        if (ok) {
+            out.resize((size_t)size.QuadPart);
+            DWORD got = 0;
+            ok = out.empty() || (ReadFile(h, out.data(), (DWORD)out.size(), &got, nullptr) && got == (DWORD)out.size());
+        }
+        CloseHandle(h);
+        return ok;
+    };
+    std::string x, y;
+    return read(a, x) && read(b, y) && x == y;
+}
+
+bool FileExists(const std::wstring& path) {
+    const DWORD a = GetFileAttributesW(path.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+}  // namespace
+
+bool IsPathInFolder(const std::wstring& path, const std::wstring& folder) {
+    if (path.empty() || folder.empty()) return false;
+    const std::wstring p = NormalizePathForCompare(path), f = NormalizePathForCompare(folder);
+    if (f.empty() || p.size() <= f.size() + 1) return false;
+    return p.compare(0, f.size(), f) == 0 && p[f.size()] == L'\\';
+}
+
+std::wstring FaldPanelLocalFileName(const std::wstring& sourcePath) {
+    const size_t slash = sourcePath.find_last_of(L"\\/");
+    std::wstring name = slash == std::wstring::npos ? sourcePath : sourcePath.substr(slash + 1);
+    for (wchar_t& c : name)
+        if (c < 32 || wcschr(L"<>:\"/\\|?*", c)) c = L'_';
+    while (!name.empty() && (name.back() == L' ' || name.back() == L'.')) name.pop_back();   // Windows drops these
+    while (!name.empty() && name.front() == L' ') name.erase(name.begin());
+    bool usable = false;
+    for (wchar_t c : name) if (c != L'_' && c != L'.') { usable = true; break; }
+    return usable ? name : std::wstring(L"fald_panel.bin");
+}
+
+std::wstring FaldPanelsFolder() {
+    static const std::wstring folder = [] {   // next to DesktopLUT.ini = next to DesktopLUT.exe (fixed for the process)
+        std::wstring ini = GetIniPath();
+        const size_t slash = ini.find_last_of(L"\\/");
+        return (slash == std::wstring::npos ? std::wstring() : ini.substr(0, slash + 1)) + L"fald_panels";
+    }();
+    return folder;
+}
+
+bool IsFaldPanelFileLocal(const std::wstring& path) { return IsPathInFolder(path, FaldPanelsFolder()); }
+
+Result CopyFaldPanelFileLocal(int mon, bool hdr) {
+    if (!ValidMonitor(mon) || RefusedDuringCalibration(mon)) return Done(false);
+    std::wstring source;
+    {
+        std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+        source = FaldOf(g_gui.monitorSettings[mon], hdr).paramsPath;
+    }
+    auto refuse = [mon](std::wstring text) {   // one warning in the log (the footer shows it)
+        Finish(mon);
+        return Told(mon, L"fald", Fail(notify::Sev::Warning, std::move(text)));
+    };
+    if (source.empty()) return refuse(L"FALD: no panel file to copy");
+    if (IsFaldPanelFileLocal(source)) return Done(false);   // already DesktopLUT's own copy
+    // The file as it is now must be usable here (the copy is checked again below, byte for byte what will run).
+    const std::wstring problem = FaldPanelFileProblem(mon, source, hdr);
+    if (!problem.empty()) return refuse(problem);
+
+    const std::wstring folder = FaldPanelsFolder();
+    if (!CreateDirectoryW(folder.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+        return refuse(L"FALD: could not create " + folder);
+    // A free name, or the same name when it already holds these exact bytes (another display's copy is never replaced).
+    const std::wstring name = FaldPanelLocalFileName(source);
+    const size_t dotAt = name.find_last_of(L'.');
+    const std::wstring stem = dotAt == std::wstring::npos || dotAt == 0 ? name : name.substr(0, dotAt);
+    const std::wstring ext = dotAt == std::wstring::npos || dotAt == 0 ? std::wstring() : name.substr(dotAt);
+    std::wstring dest;
+    bool reuse = false;
+    for (int n = 1; n <= 999 && dest.empty(); n++) {
+        const std::wstring candidate = folder + L"\\" + (n == 1 ? name : stem + L" (" + std::to_wstring(n) + L")" + ext);
+        if (!FileExists(candidate)) dest = candidate;
+        else if (SameFileBytes(candidate, source)) { dest = candidate; reuse = true; }
+    }
+    if (dest.empty()) return refuse(L"FALD: no free file name in " + folder);
+    bool created = false;
+    if (!reuse) {
+        // Copy to a temporary name first, then move into place: a half-written file is never under the final name.
+        const std::wstring tmp = dest + L".tmp";
+        if (!CopyFileW(source.c_str(), tmp.c_str(), FALSE)) return refuse(L"FALD: could not copy the panel file to " + folder);
+        if (!SameFileBytes(tmp, source) || !MoveFileExW(tmp.c_str(), dest.c_str(), MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(tmp.c_str());
+            return refuse(L"FALD: could not copy the panel file to " + folder);
+        }
+        created = true;
+    }
+    // The copy, checked as BROWSE checks a file, then the mode points at it.
+    const std::wstring copyProblem = FaldPanelFileProblem(mon, dest, hdr);
+    if (!copyProblem.empty()) {
+        if (created) DeleteFileW(dest.c_str());
+        return refuse(copyProblem);
+    }
+    const Result set = SetFaldPanelFile(mon, hdr, dest, false);
+    if (!set.ok() || !set.changed) {   // refused (it said why), or a calibration began meanwhile: the copy goes
+        if (created) DeleteFileW(dest.c_str());
+        return set;
+    }
+    const size_t slash = dest.find_last_of(L'\\');
+    notify::Post(notify::Sev::Info, mon, L"fald", L"Panel file kept in fald_panels",
+                 dest.substr(slash == std::wstring::npos ? 0 : slash + 1));
     Finish(mon);
     return Done();
 }
@@ -353,7 +529,8 @@ bool ClearFaldViews() {
             const MonitorSettings& ms = g_gui.monitorSettings[mon];
             on = ms.hdrColorCorrection.fald.debugMode != 0 || ms.sdrColorCorrection.fald.debugMode != 0;
         }
-        if (on && EditFaldShared(mon, [](FaldSettings& s) { return SetFaldDebugView(s, 0); }).changed) any = true;
+        // Unguarded: ending a view is always allowed, a calibration session included (the tray's "End FALD view", Esc).
+        if (on && EditFaldSharedImpl(mon, [](FaldSettings& s) { return SetFaldDebugView(s, 0); }).changed) any = true;
     }
     if (any) notify::Post(notify::Sev::Info, -1, L"fald", L"FALD view ended: corrected picture");
     return any;
@@ -382,6 +559,14 @@ bool SetFaldStarField(FaldStarfieldSettings& s, FaldStarField field, float v) {
 }
 
 Result EditFaldShared(int mon, const std::function<bool(FaldSettings&)>& edit) {
+    // The shared rows (view, pedestal, LED lag, starfield) wait while DLC calibrates, as the stage switches do.
+    if (!ValidMonitor(mon) || RefusedDuringCalibration(mon)) return Done(false);
+    return EditFaldSharedImpl(mon, edit);
+}
+
+namespace {
+
+Result EditFaldSharedImpl(int mon, const std::function<bool(FaldSettings&)>& edit) {
     if (!ValidMonitor(mon)) return Done(false);
     bool changed = false;
     {
@@ -408,6 +593,8 @@ Result EditFaldShared(int mon, const std::function<bool(FaldSettings&)>& edit) {
     Finish(mon);
     return Done();
 }
+
+}  // namespace
 
 // ---------------------------------------------------------------------------------------------------
 // MHC
@@ -904,6 +1091,7 @@ void SetHotkeyEnabled(int hotkeyId, bool on) {
     if (hotkeyId == HOTKEY_GAMMA) g_hotkeyGammaEnabled.store(on);
     else if (hotkeyId == HOTKEY_HDR_TOGGLE) g_hotkeyHdrEnabled.store(on);
     else if (hotkeyId == HOTKEY_ANALYSIS) g_hotkeyAnalysisEnabled.store(on);
+    else if (hotkeyId == HOTKEY_FALD_TOGGLE) g_hotkeyFaldEnabled.store(on);
     else return;
     // The hub window holds every hotkey for the session (RegisterHotkeys); its thread registers it.
     if (g_gui.hwndMain) PostMessage(g_gui.hwndMain, WM_HOTKEY_REGISTER, hotkeyId, on ? 1 : 0);
@@ -920,6 +1108,7 @@ const HotkeyDef kHotkeys[] = {
     { HOTKEY_GAMMA, &g_hotkeyGammaEnabled, &g_hotkeyGammaKey, L"Desktop gamma" },
     { HOTKEY_HDR_TOGGLE, &g_hotkeyHdrEnabled, &g_hotkeyHdrKey, L"HDR" },
     { HOTKEY_ANALYSIS, &g_hotkeyAnalysisEnabled, &g_hotkeyAnalysisKey, L"Analysis" },
+    { HOTKEY_FALD_TOGGLE, &g_hotkeyFaldEnabled, &g_hotkeyFaldKey, L"FALD" },
 };
 
 const HotkeyDef* FindHotkey(int id) {
@@ -989,7 +1178,82 @@ void ToggleDesktopGammaHotkey() {
     if (g_overlayWakeEvent) SetEvent(g_overlayWakeEvent);   // an overlay carrying desktop gamma (no profile) redraws
 }
 
+// The live display holding the focused window (its centre), else the cursor: the HDR hotkey's rule
+// (ToggleHdrOnFocusedMonitor). -1 = none of the live displays.
+int FocusedLiveMonitor() {
+    POINT pt = {};
+    bool found = false;
+    if (HWND fg = GetForegroundWindow()) {
+        RECT rc;
+        if (!IsIconic(fg) && GetWindowRect(fg, &rc)) {
+            pt.x = (rc.left + rc.right) / 2;
+            pt.y = (rc.top + rc.bottom) / 2;
+            found = true;
+        }
+    }
+    if (!found && !GetCursorPos(&pt)) return -1;
+    const HMONITOR hm = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    if (!hm) return -1;
+    std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+    for (size_t i = 0; i < g_gui.monitors.size() && i < g_gui.monitorSettings.size(); i++)
+        if (g_gui.monitors[i] == hm) return (int)i;
+    return -1;
+}
+
+void ToggleFaldHotkey() {
+    const int mon = FocusedLiveMonitor();
+    bool modeKnown = false, hdr = false, fp16 = false;
+    if (mon >= 0) {   // fresh DXGI colour-space query (AGENTS.md §8): distinguishes HDR, ACM SDR, legacy SDR and failure
+        HMONITOR hm = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+            if (mon < (int)g_gui.monitors.size()) hm = g_gui.monitors[(size_t)mon];
+        }
+        DXGI_OUTPUT_DESC1 desc = {};
+        if (hm && QueryFreshOutputDesc(hm, desc)) {
+            modeKnown = true;
+            hdr = desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+            fp16 = hdr || desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+        }
+    }
+    bool hasFile = false, wasOn = false;
+    if (mon >= 0 && modeKnown && fp16) {
+        std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+        if (mon < (int)g_gui.monitorSettings.size()) {
+            const FaldSettings& f = FaldOf(g_gui.monitorSettings[(size_t)mon], hdr);
+            hasFile = !f.paramsPath.empty();
+            wasOn = f.enabled;
+        }
+    }
+    switch (DecideFaldHotkey(mon >= 0, IsCalibrationOrLiveEditActive(), modeKnown, fp16, hasFile)) {
+    case FaldHotkey::Ignore:
+        if (mon >= 0) RefusedDuringCalibration(mon);   // says why in the log (the session measures what it set up)
+        return;
+    case FaldHotkey::ModeUnknown:
+        ShowOSD(L"FALD: display mode unknown");
+        return;
+    case FaldHotkey::LegacySdr:
+        ShowOSD(L"FALD: needs HDR or ACM");
+        return;
+    case FaldHotkey::NoPanelFile:
+        ShowOSD(L"FALD: no panel file");
+        return;
+    case FaldHotkey::Toggle:
+        break;
+    }
+    const Result r = SetFaldEnabled(mon, hdr, !wasOn);
+    if (!r.ok()) { ShowOSD(L"FALD: panel file refused"); return; }   // SetFaldEnabled said why
+    ShowOSD(!wasOn ? L"FALD: ON" : L"FALD: OFF");
+}
+
 }  // namespace
+
+FaldHotkey DecideFaldHotkey(bool found, bool calibrating, bool modeKnown, bool fp16, bool hasPanelFile) {
+    if (!found || calibrating) return FaldHotkey::Ignore;
+    if (!modeKnown) return FaldHotkey::ModeUnknown;
+    if (!fp16) return FaldHotkey::LegacySdr;
+    return hasPanelFile ? FaldHotkey::Toggle : FaldHotkey::NoPanelFile;
+}
 
 void RegisterHotkeys() {
     for (const HotkeyDef& h : kHotkeys)
@@ -1024,6 +1288,8 @@ void OnHotkey(int hotkeyId) {
             HWND overlay = g_mainHwnd.load();
             if (overlay) PostMessage(overlay, WM_OVERLAY_HDR_TOGGLED, 0, 0);
         }
+    } else if (hotkeyId == HOTKEY_FALD_TOGGLE) {
+        ToggleFaldHotkey();
     }
 }
 

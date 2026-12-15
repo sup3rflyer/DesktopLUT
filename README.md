@@ -180,9 +180,15 @@ FALD compensation is an experimental layer for full-array local-dimming LCDs (mi
 
 - It needs a **panel file fitted to your own monitor**. DLC's FALD profile flow makes one with a colorimeter (about 40 minutes of measuring, then a fit and an on-panel check). No panel file is shipped, and a file fitted on one unit is not meant for another.
 - So far it has been fitted and checked on one mini-LED monitor only. Results on other panels are unverified.
-- It does not apply to OLED, to edge-lit LCDs, or to monitors without local dimming.
-- It runs in HDR, and in SDR when Windows "Automatically manage color for apps" is on. Each mode has its own panel file.
-- To add it: on **PIPELINE**, pick the mode (HDR or SDR), click **+ FALD**, then **BROWSE…** under ADD FALD and choose the panel file. The stage then has its own switch and these rows: **PANEL FILE** (BROWSE…, RELOAD, CLEAR), **PEDESTAL**, **GPU**, **LED LAG**, **STARFIELD**, **STAR TARGET** and **VIEW**.
+- **Mini-LED / full-array local-dimming LCDs only.** It does not apply to OLED, to edge-lit or standard LCDs, or to monitors without local dimming.
+- It runs in HDR, and in SDR only with Windows Auto Color Management on (Settings → System → Display → Color management: "Automatically manage color for apps"). Each mode has its own panel file.
+- To add it: on **PIPELINE**, pick the mode (HDR or SDR) and click **+ FALD**. Without a panel file the stage says what it needs, and **PROFILE WITH YOUR ASSISTANT** copies a prompt for your coding assistant (such as Claude Code) to make one with DLC. Then **BROWSE…** to the exported panel file.
+- With a file, the stage has its own switch and these rows: **PANEL FILE** (BROWSE…, RELOAD, CLEAR), **DETAILS** (what the file holds: its zone grid, the mode it was fitted in, the zone statistic and its optional terms), **GPU**, then the rows shared by both modes: **PEDESTAL**, **LED LAG**, **STARFIELD**, **STAR TARGET** and **VIEW**.
+- **KEEP COPY** (on DETAILS) copies the panel file into a `fald_panels` folder next to `DesktopLUT.exe` and uses that copy, so cleaning up DLC's run folders does not take it away. Leave it uncopied if you re-export in place from DLC and want RELOAD to pick the new export up.
+- Panel files from FLD1 to FLD5 load (FLD5 adds the context zone statistic).
+- **LED LAG**'s PANEL CLOCK models the backlight's lag with the clock law measured on the ProArt PA32UCXR. Leave it off on other panels unless they were measured for it.
+- VRR: in DWM hook mode (the default on Windows 11) DWM composes every window, so games can lose G-Sync / FreeSync. If a game needs VRR, switch Settings → **DWM HOOK** off and use the overlay with Passthrough Mode for that game (the corrections, FALD included, are then off while it runs).
+- A hotkey can switch FALD on and off on the focused display for a quick A/B: **Win+Shift+F**, off by default (Settings → **HOTKEYS** → FALD).
 - The correction is built to stay on all day. On a still desktop only the zones that changed are recomputed. The **GPU** row shows the layer's GPU time against its budget (15 % of the refresh interval). On a GPU that cannot keep up, the backlight model is updated less often (the row shows **CAPPED**); the picture stays corrected.
 - **STARFIELD** (experimental, off by default) evens out scattered small highlights, such as a star field, so their zones do not haze unevenly. It only pulls peaks down; it never brightens.
 - **VIEW** shows what the layer computes in place of the picture (the gain map, the modelled backlight and others), for diagnosis. DesktopLUT's own windows keep the normal picture. **Esc** or the tray's "End FALD view" ends it. A view is never saved.

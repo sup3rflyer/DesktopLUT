@@ -9,6 +9,7 @@
 #include "actions/logcap.h"
 #include "actions/reconcile.h"
 #include "dlc/dlc_scan.h"
+#include "dlc/dlc_setup.h"   // FaldProfilePrompt (the + FALD empty state)
 #include "monitor_identity.h"
 #include "ui_notices.h"
 #include "version.h"
@@ -772,20 +773,70 @@ void FieldLabel(RowCtx& row, const char* label) {
     RowPlace(row);
 }
 
-void InspectFald(const DisplayRow& r, const Stage& /*st*/, bool hdr, ViewState& vs) {
+// A caption over a group of rows: a faint caps label and a hairline to the row's end, lower than a row.
+void SharedCaption(const char* label, const char* tip) {
+    RowCtx row = BeginRow("", 22.0f);
+    const float cy = row.y0 + row.h * 0.5f;
+    TextAt(Font::Label, kSizeLabel, pal::InkFaint, row.x0, cy, label);
+    const float lineX = Snap(row.x0 + MeasureText(Font::Label, kSizeLabel, label).x + Px(10));
+    if (lineX < row.right)
+        ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(lineX, Snap(cy)), ImVec2(row.right, Snap(cy) + 1.0f), Col(pal::Rule));
+    if (tip && ImGui::IsWindowHovered() &&
+        ImGui::IsMouseHoveringRect(ImVec2(row.x0, row.y0), ImVec2(row.right, row.y0 + row.h)))
+        ImGui::SetTooltip("%s", tip);
+    EndRow(row);
+}
+
+// ADD FALD (no panel file yet): what the layer is for, what it needs, and the request that gets a panel file made
+// (PROFILE WITH YOUR ASSISTANT copies it, as the DLC tab's COPY PROMPT does). The same rows in both modes: only their
+// text differs, so nothing moves between the HDR and SDR views.
+void FaldOnboarding(const DisplayRow& r, bool hdr) {
+    auto info = [](const char* label, const char* text, ImU32 col, const char* tip) {
+        RowCtx row = BeginRow(label);
+        RowTip(row, tip);
+        RowText(row, text, col, Font::Label, kSizeLabel, Wide(tip));
+        EndRow(row);
+    };
+    info("FOR", "MINI-LED (FALD) LCDS ONLY", pal::InkDim,
+         "For full-array local-dimming (mini-LED) LCDs only \xE2\x80\x94 not for OLED or standard LCDs.");
+    info("NEEDS", "PANEL FILE FROM DLC  \xC2\xB7  COLORIMETER", pal::InkDim,
+         "Needs a per-unit panel file measured with DLC and a colorimeter.\n"
+         "A panel file describes one panel; it is not shared between units.");
+    // SDR: the layer runs only on an FP16 desktop; a display in legacy SDR right now shows it in the alarm colour.
+    const bool legacyNow = !hdr && r.mode == Mode::SDR;
+    info("WINDOWS", hdr ? "HDR ON" : "AUTO COLOR MANAGEMENT ON", legacyNow ? pal::Alarm : pal::InkDim,
+         hdr ? "An HDR panel file is profiled, and runs, with the display in HDR."
+             : "SDR FALD requires Windows Auto Color Management (Settings > System > Display > Color management).");
+    RowCtx row = BeginRow("");
+    RowPlace(row);
+    if (PushButton("##fald_ask", "PROFILE WITH YOUR ASSISTANT", 248)) {
+        const std::string prompt = dlc::FaldProfilePrompt(Utf8(r.name), hdr);
+        ImGui::SetClipboardText(prompt.c_str());
+        notify::Post(notify::Sev::Info, r.liveIndex, L"fald", L"Prompt copied", L"Paste it into your AI coding agent.");
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Copies a prompt for your coding assistant to profile this display with DLC.\n"
+                          "Then BROWSE to the panel file it exports.");
+    EndRow(row);
+}
+
+void InspectFald(const Snapshot& snap, const DisplayRow& r, const Stage& /*st*/, bool hdr, ViewState& vs) {
     const FaldSettings& f = hdr ? r.settings.hdrColorCorrection.fald : r.settings.sdrColorCorrection.fald;
     const bool hasFile = !f.paramsPath.empty();
 
     // A panel file belongs to the mode it was profiled in: the other mode's row refuses it (act::FaldTransferMismatch).
     RowCtx row = BeginRow("PANEL FILE");
-    RowTip(row, hdr ? "The panel file DLC's FALD profiling made for this display in HDR."
-                    : "The panel file DLC's FALD profiling made for this display in SDR under ACM.");
+    RowTip(row, snap.calibrating ? "Calibration in progress."
+                : hdr ? "The panel file DLC's FALD profiling made for this display in HDR."
+                      : "The panel file DLC's FALD profiling made for this display in SDR under ACM.");
     std::vector<const char*> buttons = { "BROWSE\xE2\x80\xA6" };
     if (hasFile) {
         buttons.push_back("RELOAD");
         buttons.push_back("CLEAR");
     }
+    ImGui::BeginDisabled(snap.calibrating);
     const int b = RowButtons(row, "fald", buttons);
+    ImGui::EndDisabled();
     if (b == 0) {
         PostPickThen(r,
                      [](std::wstring& out) {
@@ -803,28 +854,47 @@ void InspectFald(const DisplayRow& r, const Stage& /*st*/, bool hdr, ViewState& 
     }
     RowText(row, FileName(f.paramsPath), hasFile ? pal::Ink : pal::InkFaint, Font::Mono, kSizeMono, f.paramsPath);
     EndRow(row);
-    if (!hasFile) return;   // ADD FALD: the panel file comes first
+    if (!hasFile) {   // ADD FALD: the panel file comes first; what it is for and how to get one
+        FaldOnboarding(r, hdr);
+        return;
+    }
 
-    // The rows below apply to HDR and SDR at once (act::EditFaldShared).
-    auto shared = [&r](std::function<bool(FaldSettings&)> edit) {
-        PostTo(r, [edit](int mon) { act::EditFaldShared(mon, edit); });
-    };
-
-    row = BeginRow("PEDESTAL");
-    RowTip(row, "The pedestal the correction subtracts: the panel file's own colour, or white.");
-    RowPlace(row);
-    bool ped = false;
-    if (OnOff("##fald_ped", f.pedMode != 0, &ped, "COLOUR", "WHITE"))
-        shared([ped](FaldSettings& s) { unsigned v = ped ? 1u : 0u; bool c = s.pedMode != v; s.pedMode = v; return c; });
-    EndRow(row);
+    // What the file holds (from the same cached load as the refusal check), and KEEP COPY: the file into DesktopLUT's
+    // own fald_panels folder. The row is always there; the button only while the file lives elsewhere.
+    {
+        const std::wstring& summary = r.faldFileSummary[hdr ? 1 : 0];
+        row = BeginRow("DETAILS");
+        RowTip(row, "What the panel file holds: its zone grid, the mode it was fitted in, the zone statistic\n"
+                    "(area: FLD1-FLD4; context: FLD5) and the optional terms it carries.");
+        if (!act::IsFaldPanelFileLocal(f.paramsPath)) {
+            ImGui::BeginDisabled(snap.calibrating);
+            const int k = RowButtons(row, "fald_keep", { "KEEP COPY" });
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("%s", snap.calibrating ? "Calibration in progress."
+                                        : "Copies this panel file into DesktopLUT's fald_panels folder so cleaning up DLC runs\n"
+                                          "won't remove it. Leave uncopied if you re-export in place from DLC.");
+            if (k == 0) PostTo(r, [hdr](int mon) { act::CopyFaldPanelFileLocal(mon, hdr); });
+        }
+        if (summary.empty()) RowText(row, "\xE2\x80\x94", pal::InkFaint);
+        else RowText(row, Utf8(summary), pal::InkDim, Font::Mono, kSizeMono, summary);
+        EndRow(row);
+    }
 
     {   // the core layer's rate-cap governor (shared/fald_core_governor.h): its GPU time per full run against the budget
         const FaldCoreGovReport& g = r.coreGov[hdr ? 1 : 0];
+        const uint32_t refusal = f.enabled ? r.faldRefusal[hdr ? 1 : 0] : 0u;
         row = BeginRow("GPU");
-        RowTip(row, "The layer's GPU time per full run (p90) against its budget, 15 % of the refresh interval.\n"
-                    "Over budget the full run is rate-capped: the presents between keep the last fields and run only the pixel pass.");
+        RowTip(row, "How much GPU time the layer takes, against its budget (15 % of a frame).\n"
+                    "Over budget it updates the dimming model less often; the picture stays corrected.\n"
+                    "A layer that refuses to run says why here. This mode only.");
         RowPlace(row);
-        if (g.known && g.state != FaldCoreGovState::Off) {
+        if (refusal != 0u) {   // the same place as the numbers: nothing moves when a refusal comes or goes
+            std::wstring tip = FaldRefusalExplain(refusal);
+            const std::wstring& why = r.faldRefusalWhy[hdr ? 1 : 0];
+            if (!why.empty()) tip += L"\n" + why;
+            RowText(row, Utf8(FaldRefusalSummary(refusal)), pal::Alarm, Font::Label, kSizeLabel, tip);
+        } else if (g.known && g.state != FaldCoreGovState::Off) {
             const std::wstring tip = FaldCoreGovExplain(g);
             const bool capped = g.state == FaldCoreGovState::Capped;
             RowText(row, Fmt("%.2f", g.p90Ms) + " / " + Fmt("%.2f", g.budgetMs) + " ms", capped ? pal::Alarm : pal::Ink, Font::Mono, kSizeMono, tip);
@@ -836,8 +906,34 @@ void InspectFald(const DisplayRow& r, const Stage& /*st*/, bool hdr, ViewState& 
         EndRow(row);
     }
 
+    // The rows below apply to HDR and SDR at once (act::EditFaldShared): a caption marks where they begin.
+    auto shared = [&r](std::function<bool(FaldSettings&)> edit) {
+        PostTo(r, [edit](int mon) { act::EditFaldShared(mon, edit); });
+    };
+    SharedCaption("BOTH MODES",
+                  "PEDESTAL, LED LAG, STARFIELD, STAR TARGET and VIEW apply to HDR and SDR at once.\n"
+                  "The panel file, its details and GPU above are this mode's own.");
+
+    // COLOUR needs a pedestal colour in the file (FLD2 and later); an FLD1 file has none, so COLOUR would change nothing.
+    // Greyed out there, except while it is already on (WHITE stays reachable).
+    const bool pedColourInFile = r.faldPedColourInFile[hdr ? 1 : 0];
+    row = BeginRow("PEDESTAL");
+    RowTip(row, pedColourInFile ? "The pedestal the correction subtracts: the panel file's own colour, or white."
+                                : "The pedestal the correction subtracts. This panel file (FLD1) carries no pedestal colour:\n"
+                                  "COLOUR has no effect; the white pedestal applies.");
+    RowPlace(row);
+    bool ped = false;
+    ImGui::BeginDisabled(!pedColourInFile && f.pedMode == 0);
+    if (OnOff("##fald_ped", f.pedMode != 0, &ped, "COLOUR", "WHITE"))
+        shared([ped](FaldSettings& s) { unsigned v = ped ? 1u : 0u; bool c = s.pedMode != v; s.pedMode = v; return c; });
+    ImGui::EndDisabled();
+    if (!pedColourInFile && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("This panel file (FLD1) carries no pedestal colour: COLOUR has no effect.");
+    EndRow(row);
+
     row = BeginRow("LED LAG");
-    RowTip(row, "Experimental. The LEDs' lag behind the picture, as the panel clock models it.");
+    RowTip(row, "Experimental. Models LED backlight lag using the PA32UCXR's measured clock law.\n"
+                "Leave OFF on other panels unless measured. Both modes.");
     RowPlace(row);
     static const char* kLag[] = { "OFF", "PANEL CLOCK" };   // temporalMode 0 / 3 (the INI and the pipe keep the number 3)
     const int lag = Segmented("##fald_lag", kLag, 2, FaldTemporalModeOf(f.temporalMode) == FALD_TEMPORAL_PANEL ? 1 : 0, 100);
@@ -894,8 +990,8 @@ void InspectFald(const DisplayRow& r, const Stage& /*st*/, bool hdr, ViewState& 
     // The views draw what the layer computes in place of the picture (a diagnostic; not saved).
     const unsigned int view = f.debugMode < act::kFaldDebugViews ? f.debugMode : 0u;
     row = BeginRow("VIEW");
-    RowTip(row, "What the layer outputs. Any view but CORRECTED replaces the picture while the layer runs; "
-                "DesktopLUT's own windows keep the corrected one.\nEsc or the tray ends it. Not saved.");
+    RowTip(row, "What the layer outputs. Any view but CORRECTED replaces the picture;\n"
+                "DesktopLUT's own windows stay exempt. Esc or the tray ends it. Not saved. Both modes.");
     RowPlace(row);
     if (vs.faldViewOpenRequested) {
         ImGui::OpenPopup("##fald_view");
@@ -1137,7 +1233,7 @@ void DrawInspector(const Snapshot& snap, const DisplayRow& r, const Stage& st, b
     switch (st.id) {
     case StageId::Lut3D:       InspectLut(snap, r, st, hdr); break;
     case StageId::ToneMap:     InspectToneMap(r, st); break;
-    case StageId::Fald:        InspectFald(r, st, hdr, vs); break;
+    case StageId::Fald:        InspectFald(snap, r, st, hdr, vs); break;
     case StageId::ShaderTweak: InspectShaderTweak(r, st, hdr); break;
     case StageId::Primaries:   InspectPrimaries(r, st, hdr, vs); break;
     case StageId::Grayscale:   InspectGrayscale(r, st, hdr, vs); break;
@@ -1315,10 +1411,18 @@ bool StageSwitchState(const Snapshot& snap, const DisplayRow& r, const Stage& st
         const FaldSettings& f = hdr ? r.settings.hdrColorCorrection.fald : r.settings.sdrColorCorrection.fald;
         const bool hasFile = !f.paramsPath.empty();
         sw.on = hasFile && f.enabled;
-        sw.enabled = hasFile && !parked;
-        sw.tip = !hasFile ? "No panel file."
-                 : st.light == Light::Fault && r.mode == Mode::SDR ? "FALD cannot run in legacy SDR (ACM or HDR only)."
-                                                                   : "FALD correction on or off.";
+        sw.enabled = hasFile && !parked && !snap.calibrating;   // act::SetFaldEnabled waits too
+        const uint32_t refusal = r.faldRefusal[hdr ? 1 : 0];
+        static std::string refusalTip;   // sw.tip is read in this frame (BeginPanel), GUI thread only
+        if (!hasFile) sw.tip = "No panel file.";
+        else if (snap.calibrating) sw.tip = "Calibration in progress.";
+        else if (st.light == Light::Fault && r.mode == Mode::SDR && !hdr) sw.tip = "FALD cannot run in legacy SDR (ACM or HDR only).";
+        else if (sw.on && refusal != 0u) {
+            const std::wstring& why = r.faldRefusalWhy[hdr ? 1 : 0];
+            refusalTip = Utf8(FaldRefusalSummary(refusal)) + "\n" + Utf8(FaldRefusalExplain(refusal));
+            if (!why.empty()) refusalTip += "\n" + Utf8(why);
+            sw.tip = refusalTip.c_str();
+        } else sw.tip = "FALD correction on or off.";
         return true;
     }
     case StageId::Primaries:
@@ -1508,6 +1612,8 @@ void DrawPipelinePage(const Snapshot& snap, ViewState& vs) {
     PathRuntime selRt = RuntimeOf(snap);
     selRt.editHeld = sel->liveIndex >= 0 && MhcPreviewHolds(sel->liveIndex, PipelineIsHdr(shown));
     selRt.offerFald = true;   // a mode without a panel file: ADD FALD in the stage's place
+    selRt.faldRefusal[0] = sel->faldRefusal[0];   // a refused layer is a fault, not a running one
+    selRt.faldRefusal[1] = sel->faldRefusal[1];
     const std::vector<Stage> path = BuildPixelPath(sel->settings, shown, sel->mode, selRt);
     const Stage* st = nullptr;
     for (const Stage& s : path) if (s.id == vs.stage) st = &s;
@@ -1601,7 +1707,7 @@ void SettingsGeneral() {
 void SettingsEngine(const Snapshot& snap, ViewState& vs) {
     bool v = false;
     RowCtx row = BeginRow("DWM HOOK");
-    RowTip(row, "Applies 3D LUT and tone mapping inside DWM without an overlay window.\n"
+    RowTip(row, "Applies 3D LUT, tone mapping and FALD inside DWM without an overlay window.\n"
                 "DWM composes every window while active (including fullscreen games), so\n"
                 "independent flip and VRR may be disabled. Turn off to use overlay mode.");
     RowPlace(row);
@@ -1727,14 +1833,18 @@ void SettingsTwinRouting(const Snapshot& snap) {
 }
 
 void SettingsHotkeys() {
-    struct Hotkey { const char* label; const char* id; int hotkey; const std::atomic<bool>* on; const std::atomic<char>* key; };
+    struct Hotkey { const char* label; const char* id; int hotkey; const std::atomic<bool>* on; const std::atomic<char>* key;
+                    const char* tip; };
     const Hotkey keys[] = {
-        { "DESKTOP GAMMA", "##hk_gamma", HOTKEY_GAMMA, &g_hotkeyGammaEnabled, &g_hotkeyGammaKey },
-        { "HDR", "##hk_hdr", HOTKEY_HDR_TOGGLE, &g_hotkeyHdrEnabled, &g_hotkeyHdrKey },
-        { "ANALYSIS", "##hk_analysis", HOTKEY_ANALYSIS, &g_hotkeyAnalysisEnabled, &g_hotkeyAnalysisKey },
+        { "DESKTOP GAMMA", "##hk_gamma", HOTKEY_GAMMA, &g_hotkeyGammaEnabled, &g_hotkeyGammaKey, nullptr },
+        { "HDR", "##hk_hdr", HOTKEY_HDR_TOGGLE, &g_hotkeyHdrEnabled, &g_hotkeyHdrKey, nullptr },
+        { "ANALYSIS", "##hk_analysis", HOTKEY_ANALYSIS, &g_hotkeyAnalysisEnabled, &g_hotkeyAnalysisKey, nullptr },
+        { "FALD", "##hk_fald", HOTKEY_FALD_TOGGLE, &g_hotkeyFaldEnabled, &g_hotkeyFaldKey,
+          "Quick A/B toggle for FALD on the focused display when a panel file is loaded. Off by default." },
     };
     for (const Hotkey& k : keys) {
         RowCtx row = BeginRow(k.label);
+        if (k.tip) RowTip(row, k.tip);
         RowPlace(row);
         bool v = false;
         if (OnOff(k.id, k.on->load(), &v)) {

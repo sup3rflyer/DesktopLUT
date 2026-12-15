@@ -6,7 +6,9 @@
 // and its own change-driven path, the frame-changed word, the always-on core against the overlay's.
 // (Until 2026-11-12 this file also held the hook's flank-fade cases, compared with the overlay's fade dumps: tag
 // archive/fald-flank-fade.)
-// Opt-in: FALD_TEST_FADE_DIR (the cells; the variable keeps its historical name), FALD_TEST_CORE2_DIR (the core case).
+// Opt-in: FALD_TEST_FADE_DIR (the cells; the variable keeps its historical name), FALD_TEST_CORE2_DIR (the core case);
+// without them those cases report SKIPPED. Always on (end of file): the hook against the overlay on a synthetic panel —
+// both paths, the panel clock on a set time, the frame-changed word, a held run, NaN / +Inf pixels.
 #include "doctest.h"
 #include "../dwm_hook/hook_fald.h"
 #include "../shared/fald_core_governor.h"   // g_faldCoreHoldOverride (the held-run case)
@@ -138,7 +140,11 @@ struct HookMonitor {
     // Returns the run's state; out / fields are read only when asked.
     struct Result { bool ran = false, partial = false; uint32_t word75 = 0xFFFFFFFFu; std::string err;
                     unsigned int coreGovState = 0; unsigned long long heldRuns = 0;
-                    unsigned long long clockElapsed = 0; bool clockSeeded = false, lastPartial = false; };
+                    unsigned long long clockElapsed = 0; bool clockSeeded = false, lastPartial = false;
+                    // the fast paths' state after the run (hook_fald.h test seams): the held runs' kept rects, the run's kind,
+                    // whether the intermediate exists, which conv variants' tables / the tune scratch exist, the tuner's state
+                    unsigned int heldRectCount = 0, runKind = 0, convVariantsBuilt = 0, convTuneState = 0, convSo = 0;
+                    bool hasIntermediate = false, hasTuneScratch = false; };
     const DwmHookFaldTuning* tuning = nullptr;   // the shared config's tuning tail (LED lag, the refresh period); null = none
     // The caller's "the frame changed everywhere" word (hook_fald.h FaldRun frameChanged: the dynamic tone map's peak
     // moved): a 16-byte buffer as the smoothing pass writes, (4, moved, 0, 0); null = a static pass. With
@@ -150,6 +156,10 @@ struct HookMonitor {
     // a partial present its rects go in (or the whole of it with intermediateWhole), on a full one the whole of it.
     const std::vector<unsigned char>* intermediateFrame = nullptr;
     unsigned int coreMode = 0;   // the always-on core's mode (faldFlags bits 16-19; shared/fald_core_mode.h): 0 C, 4 KC5
+    // No LUT / tone map pass at all (hook_render.cpp's useCleanAsSource): the layer reads the clean copy itself and nothing
+    // is written into the intermediate (false = the copy into the intermediate, as before).
+    bool cleanSource = false;
+    unsigned int convHint = 0;   // the host's cached conv variant + 1 (faldFlags bits 20-23; 0 = none)
     // rects: this present's dirty rects (the frame already edited inside them); null = a full-frame rect (new content) or none
     Result Present(bool newContent, bool readCB, const std::vector<RECT>* rects = nullptr) {
         Result r;
@@ -164,7 +174,7 @@ struct HookMonitor {
             }
         FaldMonitor* m = FaldAcquire(0, 0, hdr, W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
         if (!m) { r.err = "FaldAcquire: no layer"; return r; }
-        FaldSetLiveSettings(m, 0, 0, star, tuning, 0, 0, false, coreMode);
+        FaldSetLiveSettings(m, 0, 0, star, tuning, 0, 0, false, coreMode, convHint);
         RECT full = { 0, 0, (LONG)W, (LONG)H };
         const RECT* rc = rects ? rects->data() : (newContent ? &full : nullptr);
         const int nrc = rects ? (int)rects->size() : (newContent ? 1 : 0);
@@ -178,7 +188,8 @@ struct HookMonitor {
         // change-driven path (hook_render.cpp)
         const bool partial = FaldPlanPartial(m, 0x9E3779B97F4A7C15ull);
         const std::vector<unsigned char>* inter = intermediateFrame;
-        if (partial && intermediateWhole && inter) w.ic->UpdateSubresource(FaldIntermediateTexture(m), 0, nullptr, inter->data(), W * 8u, 0);
+        if (cleanSource) {}                  // nothing into the intermediate: every pass reads the clean copy
+        else if (partial && intermediateWhole && inter) w.ic->UpdateSubresource(FaldIntermediateTexture(m), 0, nullptr, inter->data(), W * 8u, 0);
         else if (partial) {
             for (int i = 0; i < nrc; i++) {
                 if (rc[i].right <= rc[i].left || rc[i].bottom <= rc[i].top) continue;
@@ -189,7 +200,9 @@ struct HookMonitor {
         } else if (inter) w.ic->UpdateSubresource(FaldIntermediateTexture(m), 0, nullptr, inter->data(), W * 8u, 0);
         else w.ic->CopyResource(FaldIntermediateTexture(m), FaldCleanTexture(m));
         r.partial = partial;
-#ifdef FALD_RUN_HAS_FRAME_CHANGED
+#ifdef FALD_RUN_HAS_CLEAN_SOURCE
+        r.ran = FaldRun(m, backRTV, newContent, 0x9E3779B97F4A7C15ull, frameChangedBuf, 4u, cleanSource);   // hook_render.cpp's key for "no LUT pass"
+#elif defined(FALD_RUN_HAS_FRAME_CHANGED)
         r.ran = FaldRun(m, backRTV, newContent, 0x9E3779B97F4A7C15ull, frameChangedBuf, 4u);   // hook_render.cpp's key for "no LUT pass"
 #elif defined(FALD_RUN_HAS_FRAME_KEY)
         r.ran = FaldRun(m, backRTV, newContent, 0x9E3779B97F4A7C15ull);   // hook_render.cpp's key for "no LUT pass"
@@ -203,7 +216,16 @@ struct HookMonitor {
         r.clockSeeded = FaldTestClockSeeded(m);
         r.lastPartial = FaldTestLastPartial(m);
 #endif
-        if (!r.ran) w.ic->CopyResource(back, FaldIntermediateTexture(m));
+#ifdef FALD_RUN_HAS_CLEAN_SOURCE
+        r.heldRectCount = FaldTestHeldRectCount(m);
+        r.runKind = FaldTestLastRunKind(m);
+        r.hasIntermediate = FaldTestHasIntermediate(m);
+        r.convVariantsBuilt = FaldTestConvVariantsBuilt(m);
+        r.hasTuneScratch = FaldTestHasTuneScratch(m);
+        r.convTuneState = FaldTestConvTuneState(m);
+        r.convSo = FaldTestConvSo(m);
+#endif
+        if (!r.ran) w.ic->CopyResource(back, cleanSource ? FaldCleanTexture(m) : FaldIntermediateTexture(m));
         if (readCB) {
             const std::vector<unsigned char> cb = ReadBackBuf(w.dev, w.ic, FaldTestCB(m));
             if (cb.size() >= 76 * 4) std::memcpy(&r.word75, cb.data() + 75 * 4, 4);
@@ -273,7 +295,7 @@ TEST_CASE("FALD hook: faldFlags keeps every field in its bits, the removed fade'
 // rects on the partial path, as hook_render.cpp draws.
 TEST_CASE("FALD hook: the change-driven path equals the full path present for present (WARP; FALD_TEST_FADE_DIR)") {
     const std::string cells = HookEnv("FALD_TEST_FADE_DIR");
-    if (cells.empty()) return;
+    if (cells.empty()) { MESSAGE("SKIPPED (local fixture absent): FALD_TEST_FADE_DIR not set"); return; }
     const std::wstring C = OwnerPanelPath(L"DLC\\results\\fald_candidate_2026-10-09\\candidate_C_fade3_only.bin");
     REQUIRE_FALSE(C.empty());
     struct Step { RECT rc; uint16_t value; const char* what; };
@@ -327,7 +349,7 @@ TEST_CASE("FALD hook: the change-driven path equals the full path present for pr
 // after it equals a fresh entry's full run on the same frames.
 TEST_CASE("FALD hook: a held run (the core governor's cap) keeps the fields and corrects the new frame with them (WARP; FALD_TEST_FADE_DIR)") {
     const std::string cells = HookEnv("FALD_TEST_FADE_DIR");
-    if (cells.empty()) return;
+    if (cells.empty()) { MESSAGE("SKIPPED (local fixture absent): FALD_TEST_FADE_DIR not set"); return; }
     const std::wstring ODD = std::wstring(cells.begin(), cells.end()) + L"\\odd_panel.bin";
     const int saved = g_faldCoreHoldOverride;
     auto present = [&](HookMonitor& hm) {
@@ -499,7 +521,7 @@ struct OverlayClockRef {
 
 TEST_CASE("FALD hook: the panel clock (LED lag mode 3) equals the overlay's and its change-driven path's, present for present (WARP; FALD_TEST_FADE_DIR)") {
     const std::string cells = HookEnv("FALD_TEST_FADE_DIR");
-    if (cells.empty()) return;
+    if (cells.empty()) { MESSAGE("SKIPPED (local fixture absent): FALD_TEST_FADE_DIR not set"); return; }
     const std::wstring ODD = std::wstring(cells.begin(), cells.end()) + L"\\odd_panel.bin";
     std::vector<unsigned char> base;
     REQUIRE(ReadAll(cells + "/x_odd1366.rgba16f", base));
@@ -594,7 +616,7 @@ TEST_CASE("FALD hook: the panel clock (LED lag mode 3) equals the overlay's and 
 // which is why a dynamic peak keyed 0 before 2026-10-22 and never engaged the path at all.
 TEST_CASE("FALD hook: the frame-changed word (the dynamic peak) keeps the change-driven path exact when the whole frame moved (WARP; FALD_TEST_FADE_DIR)") {
     const std::string cells = HookEnv("FALD_TEST_FADE_DIR");
-    if (cells.empty()) return;
+    if (cells.empty()) { MESSAGE("SKIPPED (local fixture absent): FALD_TEST_FADE_DIR not set"); return; }
     const std::wstring ODD = std::wstring(cells.begin(), cells.end()) + L"\\odd_panel.bin";
     std::vector<unsigned char> base;
     REQUIRE(ReadAll(cells + "/x_odd1366.rgba16f", base));
@@ -724,9 +746,12 @@ TEST_CASE("FALD hook: the frame-changed word (the dynamic peak) keeps the change
 #include "../shared/fald_core2.h"
 TEST_CASE("FALD hook: the always-on core in the DWM hook's layer equals the overlay's, frame for frame (WARP; FALD_TEST_CORE2_DIR)") {
     const std::string dir = HookEnv("FALD_TEST_CORE2_DIR");
-    if (dir.empty()) return;
+    if (dir.empty()) { MESSAGE("SKIPPED (local fixture absent): FALD_TEST_CORE2_DIR not set"); return; }
     std::ifstream probe(dir + "/d00/fald_out.rgba16f", std::ios::binary);
-    if (!probe) return;                                    // the overlay's case has not run on this directory
+    if (!probe) {                                          // the overlay's case has not run on this directory
+        MESSAGE("SKIPPED (local fixture absent): " << dir << "/d00/fald_out.rgba16f missing (run test_fald_core2.cpp's case first)");
+        return;
+    }
     probe.close();
     HookWarp w;
     REQUIRE(w.ok);
@@ -814,7 +839,10 @@ std::string HkPassSignature(const FaldPassProbe& p) {
 }  // namespace
 
 TEST_CASE("FALD hook: a present runs only the passes whose inputs changed, and equals the full path (WARP; FALD_TEST_FADE_DIR)") {
-    if (HookEnv("FALD_TEST_FADE_DIR").empty()) return;       // the opt-in switch of every WARP case here (no cell is read)
+    if (HookEnv("FALD_TEST_FADE_DIR").empty()) {             // the opt-in switch of every WARP case here (no cell is read)
+        MESSAGE("SKIPPED (local fixture absent): FALD_TEST_FADE_DIR not set");
+        return;
+    }
     const std::wstring C = OwnerPanelPath(L"DLC\\results\\fald_candidate_2026-10-09\\candidate_C_fade3_only.bin");
     REQUIRE_FALSE(C.empty());
     const unsigned W = 960, H = 540;
@@ -994,7 +1022,7 @@ struct HkRestRun {
 
 TEST_CASE("FALD hook: the panel clock comes to rest on a still desktop, a present then costs what it changes, a moved drive ends the rest (WARP; FALD_TEST_FADE_DIR)") {
     const std::string cells = HookEnv("FALD_TEST_FADE_DIR");
-    if (cells.empty()) return;
+    if (cells.empty()) { MESSAGE("SKIPPED (local fixture absent): FALD_TEST_FADE_DIR not set"); return; }
     const std::wstring ODD = std::wstring(cells.begin(), cells.end()) + L"\\odd_panel.bin";
     std::vector<unsigned char> base;
     REQUIRE(ReadAll(cells + "/x_odd1366.rgba16f", base));
@@ -1236,3 +1264,920 @@ TEST_CASE("FALD: the clock at rest - a clock run's flags, the readback's verdict
     FaldClockRestBegin(&r);
     CHECK((r.clkRestFlags & A) != 0u);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// ALWAYS ON (no DLC/results fixture, no env): the hook's layer against the overlay's on the synthetic panel of
+// tests/test_fald_change.cpp (FaldSynthPanel: 8 x 6 zones of 80 x 45 px, FLD4 HDR; FaldSynthFrame: 640 x 270). The
+// overlay (src/fald.cpp, its own WARP device) is the reference; the hook (dwm_hook/hook_fald.cpp) runs the same frames
+// on another. Cases: the full and the change-driven paths with the core C / KC5 and the starfield off / on; the panel
+// clock on a SET time (g_faldTestNowQpc: no waiting, no slipped schedule); the frame-changed word; a held run (the core
+// governor's cap); and the adversarial pixels — NaN and +Inf in the composed frame.
+// ---------------------------------------------------------------------------------------------------------------------
+#ifdef FALD_RUN_HAS_RECTS
+#include <DirectXPackedVector.h>
+std::vector<char> FaldSynthPanel(unsigned int cols, unsigned int rows, unsigned int cellW, unsigned int cellH, float curveExp,
+                                 float kernelScale);   // tests/test_fald_change.cpp
+std::vector<uint16_t> FaldSynthFrame(int W, int H);
+uint16_t FaldSynthHalf(float v);
+
+namespace {
+constexpr int kSyW = 640, kSyH = 270;
+
+struct SyPanelFile {
+    std::wstring path;
+    explicit SyPanelFile(const std::vector<char>& bytes) {
+        wchar_t dir[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, dir);
+        path = std::wstring(dir) + L"dlut_fald_hook_synth_" + std::to_wstring(GetCurrentProcessId()) + L".bin";
+        std::ofstream f(path, std::ios::binary);
+        f.write(bytes.data(), (std::streamsize)bytes.size());
+    }
+    ~SyPanelFile() { DeleteFileW(path.c_str()); }
+};
+std::vector<unsigned char> SyBytes(const std::vector<uint16_t>& f) {
+    std::vector<unsigned char> b(f.size() * 2);
+    std::memcpy(b.data(), f.data(), b.size());
+    return b;
+}
+void SyPatch(std::vector<unsigned char>& f, const RECT& rc, uint16_t value) {
+    for (LONG y = rc.top; y < rc.bottom; y++)
+        for (LONG x = rc.left; x < rc.right; x++)
+            for (int c = 0; c < 3; c++) std::memcpy(&f[((size_t)y * kSyW + x) * 8 + c * 2], &value, 2);
+}
+// every test seam these cases set, put back however a case ends
+struct SyRestore {
+    int hold = g_faldCoreHoldOverride, partial = g_faldPartialOverride, rest = g_faldClockRestOverride;
+    long long now = g_faldTestNowQpc;
+    ~SyRestore() { g_faldCoreHoldOverride = hold; g_faldPartialOverride = partial; g_faldClockRestOverride = rest; g_faldTestNowQpc = now; }
+};
+// the shared config's tuning tail as the host writes it: the starfield's defaults (src/types.h FaldStarfieldSettings),
+// LED lag, the refresh period
+DwmHookFaldTuning SyTuning(unsigned int tempMode, float refreshMs) {
+    DwmHookFaldTuning t = {};
+    t.starEven = 0.8f; t.starTargetGain = 1.0f; t.starTargetSigma = 0.0f; t.starKeepNits = 100.0f; t.starCapNits = 0.0f;
+    t.starStrength = 1.0f; t.starAreaLo = 40.0f; t.starAreaHi = 160.0f; t.starPeakHi = 0.0f; t.starNbLo = 0.15f; t.starNbHi = 0.30f;
+    t.starReach = 2u; t.starEvenReach = 8u;
+    t.tempMode = tempMode; t.tempClockClosure = FALD_CLOCK_CLOSURE_DEFAULT; t.tempClockParity = -1;
+    t.refreshMs = refreshMs;
+    return t;
+}
+// The overlay's layer on its own WARP device (OverlayClockRef generalised: any panel, core mode, LED lag, period).
+struct SyOverlay {
+    ID3D11Device* dev = nullptr; ID3D11DeviceContext* ic = nullptr; ID3D11VertexShader* vs = nullptr;
+    ID3D11Texture2D* target = nullptr; ID3D11RenderTargetView* rtv = nullptr;
+    MonitorContext ctx;
+    bool ok = false;
+    SyOverlay(const std::wstring& panel, bool star, unsigned int coreMode, unsigned int temporal, float periodMs) {
+        D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &fl, 1, D3D11_SDK_VERSION, &dev, nullptr, &ic))) return;
+        g_device = dev; g_context = ic;
+        static const char* vsSrc = "struct O { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };"
+                                   "O main(uint id : SV_VertexID) { O o; o.uv = float2((id << 1) & 2, id & 2);"
+                                   "o.pos = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1); return o; }";
+        ID3DBlob* b = nullptr;
+        if (FAILED(D3DCompile(vsSrc, std::strlen(vsSrc), "vs", nullptr, nullptr, "main", "vs_5_0", 0, 0, &b, nullptr))) return;
+        dev->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &vs);
+        b->Release();
+        if (!vs || !InitFaldShaders()) return;
+        ctx.width = kSyW; ctx.height = kSyH; ctx.isHDREnabled = true; ctx.isFP16SDR = false;
+        ctx.swapchainFormat = DXGI_FORMAT_R16G16B16A16_FLOAT; ctx.frameTimeExactMs = periodMs;
+        FaldSettings& fs = ctx.hdrColorCorrection.fald;
+        fs.enabled = true; fs.paramsPath = panel; fs.star.enabled = star; fs.coreMode = coreMode;
+        fs.temporalMode = temporal; fs.clockParity = -1; fs.clockClosure = FALD_CLOCK_CLOSURE_DEFAULT;
+        if (!FaldEnsureResources(&ctx, fs)) return;
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = kSyW; td.Height = kSyH; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        ok = SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &target)) && SUCCEEDED(dev->CreateRenderTargetView(target, nullptr, &rtv));
+    }
+    ~SyOverlay() {
+        if (rtv) rtv->Release();
+        if (target) target->Release();
+        FaldReleaseResources(&ctx);
+        ReleaseFaldShaders();
+        if (vs) vs->Release();
+        g_context = nullptr; g_device = nullptr;
+        if (ic) { ic->ClearState(); ic->Flush(); ic->Release(); }
+        if (dev) dev->Release();
+    }
+    // the whole frame into the intermediate (the overlay's capture), the run with the rects (null = unknown: full), the
+    // caller's frame-changed word (null = none)
+    std::vector<unsigned char> Run(const std::vector<unsigned char>& frame, bool newContent, unsigned long long key,
+                                   const std::vector<RECT>* rects = nullptr, ID3D11Buffer* word = nullptr) {
+        D3D11_VIEWPORT vp = { 0, 0, (float)kSyW, (float)kSyH, 0, 1 };
+        ic->RSSetViewports(1, &vp);
+        ic->VSSetShader(vs, nullptr, 0);
+        ic->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ic->UpdateSubresource(ctx.fald->inter, 0, nullptr, frame.data(), (UINT)kSyW * 8u, 0);
+        std::vector<FaldChangeRect> rc;
+        if (rects) for (const RECT& r : *rects) rc.push_back({ (int)r.left, (int)r.top, (int)r.right, (int)r.bottom });
+        FaldRunPasses(&ctx, rtv, newContent, key, rects ? rc.data() : nullptr, rects ? (int)rc.size() : -1, word, 4u);
+        ic->Flush();
+        return ReadBackTex(dev, ic, target);
+    }
+};
+// a frame-changed word's buffer, (4, moved, 0, 0) as the smoothing pass writes it, on either device
+ID3D11Buffer* SyWordBuffer(ID3D11Device* dev) {
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = 16; bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    bd.MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS | D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+    const uint32_t init[4] = { 4u, 0u, 0u, 0u };
+    D3D11_SUBRESOURCE_DATA sd = { init, 0, 0 };
+    ID3D11Buffer* word = nullptr;
+    return SUCCEEDED(dev->CreateBuffer(&bd, &sd, &word)) ? word : nullptr;
+}
+// a full present (one full-frame dirty rect), primed (the clean copy) within a few
+HookMonitor::Result SyPrime(HookMonitor& hm) {
+    HookMonitor::Result r;
+    for (int i = 0; i < 3; i++) { r = hm.Present(true, false); if (r.ran || r.err != "unprimed") break; }
+    return r;
+}
+std::string SyCfg(unsigned int coreMode, int star) {
+    return std::string("core ") + FaldCoreModeName(coreMode) + " star " + std::to_string(star);
+}
+struct SyStep { RECT rc; float value; bool newContent; const char* what; };
+const SyStep kSySteps[] = {
+    { { 100, 200, 140, 230 }, 0.004f, true, "a dark 40 x 30 patch" },
+    { { 250, 100, 280, 130 }, 12.0f, true, "a bright 30 x 30 patch" },
+    { { 0, 0, 0, 0 }, 0.0f, false, "no new content" },
+    { { 79, 44, 81, 46 }, 3.0f, true, "a 2 x 2 patch across four zones' corner" },
+    { { 500, 30, 502, 32 }, 25.0f, true, "a 2 x 2 speck" },
+    { { 250, 100, 280, 130 }, 0.0f, true, "the bright patch to black" },
+    { { 320, 135, 321, 136 }, 40.0f, true, "a one-pixel kick" },
+};
+}  // namespace
+
+TEST_CASE("FALD hook: the hook's full and change-driven paths equal the overlay's on a synthetic panel (WARP, always on)") {
+    const SyRestore restore;
+    g_faldCoreHoldOverride = 0;                      // no held runs (their own case below)
+    const SyPanelFile panel(FaldSynthPanel(8, 6, 80, 45, 1.3f, 0.9f));
+    const std::vector<unsigned char> base = SyBytes(FaldSynthFrame(kSyW, kSyH));
+    const int n = (int)(sizeof(kSySteps) / sizeof(kSySteps[0]));
+    for (unsigned int coreMode : { FALD_CORE_MODE_C, FALD_CORE_MODE_KC5 })
+        for (int star = 0; star < 2; star++) {
+            // the reference: the overlay's full path on every frame
+            std::vector<std::vector<unsigned char>> ref;
+            {
+                g_faldPartialOverride = 0;
+                SyOverlay ov(panel.path, star != 0, coreMode, 0, 16.667f);
+                REQUIRE(ov.ok);
+                std::vector<unsigned char> frame = base;
+                unsigned long long key = 100;
+                ref.push_back(ov.Run(frame, true, key));
+                for (const SyStep& s : kSySteps) {
+                    if (s.newContent) { SyPatch(frame, s.rc, FaldSynthHalf(s.value)); key++; }
+                    ref.push_back(ov.Run(frame, s.newContent, key));
+                }
+            }
+            const DwmHookFaldTuning tuning = SyTuning(0, 16.667f);
+            for (int partialPath = 0; partialPath < 2; partialPath++) {
+                g_faldPartialOverride = partialPath ? -1 : 0;
+                HookWarp w;
+                REQUIRE(w.ok);
+                Staged staged(panel.path, true);
+                REQUIRE(staged.ok);
+                REQUIRE(FaldLoadPanelFiles(staged.root.c_str()) == 1);
+                HookMonitor hm(w, kSyW, kSyH, true, star != 0);
+                hm.coreMode = coreMode; hm.tuning = &tuning;
+                hm.frame = base;
+                HookMonitor::Result r = SyPrime(hm);
+                REQUIRE_MESSAGE(r.ran, r.err);
+                CHECK_MESSAGE(ReadBackTex(w.dev, w.ic, hm.back) == ref[0], SyCfg(coreMode, star) << ": the first frame differs from the overlay's");
+                int partials = 0;
+                for (int i = 0; i < n; i++) {
+                    const SyStep& s = kSySteps[i];
+                    if (s.newContent) SyPatch(hm.frame, s.rc, FaldSynthHalf(s.value));
+                    std::vector<RECT> rects;
+                    if (s.newContent) rects.push_back(s.rc);
+                    if (partialPath) r = hm.Present(s.newContent, false, s.newContent ? &rects : nullptr);
+                    else r = hm.Present(s.newContent, false);
+                    REQUIRE_MESSAGE(r.ran, SyCfg(coreMode, star) << " " << s.what << ": " << r.err);
+                    if (r.lastPartial) partials++;
+                    CHECK_MESSAGE(ReadBackTex(w.dev, w.ic, hm.back) == ref[(size_t)i + 1], SyCfg(coreMode, star)
+                                  << (partialPath ? " change-driven" : " full") << " step " << i << " (" << s.what << "): the hook differs from the overlay");
+                }
+                if (partialPath) CHECK_MESSAGE(partials == n, SyCfg(coreMode, star) << ": " << partials << " of " << n << " presents partial");
+                else CHECK_MESSAGE(partials == 0, SyCfg(coreMode, star) << ": the forced full path ran " << partials << " partial presents");
+            }
+        }
+}
+
+// The panel clock (LED lag mode 3) on a SET time: every run's time is t0 + N refresh periods (g_faldTestNowQpc, both
+// hosts), so the elapsed refreshes k are exact and nothing waits. The overlay's full path, the hook's full path and its
+// change-driven path, present for present; the clock never rests here (g_faldClockRestOverride = 0: the unheld layer).
+TEST_CASE("FALD hook: the panel clock on a set time equals the overlay's, full and change-driven (WARP, always on)") {
+    const SyRestore restore;
+    g_faldCoreHoldOverride = 0;
+    g_faldClockRestOverride = 0;
+    const SyPanelFile panel(FaldSynthPanel(8, 6, 80, 45, 1.3f, 0.9f));
+    const std::vector<unsigned char> base = SyBytes(FaldSynthFrame(kSyW, kSyH));
+    const float periodMs = 1000.0f / 60.0f;
+    struct ClkStep { int k; RECT rc; float value; bool newContent, fullRect; const char* what; };
+    const ClkStep steps[] = {
+        { 0, { 0, 0, 0, 0 }, 0.0f, true, true, "the first frame: the seeding run" },
+        { 1, { 0, 0, 0, 0 }, 0.0f, false, false, "still (settle)" },
+        { 1, { 0, 0, 0, 0 }, 0.0f, false, false, "still (settle)" },
+        { 2, { 160, 90, 400, 225 }, 10.0f, true, true, "a new frame (a bright block)" },
+        { 1, { 0, 0, 0, 0 }, 0.0f, false, false, "still" },
+        { 1, { 500, 200, 540, 230 }, 0.004f, true, false, "a dark 40 x 30 patch" },
+        { 1, { 0, 0, 0, 0 }, 0.0f, false, false, "still" },
+        { 3, { 160, 90, 400, 225 }, 0.0f, true, true, "a new frame after three refreshes (the block black)" },
+        { 1, { 0, 0, 0, 0 }, 0.0f, false, false, "still" },
+        { 2, { 0, 0, 0, 0 }, 0.0f, false, false, "still after two refreshes" },
+        { 1, { 40, 40, 100, 90 }, 1.0f, true, false, "a 60 x 50 white patch" },
+        { 1, { 0, 0, 0, 0 }, 0.0f, false, false, "still" },
+        { 1, { 600, 20, 602, 22 }, 25.0f, true, false, "a 2 x 2 speck" },
+        { 1, { 0, 0, 0, 0 }, 0.0f, false, false, "still" },
+        { 1, { 0, 0, 0, 0 }, 0.0f, false, false, "still" },
+    };
+    const int n = (int)(sizeof(steps) / sizeof(steps[0]));
+    const long long periodQpc = (long long)((double)periodMs * (double)HkQpcFreq() / 1000.0);
+    for (unsigned int coreMode : { FALD_CORE_MODE_C, FALD_CORE_MODE_KC5 }) {
+        std::vector<std::vector<unsigned char>> outs[3];
+        std::vector<unsigned long long> ks[3];
+        for (int pass = 0; pass < 3; pass++) {
+            g_faldPartialOverride = pass == 2 ? -1 : 0;
+            const long long t0 = HkQpc();
+            long long N = 0;
+            if (pass == 0) {
+                SyOverlay ov(panel.path, true, coreMode, FALD_TEMPORAL_PANEL, periodMs);
+                REQUIRE(ov.ok);
+                std::vector<unsigned char> frame = base;
+                for (int i = 0; i < n; i++) {
+                    const ClkStep& s = steps[i];
+                    if (s.newContent && i > 0) SyPatch(frame, s.rc, FaldSynthHalf(s.value));
+                    N += s.k;
+                    g_faldTestNowQpc = t0 + N * periodQpc;
+                    outs[0].push_back(ov.Run(frame, s.newContent, 0x9E3779B97F4A7C15ull));
+                    ks[0].push_back(i == 0 ? 0ull : ov.ctx.fald->clkElapsed);
+                }
+            } else {
+                const DwmHookFaldTuning tuning = SyTuning(FALD_TEMPORAL_PANEL, periodMs);
+                HookWarp w;
+                REQUIRE(w.ok);
+                Staged staged(panel.path, true);
+                REQUIRE(staged.ok);
+                REQUIRE(FaldLoadPanelFiles(staged.root.c_str()) == 1);
+                HookMonitor hm(w, kSyW, kSyH, true, true);
+                hm.coreMode = coreMode; hm.tuning = &tuning;
+                hm.frame = base;
+                for (int i = 0; i < n; i++) {
+                    const ClkStep& s = steps[i];
+                    if (s.newContent && i > 0) SyPatch(hm.frame, s.rc, FaldSynthHalf(s.value));
+                    std::vector<RECT> rects;
+                    if (s.newContent && !s.fullRect) rects.push_back(s.rc);
+                    N += s.k;
+                    g_faldTestNowQpc = t0 + N * periodQpc;
+                    HookMonitor::Result r;
+                    if (i == 0) r = SyPrime(hm);
+                    else if (pass == 2 && !rects.empty()) r = hm.Present(true, false, &rects);
+                    else r = hm.Present(s.newContent, false);
+                    REQUIRE_MESSAGE(r.ran, "hook pass " << pass << " step " << i << ": " << r.err);
+                    outs[pass].push_back(ReadBackTex(w.dev, w.ic, hm.back));
+                    ks[pass].push_back(i == 0 ? 0ull : r.clockElapsed);
+                    if (pass == 2) {
+                        // the seed and the first clock run after it (the routing rule) are full, as is a whole new frame
+                        const bool expectPartial = i >= 2 && !s.fullRect;
+                        CHECK_MESSAGE(r.lastPartial == expectPartial, "core " << FaldCoreModeName(coreMode) << " change-driven step " << i
+                                      << " (" << s.what << "): partial " << r.lastPartial << ", expected " << expectPartial);
+                    }
+                }
+            }
+            g_faldTestNowQpc = 0;
+        }
+        for (int i = 0; i < n; i++) {
+            const ClkStep& s = steps[i];
+            CHECK_MESSAGE((ks[0][i] == (unsigned long long)s.k && ks[1][i] == (unsigned long long)s.k && ks[2][i] == (unsigned long long)s.k),
+                          "core " << FaldCoreModeName(coreMode) << " step " << i << " (" << s.what << "): k overlay " << ks[0][i]
+                          << ", hook " << ks[1][i] << ", hook change-driven " << ks[2][i] << " (set: " << s.k << ")");
+            CHECK_MESSAGE(outs[1][i] == outs[0][i], "core " << FaldCoreModeName(coreMode) << " step " << i << " (" << s.what << "): the hook differs from the overlay");
+            CHECK_MESSAGE(outs[2][i] == outs[1][i], "core " << FaldCoreModeName(coreMode) << " step " << i << " (" << s.what << "): the hook's change-driven path differs from its full path");
+        }
+    }
+}
+
+// The frame-changed word (the dynamic peak) on the synthetic panel: the "pass" scales the whole frame; a step whose scale
+// differs from the previous one moved the peak (word 1, the whole frame through the pass). The overlay's full path is
+// the reference; the overlay's and the hook's change-driven paths with the word equal it; the hook's WITHOUT the word
+// (the negative control) is wrong on the moved steps — the word is load-bearing.
+TEST_CASE("FALD hook: the frame-changed word keeps both hosts' change-driven paths equal to the overlay's full path (WARP, always on)") {
+    const SyRestore restore;
+    g_faldCoreHoldOverride = 0;
+    const SyPanelFile panel(FaldSynthPanel(8, 6, 80, 45, 1.3f, 0.9f));
+    std::vector<unsigned char> base = SyBytes(FaldSynthFrame(kSyW, kSyH));
+    SyPatch(base, { 400, 20, 600, 120 }, FaldSynthHalf(4.0f));                  // a mid-grey region: drives between floor and ceiling
+    SyPatch(base, { 0, 180, kSyW, kSyH }, 0);                                   // a black band: zone rows 4 and 5 wholly black
+    auto scaleAll = [](std::vector<unsigned char>& f, float k) {
+        for (size_t i = 0; i + 1 < f.size(); i += 2) {
+            if ((i / 2) % 4 == 3) continue;                                     // alpha untouched
+            uint16_t h; std::memcpy(&h, &f[i], 2);
+            const uint16_t o = FaldSynthHalf(DirectX::PackedVector::XMConvertHalfToFloat(h) * k);
+            std::memcpy(&f[i], &o, 2);
+        }
+    };
+    struct Step { RECT rc; float value; float scale; const char* what; };
+    const Step steps[] = {
+        { { 100, 200, 140, 230 }, 0.0f, 1.0f, "a kick in a black zone, the pass as it was" },
+        { { 100, 200, 140, 230 }, 0.0f, 0.5f, "the same kick, the pass 0.5 x (moved)" },
+        { { 50, 50, 150, 100 }, 1.0f, 0.5f, "a white patch, the pass as it was" },
+        { { 300, 240, 302, 242 }, 0.0f, 2.0f, "a kick in a black zone and the pass 2 x (moved)" },
+        { { 300, 240, 302, 242 }, 0.0f, 2.0f, "the same kick, the pass as it was" },
+        { { 300, 240, 302, 242 }, 0.0f, 0.25f, "the same kick, the pass 0.25 x (moved)" },
+    };
+    const int n = (int)(sizeof(steps) / sizeof(steps[0]));
+    // the frames: what DWM composed (the clean copy) and what the pass made of it (the intermediate)
+    std::vector<std::vector<unsigned char>> composed(1, base), passed(1, base);
+    std::vector<bool> moved(1, false);
+    {
+        std::vector<unsigned char> c = base;
+        float prev = 1.0f;
+        for (const Step& s : steps) {
+            SyPatch(c, s.rc, FaldSynthHalf(s.value));
+            std::vector<unsigned char> p = c;
+            if (s.scale != 1.0f) scaleAll(p, s.scale);
+            composed.push_back(c); passed.push_back(p); moved.push_back(s.scale != prev);
+            prev = s.scale;
+        }
+    }
+    for (unsigned int coreMode : { FALD_CORE_MODE_C, FALD_CORE_MODE_KC5 }) {
+        std::vector<std::vector<unsigned char>> ovFull, ovWord, hkWord, hkBare;
+        for (int withWord = 0; withWord < 2; withWord++) {
+            g_faldPartialOverride = withWord ? -1 : 0;
+            SyOverlay ov(panel.path, true, coreMode, 0, 16.667f);
+            REQUIRE(ov.ok);
+            ID3D11Buffer* word = SyWordBuffer(ov.dev);
+            REQUIRE(word != nullptr);
+            auto& outs = withWord ? ovWord : ovFull;
+            unsigned long long key = 300;
+            outs.push_back(ov.Run(passed[0], true, key));
+            for (int i = 1; i <= n; i++) {
+                const uint32_t mw[4] = { 4u, moved[i] ? 1u : 0u, 0u, 0u };
+                ov.ic->UpdateSubresource(word, 0, nullptr, mw, 0, 0);
+                std::vector<RECT> rects = { steps[i - 1].rc };
+                key++;
+                outs.push_back(withWord ? ov.Run(passed[i], true, key, &rects, word) : ov.Run(passed[i], true, key));
+            }
+            word->Release();
+        }
+        for (int withWord = 0; withWord < 2; withWord++) {
+            g_faldPartialOverride = -1;
+            HookWarp w;
+            REQUIRE(w.ok);
+            Staged staged(panel.path, true);
+            REQUIRE(staged.ok);
+            REQUIRE(FaldLoadPanelFiles(staged.root.c_str()) == 1);
+            HookMonitor hm(w, kSyW, kSyH, true, true);
+            const DwmHookFaldTuning tuning = SyTuning(0, 16.667f);
+            hm.coreMode = coreMode; hm.tuning = &tuning;
+            ID3D11Buffer* word = SyWordBuffer(w.dev);
+            REQUIRE(word != nullptr);
+            hm.frameChangedBuf = withWord ? word : nullptr;
+            auto& outs = withWord ? hkWord : hkBare;
+            hm.frame = composed[0];
+            hm.intermediateFrame = &passed[0];
+            HookMonitor::Result r = SyPrime(hm);
+            REQUIRE_MESSAGE(r.ran, r.err);
+            outs.push_back(ReadBackTex(w.dev, w.ic, hm.back));
+            for (int i = 1; i <= n; i++) {
+                hm.frame = composed[i];
+                hm.intermediateFrame = &passed[i];
+                const uint32_t mw[4] = { 4u, moved[i] ? 1u : 0u, 0u, 0u };
+                w.ic->UpdateSubresource(word, 0, nullptr, mw, 0, 0);
+                hm.intermediateWhole = moved[i];
+                std::vector<RECT> rects = { steps[i - 1].rc };
+                r = hm.Present(true, false, &rects);
+                REQUIRE_MESSAGE(r.ran, steps[i - 1].what << ": " << r.err);
+                if (withWord) CHECK_MESSAGE(r.lastPartial, "core " << FaldCoreModeName(coreMode) << " hook with the word, step " << i << " should be partial");
+                outs.push_back(ReadBackTex(w.dev, w.ic, hm.back));
+            }
+            hm.intermediateFrame = nullptr;
+            word->Release();
+        }
+        int movedSteps = 0;
+        for (int i = 0; i <= n; i++) {
+            const std::string what = i == 0 ? "the first frame" : steps[i - 1].what;
+            CHECK_MESSAGE(ovWord[i] == ovFull[i], "core " << FaldCoreModeName(coreMode) << " overlay with the word, step " << i << " (" << what << ") differs from its full path");
+            CHECK_MESSAGE(hkWord[i] == ovFull[i], "core " << FaldCoreModeName(coreMode) << " hook with the word, step " << i << " (" << what << ") differs from the overlay's full path");
+            if (i > 0 && moved[i]) {
+                movedSteps++;
+                CHECK_MESSAGE(hkBare[i] != ovFull[i], "core " << FaldCoreModeName(coreMode) << " hook WITHOUT the word, step " << i << " (" << what
+                              << ") should be wrong (the negative control)");
+            }
+        }
+        CHECK(movedSteps == 3);
+    }
+}
+
+// A held run (the core governor's cap, g_faldCoreHoldOverride = 1) in both hosts on the synthetic panel: full on A, held
+// on A (the same output), held on B (A's fields, B's picture), full on B — the hook's output equals the overlay's at each.
+TEST_CASE("FALD hook: a held run equals the overlay's held run (WARP, always on)") {
+    const SyRestore restore;
+    g_faldPartialOverride = 0;
+    const SyPanelFile panel(FaldSynthPanel(8, 6, 80, 45, 1.3f, 0.9f));
+    const std::vector<unsigned char> A = SyBytes(FaldSynthFrame(kSyW, kSyH));
+    std::vector<unsigned char> B = A;
+    SyPatch(B, { 40, 40, 140, 120 }, FaldSynthHalf(1.0f));
+    const int holds[4] = { 0, 1, 1, 0 };
+    const unsigned long long heldExpect[4] = { 0, 1, 2, 2 };
+    for (unsigned int coreMode : { FALD_CORE_MODE_C, FALD_CORE_MODE_KC5 })
+        for (int star = 0; star < 2; star++) {
+            std::vector<std::vector<unsigned char>> ov, hk;
+            {
+                SyOverlay o(panel.path, star != 0, coreMode, 0, 16.667f);
+                REQUIRE(o.ok);
+                for (int i = 0; i < 4; i++) {
+                    g_faldCoreHoldOverride = holds[i];
+                    ov.push_back(o.Run(i < 2 ? A : B, true, 400 + (unsigned long long)i));
+                    CHECK_MESSAGE(o.ctx.fald->heldRuns == heldExpect[i], SyCfg(coreMode, star) << " overlay run " << i << ": held " << o.ctx.fald->heldRuns);
+                }
+            }
+            {
+                HookWarp w;
+                REQUIRE(w.ok);
+                Staged staged(panel.path, true);
+                REQUIRE(staged.ok);
+                REQUIRE(FaldLoadPanelFiles(staged.root.c_str()) == 1);
+                HookMonitor hm(w, kSyW, kSyH, true, star != 0);
+                const DwmHookFaldTuning tuning = SyTuning(0, 16.667f);
+                hm.coreMode = coreMode; hm.tuning = &tuning;
+                for (int i = 0; i < 4; i++) {
+                    g_faldCoreHoldOverride = holds[i];
+                    hm.frame = i < 2 ? A : B;
+                    HookMonitor::Result r = SyPrime(hm);
+                    REQUIRE_MESSAGE(r.ran, r.err);
+                    CHECK_MESSAGE(r.heldRuns == heldExpect[i], SyCfg(coreMode, star) << " hook run " << i << ": held " << r.heldRuns);
+                    hk.push_back(ReadBackTex(w.dev, w.ic, hm.back));
+                }
+            }
+            CHECK_MESSAGE(ov[1] == ov[0], SyCfg(coreMode, star) << ": the overlay's held run on the same frame should repeat the full run");
+            CHECK_MESSAGE(ov[2] != ov[1], SyCfg(coreMode, star) << ": the overlay's held run on a new frame should show it");
+            for (int i = 0; i < 4; i++)
+                CHECK_MESSAGE(hk[i] == ov[i], SyCfg(coreMode, star) << " run " << i << " (hold " << holds[i] << "): the hook differs from the overlay");
+        }
+}
+
+// Adversarial pixels in the composed frame (a broken app, a bad decoder): NaN must not count as lit content (the layer's
+// fields must not move: the output outside the NaN region is the output of the same frame with the region BLACK, byte for
+// byte) and +Inf must not poison the fields (no NaN anywhere in the output; the +Inf pixels themselves come out as
+// positive, non-NaN light, never black). Both hosts, the core C / KC5, the starfield off / on; full runs.
+namespace {
+bool SyHalfNaN(uint16_t h) { return (h & 0x7C00u) == 0x7C00u && (h & 0x03FFu) != 0; }
+bool SyHalfInf(uint16_t h) { return (h & 0x7FFFu) == 0x7C00u; }
+struct SyAdversarial {
+    std::vector<unsigned char> Z, N, Wt, I;   // the region black / NaN / white; +Inf inside the speck
+    RECT region = { 20, 150, 60, 180 }, inf = { 97, 203, 99, 205 };
+    SyAdversarial() {
+        const std::vector<unsigned char> base = SyBytes(FaldSynthFrame(kSyW, kSyH));
+        Z = base; SyPatch(Z, region, 0);
+        N = base; SyPatch(N, region, 0x7E00);
+        Wt = base; SyPatch(Wt, region, FaldSynthHalf(10.0f));
+        I = base; SyPatch(I, inf, 0x7C00);
+    }
+    static bool In(const RECT& r, int x, int y) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
+};
+// out-of-region equality, finiteness and the +Inf pixels' rule; empty = all held, else a short reason
+std::string SyCheckAdversarial(const SyAdversarial& a, const std::vector<unsigned char>& z, const std::vector<unsigned char>& nOut,
+                               const std::vector<unsigned char>& w, const std::vector<unsigned char>& iOut) {
+    std::string why;
+    if (z.size() != (size_t)kSyW * kSyH * 8 || nOut.size() != z.size() || w.size() != z.size() || iOut.size() != z.size()) return "readback size";
+    size_t nDiff = 0, nNonFinite = 0, wDiff = 0, iNaN = 0, iNonFinite = 0, infBad = 0;
+    for (int y = 0; y < kSyH; y++)
+        for (int x = 0; x < kSyW; x++)
+            for (int c = 0; c < 3; c++) {
+                const size_t o = ((size_t)y * kSyW + x) * 8 + (size_t)c * 2;
+                uint16_t hz, hn, hw, hi;
+                std::memcpy(&hz, &z[o], 2); std::memcpy(&hn, &nOut[o], 2); std::memcpy(&hw, &w[o], 2); std::memcpy(&hi, &iOut[o], 2);
+                if (!SyAdversarial::In(a.region, x, y)) {
+                    if (hn != hz) nDiff++;
+                    if (SyHalfNaN(hn) || SyHalfInf(hn)) nNonFinite++;
+                    if (hw != hz) wDiff++;
+                }
+                if (SyHalfNaN(hi)) iNaN++;
+                if (SyAdversarial::In(a.inf, x, y)) {
+                    if (SyHalfNaN(hi) || (hi & 0x8000u) || (hi & 0x7FFFu) == 0) infBad++;
+                } else if (SyHalfInf(hi)) iNonFinite++;
+            }
+    if (nDiff) why += "NaN frame: " + std::to_string(nDiff) + " channels outside the region differ from the black-region frame; ";
+    if (nNonFinite) why += "NaN frame: " + std::to_string(nNonFinite) + " non-finite channels outside the region; ";
+    if (!wDiff) why += "sanity: a WHITE region moved nothing outside it (the case cannot see a NaN counted as light); ";
+    if (iNaN) why += "+Inf frame: " + std::to_string(iNaN) + " NaN channels; ";
+    if (iNonFinite) why += "+Inf frame: " + std::to_string(iNonFinite) + " infinite channels outside the +Inf pixels; ";
+    if (infBad) why += "+Inf frame: " + std::to_string(infBad) + " channels of the +Inf pixels NaN, negative or black; ";
+    return why;
+}
+}  // namespace
+
+TEST_CASE("FALD hook + overlay: NaN pixels are not light and +Inf pixels poison nothing (WARP, always on)") {
+    const SyRestore restore;
+    g_faldCoreHoldOverride = 0;
+    g_faldPartialOverride = 0;
+    const SyPanelFile panel(FaldSynthPanel(8, 6, 80, 45, 1.3f, 0.9f));
+    const SyAdversarial a;
+    const std::vector<unsigned char>* frames[4] = { &a.Z, &a.N, &a.Wt, &a.I };
+    for (unsigned int coreMode : { FALD_CORE_MODE_C, FALD_CORE_MODE_KC5 })
+        for (int star = 0; star < 2; star++) {
+            std::vector<std::vector<unsigned char>> ov, hk;
+            {
+                SyOverlay o(panel.path, star != 0, coreMode, 0, 16.667f);
+                REQUIRE(o.ok);
+                for (int i = 0; i < 4; i++) ov.push_back(o.Run(*frames[i], true, 500 + (unsigned long long)i));
+            }
+            {
+                HookWarp w;
+                REQUIRE(w.ok);
+                Staged staged(panel.path, true);
+                REQUIRE(staged.ok);
+                REQUIRE(FaldLoadPanelFiles(staged.root.c_str()) == 1);
+                HookMonitor hm(w, kSyW, kSyH, true, star != 0);
+                const DwmHookFaldTuning tuning = SyTuning(0, 16.667f);
+                hm.coreMode = coreMode; hm.tuning = &tuning;
+                for (int i = 0; i < 4; i++) {
+                    hm.frame = *frames[i];
+                    HookMonitor::Result r = SyPrime(hm);
+                    REQUIRE_MESSAGE(r.ran, r.err);
+                    hk.push_back(ReadBackTex(w.dev, w.ic, hm.back));
+                }
+            }
+            const std::string ovWhy = SyCheckAdversarial(a, ov[0], ov[1], ov[2], ov[3]);
+            const std::string hkWhy = SyCheckAdversarial(a, hk[0], hk[1], hk[2], hk[3]);
+            CHECK_MESSAGE(ovWhy.empty(), SyCfg(coreMode, star) << " overlay: " << ovWhy);
+            CHECK_MESSAGE(hkWhy.empty(), SyCfg(coreMode, star) << " hook: " << hkWhy);
+        }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The fast paths (2026-12, Wave 1-B): a held run that draws only its rects (E4), the layer reading the clean copy itself
+// when no LUT / tone map pass runs (E3: no intermediate), the conv variants' tables made on demand and the tune scratch
+// released (lazy conv), and the host's conv hint. Every one must leave the picture byte for byte what the slow path drew.
+// Synthetic panel, WARP, always on (no environment variable).
+// ---------------------------------------------------------------------------------------------------------------------
+#ifdef FALD_RUN_HAS_CLEAN_SOURCE
+#include "../shared/fald_shader.h"   // FaldConvSoOf
+namespace {
+unsigned int HkBits(unsigned int v) { unsigned int n = 0; for (; v; v &= v - 1u) n++; return n; }
+// every seam these cases set, put back however a case ends (with SyRestore's)
+struct HkFastRestore {
+    int heldRects = g_faldHeldRectsOverride, tune = g_faldConvTuneOverride;
+    std::string cache = g_faldConvTuneCachePath;
+    ~HkFastRestore() { g_faldHeldRectsOverride = heldRects; g_faldConvTuneOverride = tune; g_faldConvTuneCachePath = cache; }
+};
+}  // namespace
+
+// E4: the governor holds two runs (g_faldCoreHoldOverride 1) while two rects change. With the held runs' rects
+// (g_faldHeldRectsOverride -1) each held present draws only its rects with the standing fields and keeps them; the next
+// run that is not held re-sweeps their zones (change-driven) and drops them. With the seam at 0 every held present draws
+// the whole frame and the next run is full. The back buffer must be the same bytes after every present.
+TEST_CASE("FALD hook: a held run that draws only its rects equals the whole-frame held run, and the next run takes the rects (WARP, always on)") {
+    const SyRestore restore;
+    const HkFastRestore fastRestore;
+    const SyPanelFile panel(FaldSynthPanel(8, 6, 80, 45, 1.3f, 0.9f));
+    const std::vector<unsigned char> base = SyBytes(FaldSynthFrame(kSyW, kSyH));
+    struct HeldStep { RECT rc; float value; int hold; const char* what; };
+    const HeldStep steps[] = {
+        { { 100, 60, 160, 110 }, 9.0f, 1, "held: a bright patch" },
+        { { 330, 150, 372, 190 }, 0.01f, 1, "held: a dark patch in another zone" },
+        { { 500, 30, 504, 34 }, 30.0f, 0, "not held: a speck (re-sweeps the held rects' zones)" },
+        { { 0, 0, 0, 0 }, 0.0f, 0, "not held: no new content" },
+    };
+    const int n = (int)(sizeof(steps) / sizeof(steps[0]));
+    for (unsigned int coreMode : { FALD_CORE_MODE_C, FALD_CORE_MODE_KC5 })
+        for (int star = 0; star < 2; star++) {
+            std::vector<std::vector<unsigned char>> out[2];
+            for (int rectsMode = 0; rectsMode < 2; rectsMode++) {      // 0: whole-frame held runs, 1: the held runs' rects
+                g_faldHeldRectsOverride = rectsMode ? -1 : 0;
+                g_faldCoreHoldOverride = 0;
+                g_faldPartialOverride = 0;
+                HookWarp w;
+                REQUIRE(w.ok);
+                Staged staged(panel.path, true);
+                REQUIRE(staged.ok);
+                REQUIRE(FaldLoadPanelFiles(staged.root.c_str()) == 1);
+                HookMonitor hm(w, kSyW, kSyH, true, star != 0);
+                const DwmHookFaldTuning tuning = SyTuning(0, 16.667f);
+                hm.coreMode = coreMode; hm.tuning = &tuning;
+                hm.frame = base;
+                HookMonitor::Result r = SyPrime(hm);
+                REQUIRE_MESSAGE(r.ran, r.err);
+                out[rectsMode].push_back(ReadBackTex(w.dev, w.ic, hm.back));
+                unsigned int keptExpect = 0;
+                for (int i = 0; i < n; i++) {
+                    const HeldStep& s = steps[i];
+                    const bool content = s.rc.right > s.rc.left;
+                    g_faldCoreHoldOverride = s.hold;
+                    // a held run needs a full plan; the run after the held ones takes the change-driven path
+                    g_faldPartialOverride = s.hold ? 0 : -1;
+                    if (content) SyPatch(hm.frame, s.rc, FaldSynthHalf(s.value));
+                    std::vector<RECT> rects;
+                    if (content) rects.push_back(s.rc);
+                    r = hm.Present(content, false, content ? &rects : nullptr);
+                    REQUIRE_MESSAGE(r.ran, SyCfg(coreMode, star) << " step " << i << " (" << s.what << "): " << r.err);
+                    if (s.hold) {
+                        CHECK_MESSAGE(r.runKind == 2u, SyCfg(coreMode, star) << " step " << i << ": run kind " << r.runKind << ", not held");
+                        if (rectsMode) keptExpect++;
+                    } else {
+                        keptExpect = 0;
+                    }
+                    CHECK_MESSAGE(r.heldRectCount == keptExpect, SyCfg(coreMode, star) << (rectsMode ? " rects" : " whole") << " step " << i
+                                  << " (" << s.what << "): " << r.heldRectCount << " held rects kept, " << keptExpect << " expected");
+                    out[rectsMode].push_back(ReadBackTex(w.dev, w.ic, hm.back));
+                }
+            }
+            REQUIRE(out[0].size() == out[1].size());
+            for (size_t i = 0; i < out[0].size(); i++)
+                CHECK_MESSAGE(out[1][i] == out[0][i], SyCfg(coreMode, star) << " present " << i
+                              << ": the held runs' rects differ from the whole-frame held runs");
+            CHECK_MESSAGE(out[0][1] != out[0][0], SyCfg(coreMode, star) << ": the first held present should show its patch");
+        }
+}
+
+// E3: no LUT / tone map pass — the layer reads the clean copy (FaldRun useCleanAsSource) and the full-size intermediate
+// is never made. The same frames with the copy into the intermediate (the path before) must give the same bytes, on the
+// full and the change-driven paths, and the clean-source run must leave no intermediate behind.
+TEST_CASE("FALD hook: with no LUT pass the layer reads the clean copy, makes no intermediate, and draws the same bytes (WARP, always on)") {
+    const SyRestore restore;
+    g_faldCoreHoldOverride = 0;
+    const SyPanelFile panel(FaldSynthPanel(8, 6, 80, 45, 1.3f, 0.9f));
+    const std::vector<unsigned char> base = SyBytes(FaldSynthFrame(kSyW, kSyH));
+    const int n = (int)(sizeof(kSySteps) / sizeof(kSySteps[0]));
+    for (unsigned int coreMode : { FALD_CORE_MODE_C, FALD_CORE_MODE_KC5 })
+        for (int star = 0; star < 2; star++)
+            for (int partialPath = 0; partialPath < 2; partialPath++) {
+                std::vector<std::vector<unsigned char>> out[2];
+                for (int clean = 0; clean < 2; clean++) {
+                    g_faldPartialOverride = partialPath ? -1 : 0;
+                    HookWarp w;
+                    REQUIRE(w.ok);
+                    Staged staged(panel.path, true);
+                    REQUIRE(staged.ok);
+                    REQUIRE(FaldLoadPanelFiles(staged.root.c_str()) == 1);
+                    HookMonitor hm(w, kSyW, kSyH, true, star != 0);
+                    const DwmHookFaldTuning tuning = SyTuning(0, 16.667f);
+                    hm.coreMode = coreMode; hm.tuning = &tuning; hm.cleanSource = clean != 0;
+                    hm.frame = base;
+                    HookMonitor::Result r = SyPrime(hm);
+                    REQUIRE_MESSAGE(r.ran, r.err);
+                    if (clean) CHECK_MESSAGE(!r.hasIntermediate, SyCfg(coreMode, star) << ": the first clean-source run made the intermediate");
+                    else CHECK(r.hasIntermediate);
+                    out[clean].push_back(ReadBackTex(w.dev, w.ic, hm.back));
+                    for (int i = 0; i < n; i++) {
+                        const SyStep& s = kSySteps[i];
+                        if (s.newContent) SyPatch(hm.frame, s.rc, FaldSynthHalf(s.value));
+                        std::vector<RECT> rects;
+                        if (s.newContent) rects.push_back(s.rc);
+                        if (partialPath) r = hm.Present(s.newContent, false, s.newContent ? &rects : nullptr);
+                        else r = hm.Present(s.newContent, false);
+                        REQUIRE_MESSAGE(r.ran, SyCfg(coreMode, star) << " step " << i << " (" << s.what << "): " << r.err);
+                        if (clean) CHECK_MESSAGE(!r.hasIntermediate, SyCfg(coreMode, star) << (partialPath ? " change-driven" : " full")
+                                                 << " step " << i << " (" << s.what << "): the clean-source run made the intermediate");
+                        out[clean].push_back(ReadBackTex(w.dev, w.ic, hm.back));
+                    }
+                }
+                REQUIRE(out[0].size() == out[1].size());
+                for (size_t i = 0; i < out[0].size(); i++)
+                    CHECK_MESSAGE(out[1][i] == out[0][i], SyCfg(coreMode, star) << (partialPath ? " change-driven" : " full")
+                                  << " present " << i << ": reading the clean copy differs from reading the intermediate");
+            }
+}
+
+// Lazy conv tables: a build makes the tables of the variant in use only (and no tune scratch); the auto-tune makes the
+// others and its scratch on demand while it times them, and drops all of it once it decided. The tuned output is the
+// policy's, byte for byte (the variants are byte-identical).
+TEST_CASE("FALD hook: the conv variants' tables are made on demand and the tune scratch goes once the auto-tune decided (WARP, always on)") {
+    const SyRestore restore;
+    const HkFastRestore fastRestore;
+    g_faldCoreHoldOverride = 0;
+    g_faldPartialOverride = 0;                 // full runs: the auto-tune times one dispatch per full run
+    g_faldConvTuneCachePath = "-";             // no cache file (never the real one)
+    const SyPanelFile panel(FaldSynthPanel(8, 6, 80, 45, 1.3f, 0.9f));
+    const std::vector<unsigned char> A = SyBytes(FaldSynthFrame(kSyW, kSyH));
+    std::vector<unsigned char> B = A;
+    SyPatch(B, { 40, 40, 140, 120 }, FaldSynthHalf(6.0f));
+    const DwmHookFaldTuning tuning = SyTuning(0, 16.667f);
+    std::vector<unsigned char> policyOut;
+    {   // the policy alone: the reference picture
+        g_faldConvTuneOverride = 0;
+        HookWarp w;
+        REQUIRE(w.ok);
+        Staged staged(panel.path, true);
+        REQUIRE(staged.ok);
+        REQUIRE(FaldLoadPanelFiles(staged.root.c_str()) == 1);
+        HookMonitor hm(w, kSyW, kSyH, true, false);
+        hm.coreMode = FALD_CORE_MODE_KC5; hm.tuning = &tuning;
+        hm.frame = B;
+        HookMonitor::Result r = SyPrime(hm);
+        REQUIRE_MESSAGE(r.ran, r.err);
+        CHECK(r.convTuneState == 0u);
+        CHECK_MESSAGE(HkBits(r.convVariantsBuilt) == 1u, "the policy's build made the tables of " << HkBits(r.convVariantsBuilt) << " variants");
+        CHECK(!r.hasTuneScratch);
+        policyOut = ReadBackTex(w.dev, w.ic, hm.back);
+    }
+    g_faldConvTuneOverride = 1;                // tune (nothing is cached anyway)
+    HookWarp w;
+    REQUIRE(w.ok);
+    Staged staged(panel.path, true);
+    REQUIRE(staged.ok);
+    REQUIRE(FaldLoadPanelFiles(staged.root.c_str()) == 1);
+    {   // the build alone, before any run: one variant's tables, no scratch, no intermediate
+        FaldMonitor* m = FaldAcquire(0, 0, true, kSyW, kSyH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        REQUIRE(m);
+        CHECK(FaldTestConvTuneState(m) == 2u);
+        CHECK_MESSAGE(HkBits(FaldTestConvVariantsBuilt(m)) == 1u, "the build made the tables of " << HkBits(FaldTestConvVariantsBuilt(m)) << " variants");
+        CHECK(!FaldTestHasTuneScratch(m));
+        CHECK(!FaldTestHasIntermediate(m));
+        FaldReturn(m);
+    }
+    HookMonitor hm(w, kSyW, kSyH, true, false);
+    hm.coreMode = FALD_CORE_MODE_KC5; hm.tuning = &tuning;
+    hm.frame = A;
+    HookMonitor::Result r = SyPrime(hm);
+    REQUIRE_MESSAGE(r.ran, r.err);
+    bool sawScratch = r.hasTuneScratch;
+    unsigned int mostBuilt = HkBits(r.convVariantsBuilt);
+    int runs = 0;
+    for (; runs < 240 && r.convTuneState == 2u; runs++) {
+        hm.frame = (runs & 1) ? B : A;
+        r = hm.Present(true, false);
+        REQUIRE_MESSAGE(r.ran, "tune run " << runs << ": " << r.err);
+        sawScratch = sawScratch || r.hasTuneScratch;
+        const unsigned int builtNow = HkBits(r.convVariantsBuilt);
+        if (builtNow > mostBuilt) mostBuilt = builtNow;
+        if ((runs % 8) == 7) ReadBackTex(w.dev, w.ic, hm.back);   // a read-back now and then lets the timing queries finish
+    }
+    MESSAGE("the hook's conv auto-tune decided after " << runs << " full runs");
+    REQUIRE(r.convTuneState == 3u);
+    CHECK(sawScratch);
+    CHECK_MESSAGE(mostBuilt == FALD_CONV_TUNE_VARIANTS, "the tune made the tables of at most " << mostBuilt << " variants");
+    CHECK_MESSAGE(HkBits(r.convVariantsBuilt) == 1u, "after the tune the tables of " << HkBits(r.convVariantsBuilt) << " variants stay");
+    for (unsigned int v = 0; v < FALD_CONV_TUNE_VARIANTS; v++)
+        if (r.convVariantsBuilt & (1u << v)) CHECK(FaldConvSoOf(v) == r.convSo);   // the tables kept are the variant in use
+    CHECK(!r.hasTuneScratch);
+    hm.frame = B;
+    r = hm.Present(true, false);
+    REQUIRE_MESSAGE(r.ran, r.err);
+    CHECK(!r.hasTuneScratch);
+    CHECK_MESSAGE(ReadBackTex(w.dev, w.ic, hm.back) == policyOut, "the tuned variant's picture differs from the policy's");
+}
+
+// The host's conv hint (faldFlags bits 20-23: the overlay's cached variant + 1): it ends a tune at once (Cached, one
+// variant's tables, no scratch) and a changed hint switches the variant between two presents, the picture byte for
+// byte the same.
+TEST_CASE("FALD hook: the host's conv hint is used at once, a new hint switches cleanly, the picture stays the same (WARP, always on)") {
+    const SyRestore restore;
+    const HkFastRestore fastRestore;
+    g_faldCoreHoldOverride = 0;
+    g_faldPartialOverride = 0;
+    g_faldConvTuneCachePath = "-";
+    const SyPanelFile panel(FaldSynthPanel(8, 6, 80, 45, 1.3f, 0.9f));
+    const std::vector<unsigned char> A = SyBytes(FaldSynthFrame(kSyW, kSyH));
+    std::vector<unsigned char> B = A;
+    SyPatch(B, { 200, 90, 300, 170 }, FaldSynthHalf(4.0f));
+    const DwmHookFaldTuning tuning = SyTuning(0, 16.667f);
+    std::vector<unsigned char> policyOut;
+    {
+        g_faldConvTuneOverride = 0;
+        HookWarp w;
+        REQUIRE(w.ok);
+        Staged staged(panel.path, true);
+        REQUIRE(staged.ok);
+        REQUIRE(FaldLoadPanelFiles(staged.root.c_str()) == 1);
+        HookMonitor hm(w, kSyW, kSyH, true, false);
+        hm.coreMode = FALD_CORE_MODE_KC5; hm.tuning = &tuning;
+        hm.frame = B;
+        HookMonitor::Result r = SyPrime(hm);
+        REQUIRE_MESSAGE(r.ran, r.err);
+        policyOut = ReadBackTex(w.dev, w.ic, hm.back);
+    }
+    g_faldConvTuneOverride = -1;               // the rule: the host's hint first (the test exe's default is 0, the policy)
+    HookWarp w;
+    REQUIRE(w.ok);
+    Staged staged(panel.path, true);
+    REQUIRE(staged.ok);
+    REQUIRE(FaldLoadPanelFiles(staged.root.c_str()) == 1);
+    HookMonitor hm(w, kSyW, kSyH, true, false);
+    hm.coreMode = FALD_CORE_MODE_KC5; hm.tuning = &tuning;
+    hm.convHint = 2u;                          // variant 1 (S = 2)
+    hm.frame = A;
+    HookMonitor::Result r = SyPrime(hm);
+    REQUIRE_MESSAGE(r.ran, r.err);
+    CHECK_MESSAGE(r.convTuneState == 1u, "the hint did not end the tune: state " << r.convTuneState);
+    CHECK(r.convVariantsBuilt == (1u << 1));
+    CHECK(r.convSo == FaldConvSoOf(1u));
+    CHECK(!r.hasTuneScratch);
+    hm.frame = B;
+    r = hm.Present(true, false);
+    REQUIRE_MESSAGE(r.ran, r.err);
+    const std::vector<unsigned char> out1 = ReadBackTex(w.dev, w.ic, hm.back);
+    CHECK_MESSAGE(out1 == policyOut, "the hinted variant's picture differs from the policy's");
+    hm.convHint = 4u;                          // the host's cache changed: variant 3 (S = 8)
+    r = hm.Present(true, false);
+    REQUIRE_MESSAGE(r.ran, r.err);
+    CHECK(r.convTuneState == 1u);
+    CHECK(r.convVariantsBuilt == (1u << 3));
+    CHECK(r.convSo == FaldConvSoOf(3u));
+    CHECK(!r.hasTuneScratch);
+    CHECK_MESSAGE(ReadBackTex(w.dev, w.ic, hm.back) == out1, "switching the hinted variant changed the picture");
+    hm.convHint = 0u;                          // the hint withdrawn: the variant in use stays (nothing to switch to)
+    r = hm.Present(true, false);
+    REQUIRE_MESSAGE(r.ran, r.err);
+    CHECK(r.convSo == FaldConvSoOf(3u));
+    CHECK(ReadBackTex(w.dev, w.ic, hm.back) == out1);
+}
+
+// FLD5 (P10 ctxpow) on a two-slice lattice (8x3 zones of 80x90 px = 7200 > 4096 px -> 2 slices) with starfield ON:
+// exercises hook FillCB words 80-84, hook doubled partial-buffer sizing, and starfield S0 `solid` + combine `q.u.w`
+// carry; proves hook (full + partial) matches overlay byte for byte and differs from the same-tables FLD4 panel.
+TEST_CASE("FALD hook: FLD5 ctxpow with starfield on a two-slice lattice equals the overlay and populates CB words 80-84 (WARP, always on)") {
+    const SyRestore restore;
+    const HkFastRestore fastRestore;
+    g_faldCoreHoldOverride = 0;
+    const float kM0 = 1.9645f, kGLit = 0.0556f, kFloor = 0.1539f, kEps = 0.05f;
+    std::vector<char> fld4Bytes = FaldSynthPanel(8, 3, 80, 90, 1.3f, 0.9f);   // 8*80=640, 3*90=270, 80*90=7200 (2 slices)
+    std::vector<char> fld5Bytes = fld4Bytes;
+    const uint32_t magic5 = 0x464C4435u, kind1 = 1u;
+    std::memcpy(fld5Bytes.data() + 0 * 4, &magic5, 4);
+    std::memcpy(fld5Bytes.data() + 42 * 4, &kind1, 4);
+    std::memcpy(fld5Bytes.data() + 43 * 4, &kM0, 4);
+    std::memcpy(fld5Bytes.data() + 44 * 4, &kGLit, 4);
+    std::memcpy(fld5Bytes.data() + 45 * 4, &kFloor, 4);
+    std::memcpy(fld5Bytes.data() + 46 * 4, &kEps, 4);
+
+    // Frame with black zone (0,0), lit 20-nit zone (1,0), and bright 1-px specks in the SECOND slice (y=85 -> k=6805>4096)
+    // plus a solid bright block in (2,1) so starfield S0 `solid` and S0 combine carry both exercise the ctx branch.
+    std::vector<unsigned char> frameA = SyBytes(FaldSynthFrame(kSyW, kSyH));
+    SyPatch(frameA, { 0, 0, 80, 90 }, FaldSynthHalf(0.0f));
+    SyPatch(frameA, { 80, 0, 160, 90 }, FaldSynthHalf(0.25f));
+    SyPatch(frameA, { 5, 85, 6, 86 }, FaldSynthHalf(12.5f));       // 1-px 1000-nit speck on black, slice 1
+    SyPatch(frameA, { 85, 85, 86, 86 }, FaldSynthHalf(12.5f));     // 1-px 1000-nit speck on lit field, slice 1
+    SyPatch(frameA, { 170, 100, 230, 170 }, FaldSynthHalf(6.0f));  // solid block in zone (2,1)
+    std::vector<unsigned char> frameB = frameA;
+    const RECT dirtyRc = { 84, 84, 88, 88 };
+    SyPatch(frameB, dirtyRc, FaldSynthHalf(18.0f));                // touch slice 1 of lit zone (1,0)
+
+    const DwmHookFaldTuning tuning = SyTuning(0, 16.667f);
+    std::vector<unsigned char> ovFld5A, ovFld5B, ovFld4A;
+    {
+        g_faldPartialOverride = 0;
+        const SyPanelFile pf5(fld5Bytes);
+        SyOverlay ov(pf5.path, true, FALD_CORE_MODE_KC5, 0, 16.667f);
+        REQUIRE(ov.ok);
+        REQUIRE(ov.ctx.fald->zoneSlices == 2u);
+        ovFld5A = ov.Run(frameA, true, 1);
+        ovFld5B = ov.Run(frameB, true, 2);
+    }
+    {
+        g_faldPartialOverride = 0;
+        const SyPanelFile pf4(fld4Bytes);
+        SyOverlay ov(pf4.path, true, FALD_CORE_MODE_KC5, 0, 16.667f);
+        REQUIRE(ov.ok);
+        ovFld4A = ov.Run(frameA, true, 1);
+    }
+    CHECK_MESSAGE(ovFld5A != ovFld4A, "FLD5 ctxpow must differ from same-tables FLD4 on speck-in-slice-1 frame");
+
+    for (int partialMode : { 0, -1 }) {
+        CAPTURE(partialMode);
+        g_faldPartialOverride = partialMode;
+        const SyPanelFile pf5(fld5Bytes);
+        HookWarp w;
+        REQUIRE(w.ok);
+        Staged staged(pf5.path, true);
+        REQUIRE(staged.ok);
+        REQUIRE(FaldLoadPanelFiles(staged.root.c_str()) == 1);
+        HookMonitor hm(w, kSyW, kSyH, true, true);                 // star = true
+        hm.coreMode = FALD_CORE_MODE_KC5;
+        hm.tuning = &tuning;
+        hm.frame = frameA;
+        HookMonitor::Result rA = SyPrime(hm);
+        REQUIRE_MESSAGE(rA.ran, rA.err);
+        CHECK_MESSAGE(ReadBackTex(w.dev, w.ic, hm.back) == ovFld5A, "hook FLD5 frame A differs from overlay");
+
+        // Verify hook FillCB actually populated words 80-84 on the GPU CB.
+        {
+            FaldMonitor* m = FaldAcquire(0, 0, true, kSyW, kSyH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            REQUIRE(m);
+            const std::vector<unsigned char> cb = ReadBackBuf(w.dev, w.ic, FaldTestCB(m));
+            FaldReturn(m);
+            REQUIRE(cb.size() >= 85u * 4u);
+            uint32_t w80 = 0; float w81 = 0, w82 = 0, w83 = 0, w84 = 0;
+            std::memcpy(&w80, cb.data() + 80 * 4, 4);
+            std::memcpy(&w81, cb.data() + 81 * 4, 4);
+            std::memcpy(&w82, cb.data() + 82 * 4, 4);
+            std::memcpy(&w83, cb.data() + 83 * 4, 4);
+            std::memcpy(&w84, cb.data() + 84 * 4, 4);
+            CHECK(w80 == 1u);
+            CHECK(w81 == kM0);
+            CHECK(w82 == kGLit);
+            CHECK(w83 == kFloor);
+            CHECK(w84 == kEps);
+        }
+
+        const std::vector<RECT> rects = { dirtyRc };
+        hm.frame = frameB;
+        HookMonitor::Result rB = hm.Present(true, false, partialMode == -1 ? &rects : nullptr);
+        REQUIRE_MESSAGE(rB.ran, rB.err);
+        if (partialMode == -1) CHECK(rB.lastPartial);
+        CHECK_MESSAGE(ReadBackTex(w.dev, w.ic, hm.back) == ovFld5B, "hook FLD5 frame B differs from overlay");
+    }
+}
+#endif
+#endif

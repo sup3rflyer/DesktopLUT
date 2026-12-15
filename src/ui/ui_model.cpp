@@ -175,10 +175,11 @@ std::vector<Stage> BuildPixelPath(const MonitorSettings& ms, Mode shown, Mode li
     const std::wstring& lut = hdr ? ms.hdrPath : ms.sdrPath;
     // Faults only for the mode the display is in (the other side shows what would run there).
     const bool liveSide = live != Mode::Unknown && PipelineIsHdr(live) == hdr;
-    // Tone mapping and the 3D LUT are drawn by the hook in hook mode (it stays resident while a dead overlay
-    // thread waits for its auto-restart), else by the overlay; FALD runs in the overlay engine.
+    // Tone mapping, the 3D LUT and FALD are drawn by the hook in hook mode (it stays resident while a dead overlay
+    // thread waits for its auto-restart), else by the overlay. FALD runs inside the DWM hook like the cube, so its
+    // engine is the cube's: in hook mode only the hook's own state counts, not the overlay thread's.
     const bool cubeEngineDown = rt.hookMode ? !rt.hookActive : !rt.running;
-    const bool faldEngineDown = !rt.running || (rt.hookMode && !rt.hookActive);
+    const bool faldEngineDown = cubeEngineDown;
 
     // A live layer (tone map, 3D LUT, FALD): nothing set / switched off or suspended / runs / should run.
     auto liveLayer = [&](bool content, bool on, bool cannotRun, bool engineDown) {
@@ -212,7 +213,11 @@ std::vector<Stage> BuildPixelPath(const MonitorSettings& ms, Mode shown, Mode li
     // path may offer it in the same place (same label, a "+" where the light goes: nothing moves when it is added).
     if (!cc.fald.paramsPath.empty()) {
         const bool fp16 = live == Mode::HDR || live == Mode::AcmSdr || live == Mode::Unknown;
-        path.push_back(stage(StageId::Fald, liveLayer(true, cc.fald.enabled && !rt.editHeld, !fp16, faldEngineDown)));
+        Light l = liveLayer(true, cc.fald.enabled && !rt.editHeld, !fp16, faldEngineDown);
+        // Switched on and meant to run (HDR or ACM SDR), but refused: by the host's check of the panel file (missing,
+        // unusable, wrong mode, lattice does not fit) or by the render path (twin routing unconfirmed, GPU setup).
+        if (l == Light::Configured && rt.faldRefusal[hdr ? 1 : 0] != 0u) l = Light::Fault;
+        path.push_back(stage(StageId::Fald, l));
     } else if (rt.offerFald && (hdr || live != Mode::SDR)) {
         Stage add = stage(StageId::Fald, Light::None);
         add.add = true;

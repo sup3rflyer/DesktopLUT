@@ -20,6 +20,10 @@ struct ID3D11Device;
 static const unsigned int FALD_CONV_TUNE_VARIANTS = 4u;   // = FALD_CONV_SO_VARIANTS (fald_shader.h)
 static const unsigned int FALD_CONV_TUNE_WARMUP = 1u;     // the first timed dispatch of a variant is discarded (its first-use cost)
 static const unsigned int FALD_CONV_TUNE_SAMPLES = 5u;    // timed dispatches per variant that count
+// A variant replaces the policy's only when its median beats the policy's by more than this fraction (2026-12-15):
+// the variants are byte-identical, so a switch inside the GPU's clock jitter buys nothing and makes the choice flip
+// from start to start.
+static const double FALD_CONV_TUNE_SWITCH_MARGIN = 0.05;
 
 // The device part of a measurement's key: the adapter's description, vendor:device id and the driver's UMD version
 // ("NVIDIA GeForce RTX 5090|10de:2b85|32.0.16.1742"). D3D11 / DXGI calls on the device only (safe on DWM's device).
@@ -64,12 +68,14 @@ public:
     unsigned int NextVariant() const;
     // A finished timed dispatch of `variant` (any order: the queries finish a few runs later).
     void OnSample(unsigned int variant, double us);
-    // Every variant has its warm-up + samples: the fastest median wins (-> Tuned); false while samples are missing.
+    // Every variant has its warm-up + samples: the fastest median wins (-> Tuned) if it is more than
+    // FALD_CONV_TUNE_SWITCH_MARGIN faster than the policy's variant, else the policy's stays; false while samples are missing.
     bool Decide();
 
 private:
     State state_ = State::Policy;
     unsigned int variant_ = 0;
+    unsigned int policyVariant_ = 0;   // the variant Start / UsePolicy / UseCached began on: Decide's incumbent
     double samples_[FALD_CONV_TUNE_VARIANTS][FALD_CONV_TUNE_WARMUP + FALD_CONV_TUNE_SAMPLES] = {};
     unsigned int n_[FALD_CONV_TUNE_VARIANTS] = {};
     double med_[FALD_CONV_TUNE_VARIANTS] = {};

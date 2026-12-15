@@ -192,7 +192,31 @@ def _fald_star(entry: dict[str, Any] | None) -> dict[str, Any]:
     return {k: (bool(v) if k == "enabled" else int(v) if k in ("even_reach", "reach") else float(v)) for k, v in st.items()}
 
 
-def _fald_state_keys(entry: dict[str, Any] | None) -> dict[str, Any]:
+def _fald_file_problem(path: Path, is_hdr: bool, what: str) -> str | None:
+    """C++ CheckFaldPanelFileForPipe's header half (runtime.set_fald_params, layers.set {fald: true}): None when the
+    file is a FALD panel file whose transfer belongs to the mode, else the C++ error text word for word."""
+    transfer = _fald_file_transfer(path)
+    if transfer is None:
+        return f"{what} is not a valid FALD panel file"
+    if transfer != ("pq" if is_hdr else "gamma"):
+        label = "gamma (SDR fit)" if transfer == "gamma" else "pq (HDR fit)"
+        return f"panel file transfer {label} does not match mode {'HDR' if is_hdr else 'SDR'}"
+    return None
+
+
+def _fald_refusal(entry: dict[str, Any] | None, enabled: bool, is_hdr: bool) -> str:
+    """C++ state.get layers[key].fald_refusal: 'none' unless the layer is on and its file is missing ('no_file') or not
+    the mode's panel file ('bad_file'). The render-path refusals (lattice_mismatch, twin_routing_unconfirmed,
+    build_failed, legacy_sdr) are not modelled."""
+    if not enabled:
+        return "none"
+    path = str((entry or {}).get("params_path") or "")
+    if not path or not Path(path).is_file():
+        return "no_file"
+    return "bad_file" if _fald_file_problem(Path(path), is_hdr, "params_path") else "none"
+
+
+def _fald_state_keys(entry: dict[str, Any] | None, enabled: bool = False, is_hdr: bool = False) -> dict[str, Any]:
     """The fald_* keys C++ HandleStateGet puts into layers[key] for every pair."""
     entry = entry or {}
     path = str(entry.get("params_path") or "")
@@ -213,6 +237,9 @@ def _fald_state_keys(entry: dict[str, Any] | None) -> dict[str, Any]:
     out["fald_core_mode"] = 4
     out["fald_core_mode_name"] = "KC5"
     out["fald_core_governor"] = {"active": False, "state": "idle"}
+    # why the layer refuses to run (additive, 2026-12-15) + the render path's twin-context borrow drops (0..7)
+    out["fald_refusal"] = _fald_refusal(entry, enabled, is_hdr)
+    out["fald_twin_drops"] = 0
     transfer = _fald_file_transfer(Path(path)) if path else None
     if transfer is not None:
         out["fald_file_transfer"] = transfer
@@ -333,7 +360,8 @@ class MockDesktopLutState:
                         "refresh_trim": False}
                        if k.endswith(":HDR") else {}),
                     **(self.layers.get(k) or {}),
-                    **_fald_state_keys(self.fald.get(k)),
+                    **_fald_state_keys(self.fald.get(k), bool((self.layers.get(k) or {}).get("fald")),
+                                       k.endswith(":HDR")),
                 }
                 for k in sorted(set(self.layers) | {f"{m}:{md}" for m in (0, 1) for md in ("SDR", "HDR")})
             },
@@ -681,6 +709,15 @@ class MockDesktopLutServer:
         cur = dict(self.state.layers.get(key) or {n: False for n in self.LAYER_NAMES})
         before = {**cur, "fald_params_path": str((self.state.fald.get(key) or {}).get("params_path") or "")}   # C++ LayersJson
         mhc_changed = False
+        if params.get("fald") is True and not cur.get("fald"):
+            # C++ DoLayersSet: switching FALD ON takes act::SetFaldEnabled's checks before anything is applied (a file
+            # for the mode, a FALD panel file of the mode's transfer; the C++ also parses it and checks its lattice)
+            fald_path = str((self.state.fald.get(key) or {}).get("params_path") or "")
+            if not fald_path:
+                return DesktopLutResponse(ok=False, error="fald needs a panel file for this mode (runtime.set_fald_params first)")
+            err = _fald_file_problem(Path(fald_path), is_hdr, "the mode's panel file")
+            if err:
+                return DesktopLutResponse(ok=False, error=err)
         if "refresh_trim" in params:
             # C++ DoLayersSet: the refresh trim's switch, HDR only (the simulator has no trim to apply).
             if not is_hdr and bool(params["refresh_trim"]):
@@ -1079,21 +1116,27 @@ class MockDesktopLutServer:
         is_hdr = key.endswith(":HDR")
         fs = self.state.fald.setdefault(key, {})
         if method == "runtime.set_fald_params":
-            # the file must exist and not be a directory, and a readable panel file's transfer must match the mode
-            # (FLD1/FLD2 = PQ = HDR; FLD3 word 40 1 = gamma = SDR under ACM). A file the header peek cannot classify
-            # is accepted (the C++ loader refuses it later, logged once) — the contract test hands over a .cube.
+            # params_path "" = clear the mode's file and switch its layer off (C++ act::ClearFaldPanelFile's path).
+            if params.get("params_path") == "":
+                fs.pop("params_path", None)
+                if key in self.state.layers:
+                    self.state.layers[key] = {**self.state.layers[key], "fald": False}
+                return self.ok({"monitor_mode": key, "params_path": "", "transfer": "none",
+                                "hook_delivery": "none", "hook_gen": 0, "cleared": True})
+            # the file must exist and not be a directory, and be a FALD panel file whose transfer matches the mode
+            # (FLD1/FLD2 = PQ = HDR; FLD3/FLD4 word 40 1 = gamma = SDR under ACM). The C++ also parses the whole file
+            # and checks its lattice against the display (the mock has neither: it reads the header only).
             path = str(params.get("params_path") or "")
             if not path:
                 return DesktopLutResponse(ok=False, error="missing parameter: params_path")
             if not Path(path).is_file():
                 return DesktopLutResponse(ok=False, error="params_path is not a file")
+            err = _fald_file_problem(Path(path), is_hdr, "params_path")
+            if err:
+                return DesktopLutResponse(ok=False, error=err)
             transfer = _fald_file_transfer(Path(path))
-            if transfer is not None and transfer != ("pq" if is_hdr else "gamma"):
-                label = "gamma (SDR fit)" if transfer == "gamma" else "pq (HDR fit)"
-                return DesktopLutResponse(ok=False, error=f"panel file transfer {label} does not match mode "
-                                                          f"{'HDR' if is_hdr else 'SDR'}")
             fs["params_path"] = path
-            return self.ok({"monitor_mode": key, "params_path": path, "transfer": transfer or "unknown",
+            return self.ok({"monitor_mode": key, "params_path": path, "transfer": transfer,
                             "hook_delivery": "none", "hook_gen": 0})
         if method == "runtime.fald_debug":
             mode = params.get("debug_mode"); ped = params.get("ped_mode")

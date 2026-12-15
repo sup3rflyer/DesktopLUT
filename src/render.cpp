@@ -39,6 +39,43 @@
 // SECTION: Render Monitor
 // ============================================================================
 
+// The regions of the acquired frame that changed since the previous acquired frame, for the FALD layer's change-driven path
+// (fald.h FaldRunPasses rects): Desktop Duplication's move rects (destination AND source) and dirty rects, clipped to the
+// frame. -1 = unknown (no metadata — Desktop Duplication then promises nothing —, a rotated output whose rects are not in
+// texture pixels, a failed read): the layer runs every pass, as without rects. Called while the frame is held
+// (between AcquireNextFrame and ReleaseFrame). The buffers keep their capacity (the render thread's own).
+static int CollectFaldChangeRects(MonitorContext* ctx, const DXGI_OUTDUPL_FRAME_INFO& fi, std::vector<FaldChangeRect>& out) {
+    out.clear();
+    if (!ctx || !ctx->duplication) return -1;
+    if (fi.AccumulatedFrames == 0) return -1;               // (a cursor-only frame rendered for a request: not a difference)
+    if (fi.TotalMetadataBufferSize == 0) return -1;         // an image update without metadata: anything may have changed
+    DXGI_OUTDUPL_DESC dd = {};
+    ctx->duplication->GetDesc(&dd);
+    if (dd.Rotation != DXGI_MODE_ROTATION_IDENTITY && dd.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED) return -1;
+    static thread_local std::vector<DXGI_OUTDUPL_MOVE_RECT> moves;
+    static thread_local std::vector<RECT> dirty;
+    const UINT bytes = fi.TotalMetadataBufferSize;
+    if (moves.size() * sizeof(DXGI_OUTDUPL_MOVE_RECT) < bytes) moves.resize(bytes / sizeof(DXGI_OUTDUPL_MOVE_RECT) + 1);
+    if (dirty.size() * sizeof(RECT) < bytes) dirty.resize(bytes / sizeof(RECT) + 1);
+    const LONG W = (LONG)ctx->width, H = (LONG)ctx->height;
+    auto add = [&out, W, H](LONG l, LONG t, LONG r, LONG b) {
+        l = l > 0 ? l : 0; t = t > 0 ? t : 0; r = r < W ? r : W; b = b < H ? b : H;
+        if (r > l && b > t) out.push_back(FaldChangeRect{ (int)l, (int)t, (int)r, (int)b });
+    };
+    UINT got = 0;
+    if (FAILED(ctx->duplication->GetFrameMoveRects((UINT)(moves.size() * sizeof(DXGI_OUTDUPL_MOVE_RECT)), moves.data(), &got))) return -1;
+    for (UINT i = 0, n = got / (UINT)sizeof(DXGI_OUTDUPL_MOVE_RECT); i < n; i++) {
+        const DXGI_OUTDUPL_MOVE_RECT& mr = moves[i];
+        const RECT& d = mr.DestinationRect;
+        add(d.left, d.top, d.right, d.bottom);
+        add(mr.SourcePoint.x, mr.SourcePoint.y, mr.SourcePoint.x + (d.right - d.left), mr.SourcePoint.y + (d.bottom - d.top));
+    }
+    got = 0;
+    if (FAILED(ctx->duplication->GetFrameDirtyRects((UINT)(dirty.size() * sizeof(RECT)), dirty.data(), &got))) return -1;
+    for (UINT i = 0, n = got / (UINT)sizeof(RECT); i < n; i++) add(dirty[i].left, dirty[i].top, dirty[i].right, dirty[i].bottom);
+    return (int)out.size();
+}
+
 void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
     // Entry validation - skip if monitor is disabled
     if (!ctx || !ctx->enabled) return;
@@ -275,6 +312,7 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
         desktopResource->Release();
 
         if (FAILED(hr)) {
+            FaldLayerMissedFrame(ctx);     // (this frame's changes never reach the layer: its next run is a full one)
             ctx->duplication->ReleaseFrame();
             return;
         }
@@ -287,6 +325,7 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
             ctx->width = texDesc.Width;
             ctx->height = texDesc.Height;
             if (!ResizeSwapChain(ctx, ctx->width, ctx->height) && !RecreateSwapchain(ctx)) {
+                FaldLayerMissedFrame(ctx);
                 frameTexture->Release();
                 ctx->duplication->ReleaseFrame();
                 g_forceReinit = true;
@@ -352,11 +391,14 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
         frameTexture->Release();
 
         if (FAILED(hr) || !ctx->captureSRV) {
+            FaldLayerMissedFrame(ctx);
             ctx->duplication->ReleaseFrame();
             return;
         }
     }
-    // Any rendered frame satisfies a pending re-process request.
+    // Any rendered frame satisfies a pending re-process request. (A frame rendered FOR one — a cursor-only frame while a
+    // setting changed — is no frame difference for the FALD layer: redrawFrame.)
+    const bool redrawFrame = ctx->redrawRequested.load();
     ctx->redrawRequested.store(false);
 
     // Check if atomic toggles changed → mark constant buffer dirty
@@ -678,7 +720,8 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
     if (settleOnly) {
         // the intermediate still holds the last main-pass output: only the FALD passes run (they bind their own targets);
         // its key says so — the same frame again, the change-driven path's cheapest case (fald.h FaldRunPasses)
-        FaldRunPasses(ctx, finalTarget, false, ctx->faldLastFrameKey);
+        FaldRunPasses(ctx, finalTarget, false, ctx->faldLastFrameKey, nullptr, -1, nullptr, 0,
+                      ctx->fald ? ctx->fald->lastPassKey : 0ull);   // (the same intermediate: the same pass made it)
     } else {
     float clearColor[4] = { 0, 0, 0, 0 };
     g_context->ClearRenderTargetView(renderTarget, clearColor);
@@ -729,8 +772,24 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
             if (frameKey == 0) frameKey = 1;
         }
         ctx->faldLastFrameKey = frameKey;
-        FaldRunPasses(ctx, finalTarget, newContent, frameKey, nullptr, -1, dynamicPeak ? ctx->peakArgsBuf : nullptr,
-                      PEAK_ARGS_MOVED_OFFSET);   // leaves finalTarget bound, PS SRVs cleared
+        // The regions that changed since the previous frame (Desktop Duplication's move + dirty rects; fald.h rects): the
+        // change-driven path's input. Only for a captured frame whose main pass is the same function as the previous
+        // run's (passKey: its constant buffer, cube and dynamic peak on / off; a re-process, a frame rendered for a
+        // setting change or the live edit preview make it unknown = 0, the full path). The layer's pixel pass still draws
+        // the whole target (this swap chain gets a whole frame per present).
+        unsigned long long passKey = 0;
+        static thread_local std::vector<FaldChangeRect> faldRects;
+        int faldNumRects = -1;
+        if (frameKey != 0 && !reprocess && !redrawFrame && !ctx->mhcPreviewOn) {
+            passKey = 1469598103934665603ull;
+            const uintptr_t lut = (uintptr_t)activeLUT;
+            for (unsigned long long v : { ctx->mainCbHash, (unsigned long long)lut, dynamicPeak ? 1ull : 0ull })
+                for (int i = 0; i < 8; i++) { passKey ^= (v >> (8 * i)) & 0xFFu; passKey *= 1099511628211ull; }
+            if (passKey == 0 || passKey == FALD_PASS_KEY_TRUSTED) passKey = 1;
+            faldNumRects = CollectFaldChangeRects(ctx, frameInfo, faldRects);
+        }
+        FaldRunPasses(ctx, finalTarget, newContent, frameKey, faldNumRects >= 0 ? faldRects.data() : nullptr, faldNumRects,
+                      dynamicPeak ? ctx->peakArgsBuf : nullptr, PEAK_ARGS_MOVED_OFFSET, passKey);   // leaves finalTarget bound, PS SRVs cleared
     }
     }   // !settleOnly
 

@@ -22,20 +22,24 @@ static const uint32_t FALD_MAGIC = 0x464C4431u;   // 'FLD1' (32-word header)
 static const uint32_t FALD_MAGIC2 = 0x464C4432u;  // 'FLD2' (40-word header: + pedestal colour, DLC export.py)
 static const uint32_t FALD_MAGIC3 = 0x464C4433u;  // 'FLD3' (48-word header: + signal transfer words 40/41; SDR/ACM fits)
 static const uint32_t FALD_MAGIC4 = 0x464C4434u;  // 'FLD4' (104-word header: + black-frame LED boost block, words 48-103)
+// FALD_MAGIC5 'FLD5' (fald_panel.h): the FLD4 header + the zone statistic, words 42-46 (47 reserved, zero)
+static const size_t FALD_STAT_WORD_KIND = 42;     // FLD5 word 42: statKind; 43-46: ctxM0, ctxGLit, ctxFloor, ctxEps
 static const size_t FALD_BOOST_WORD_COUNT = 48;   // FLD4 word 48: step count; 49-52: activation rule; 53: zone rule kind
 static const size_t FALD_BOOST_WORD_RULE = 53;
 static const size_t FALD_BOOST_WORD_LUT = 56;     // FLD4 words 56..103: 24 x (zone fraction lo, boost)
 
 static size_t FaldHeaderBytes(uint32_t magic) {
     if (magic == FALD_MAGIC4) return 104 * 4;
+    if (magic == FALD_MAGIC5) return 104 * 4;                     // the FLD4 layout + the zone statistic words
     if (magic == FALD_MAGIC3) return 48 * 4;
     if (magic == FALD_MAGIC2) return 40 * 4;
     return 32 * 4;
 }
 static bool FaldMagicKnown(uint32_t magic) {
-    return magic == FALD_MAGIC || magic == FALD_MAGIC2 || magic == FALD_MAGIC3 || magic == FALD_MAGIC4;
+    return magic == FALD_MAGIC || magic == FALD_MAGIC2 || magic == FALD_MAGIC3 || magic == FALD_MAGIC4 || magic == FALD_MAGIC5;
 }
-static bool FaldMagicLong(uint32_t magic) { return magic == FALD_MAGIC3 || magic == FALD_MAGIC4; }
+static bool FaldMagicLong(uint32_t magic) { return magic == FALD_MAGIC3 || magic == FALD_MAGIC4 || magic == FALD_MAGIC5; }
+static bool FaldMagicHasBoost(uint32_t magic) { return magic == FALD_MAGIC4 || magic == FALD_MAGIC5; }
 
 bool LoadFaldPanelParams(const std::wstring& path, FaldPanelParams& out, std::string& err) {
     out = FaldPanelParams{};   // Build loads into long-lived resources: an earlier FLD3 must not leave transfer=gamma behind
@@ -65,12 +69,12 @@ bool ParseFaldPanelParams(const void* data, size_t bytes, FaldPanelParams& out, 
     if (!data || bytes < 128) { err = "params file too short"; return false; }
     // The image may sit at any alignment (a delivery block's payload, a file buffer): the header words are copied out
     // once into an aligned array, the tables with memcpy below. Bit for bit what reading the words in place gives.
-    const size_t headerWordsMax = 104;   // FLD4, the longest header
+    const size_t headerWordsMax = 104;   // FLD4 / FLD5, the longest header
     uint32_t hw[headerWordsMax] = {};
     std::memcpy(hw, data, (bytes < sizeof(hw) ? bytes : sizeof(hw)));
     const uint32_t* u = hw;
     const float* fl = reinterpret_cast<const float*>(hw);
-    if (!FaldMagicKnown(u[0])) { err = "bad magic (expected FLD1, FLD2, FLD3 or FLD4)"; return false; }
+    if (!FaldMagicKnown(u[0])) { err = "bad magic (expected FLD1, FLD2, FLD3, FLD4 or FLD5)"; return false; }
     const size_t headerBytes = FaldHeaderBytes(u[0]);
     if (bytes < headerBytes) { err = "params file too short"; return false; }
     out.cols = u[1]; out.rows = u[2]; out.sub = u[3]; out.cellW = u[4]; out.cellH = u[5];
@@ -101,11 +105,14 @@ bool ParseFaldPanelParams(const void* data, size_t bytes, FaldPanelParams& out, 
             out.chromaGain = fl[36];
             if (!(out.chromaGain > 0.0f && out.chromaGain <= 100.0f)) { err = "implausible pedestal chroma gain"; return false; }
             if (u[37] == 0 && u[38] == 0) { out.chromaLo = 0.0f; out.chromaHi = 0.0f; }   // no fade on the colour part
-            else if (fl[38] > fl[37] && fl[37] >= 0.0f) { out.chromaLo = fl[37]; out.chromaHi = fl[38]; }
+            else if (std::isfinite(fl[37]) && std::isfinite(fl[38]) && fl[38] > fl[37] && fl[37] >= 0.0f) {
+                out.chromaLo = fl[37]; out.chromaHi = fl[38];                               // (an infinite hi = no fade: refused)
+            }
             else { err = "implausible pedestal chroma fade words"; return false; }
         }
         float lum = out.w[0] * out.pedRGB[0] + out.w[1] * out.pedRGB[1] + out.w[2] * out.pedRGB[2];
-        if (!(out.pedRGB[0] >= 0.0f && out.pedRGB[1] >= 0.0f && out.pedRGB[2] >= 0.0f) ||
+        if (!std::isfinite(out.pedRGB[0]) || !std::isfinite(out.pedRGB[1]) || !std::isfinite(out.pedRGB[2]) ||
+            !(out.pedRGB[0] >= 0.0f && out.pedRGB[1] >= 0.0f && out.pedRGB[2] >= 0.0f) ||
             !(out.pedRGB[0] <= 8.0f && out.pedRGB[1] <= 8.0f && out.pedRGB[2] <= 8.0f) ||
             !(lum > 0.9f && lum < 1.1f) || out.pedModeFile > 1) {
             err = "implausible pedestal colour words"; return false;
@@ -123,7 +130,19 @@ bool ParseFaldPanelParams(const void* data, size_t bytes, FaldPanelParams& out, 
             err = "unknown transfer word (expected 0 = PQ or 1 = gamma)"; return false;
         }
     }
-    if (u[0] == FALD_MAGIC4) {                                                              // words 48-103: black-frame LED boost
+    if (u[0] == FALD_MAGIC5) {                                                              // words 42-46: the zone statistic (P10)
+        // FLD5 exists only for it: word 42 must say ctxpow; eps >= 1e-4 (a denormal would flush to zero on the GPU -> ln 0
+        // while the twin kept it); word 47 reserved zero. DLC panelfile.read_panel_file, check for check.
+        const uint32_t kind = u[FALD_STAT_WORD_KIND];
+        if (kind != FALD_STAT_CTXPOW) { err = "unknown zone statistic word (FLD5 expects 1 = ctxpow)"; return false; }
+        const float m0 = fl[43], g = fl[44], flr = fl[45], eps = fl[46];
+        if (!(m0 > 0.0f && std::isfinite(m0)) || !(g >= 0.0f && g <= 1.0f) || !(flr >= 0.0f && flr <= 1.0f) ||
+            !(eps >= 1e-4f && eps <= 10.0f) || u[47] != 0) {
+            err = "implausible context-statistic words"; return false;
+        }
+        out.statKind = kind; out.ctxM0 = m0; out.ctxGLit = g; out.ctxFloor = flr; out.ctxEps = eps;
+    }
+    if (FaldMagicHasBoost(u[0])) {                                                          // words 48-103: black-frame LED boost
         const uint32_t n = u[FALD_BOOST_WORD_COUNT];
         if (n > FALD_BOOST_MAX_STEPS) { err = "implausible boost step count"; return false; }
         if (n > 0) {                                                                        // 0 = no boost (the block is ignored)
@@ -224,7 +243,7 @@ bool FaldPanelFileHasBoost(const std::wstring& path) {
     if (!f) return false;
     uint32_t head[FALD_BOOST_WORD_COUNT + 1] = {};
     f.read(reinterpret_cast<char*>(head), sizeof(head));
-    if (f.gcount() != (std::streamsize)sizeof(head) || head[0] != FALD_MAGIC4) return false;
+    if (f.gcount() != (std::streamsize)sizeof(head) || !FaldMagicHasBoost(head[0])) return false;
     return head[FALD_BOOST_WORD_COUNT] >= 1 && head[FALD_BOOST_WORD_COUNT] <= FALD_BOOST_MAX_STEPS;
 }
 

@@ -48,6 +48,13 @@ TEST_CASE("FALD core: the core's kernels and the layer's passes compile with the
     CHECK(FaldCoreModeKnown(FALD_CORE_MODE_C)); CHECK(FaldCoreModeKnown(FALD_CORE_MODE_KC5));
     for (uint32_t m : { 1u, 2u, 3u, 5u, 15u }) { CHECK_FALSE(FaldCoreModeKnown(m)); CHECK(FaldCore2FlagsOfMode(m) == 0u); }
     CHECK(std::string(FaldCoreModeName(FALD_CORE_MODE_KC5)) == "KC5");
+    // KC6 (KC5 + the dark cap) is RESERVED: its number and bit exist, the shader does not carry it, so it runs as C and
+    // KC5's word keeps no trace of the new bit (DLC dlc/fald/core2emu.py holds the reference)
+    CHECK(FALD_CORE_MODE_KC6 == 5u);
+    CHECK(FALD_CORE2_KC6 == (FALD_CORE2_KC5 | FALD_CORE2_DARK_CAP)); CHECK(FALD_CORE2_KC6 == 457u);
+    CHECK((FALD_CORE2_KC5 & FALD_CORE2_DARK_CAP) == 0u);
+    CHECK_FALSE(FaldCoreModeKnown(FALD_CORE_MODE_KC6)); CHECK(FaldCore2FlagsOfMode(FALD_CORE_MODE_KC6) == 0u);
+    CHECK(std::string(FaldCoreModeName(FALD_CORE_MODE_KC6)) == "?");
     FaldSettings d;
     CHECK(d.coreMode == FALD_CORE_MODE_KC5);
     ic->Release(); dev->Release();

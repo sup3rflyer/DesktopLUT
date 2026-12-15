@@ -140,6 +140,8 @@ extern std::atomic<bool> g_hotkeyAnalysisEnabled; // Enable Win+Shift+X hotkey
 extern std::atomic<char> g_hotkeyGammaKey;        // Key for gamma toggle (default 'G')
 extern std::atomic<char> g_hotkeyHdrKey;          // Key for HDR toggle (default 'Z')
 extern std::atomic<char> g_hotkeyAnalysisKey;     // Key for analysis toggle (default 'X')
+extern std::atomic<bool> g_hotkeyFaldEnabled;     // Enable Win+Shift+F hotkey (default OFF: an opt-in for FALD users)
+extern std::atomic<char> g_hotkeyFaldKey;         // Key for the FALD A/B toggle (default 'F')
 extern std::atomic<bool> g_startMinimized;        // Start minimized to tray
 extern std::wstring g_dlcFolder;                  // [UI] DlcFolder: where DLC keeps its runs; empty = auto-detect (GUI thread)
 extern std::wstring g_dlcFolderLast;              // [UI] DlcFolderLast: the folder auto-detect last found DLC in (GUI thread)

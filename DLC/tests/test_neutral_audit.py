@@ -465,19 +465,23 @@ def test_audit_with_a_dead_pipe_is_a_note_and_an_unconfirmable_association():
     assert len(v) == 1 and "cannot confirm the identity MHC association" in v[0]
 
 
-def test_audit_flags_the_fald_layer_and_records_the_render_path():
+def test_audit_flags_the_fald_layer_and_records_the_render_path(tmp_path: Path):
     """2026-09-13: the FALD compensation layer is context-dependent (a patch read through it depends
     on the surround), so it is a layer the readiness stage must refuse after enter-neutral — and the
     audit says which path (hook / overlay awake) the meter is looking through."""
+    import struct
     ctrl = CalibrationController.mock()
     _associate(ctrl, 0, "HDR")
+    panel = tmp_path / "hdr_panel.bin"
+    panel.write_bytes(struct.pack("<I", 0x464C4431) + bytes(31 * 4))
+    ctrl.call("runtime.set_fald_params", {"monitor": 0, "mode": "HDR", "params_path": str(panel)})
     ctrl.set_layers(0, "HDR", fald=True)
     audit = na.neutral_state_audit(ctrl, 0, "HDR")
     assert audit["gui_layers_source"] == "pipe"
     assert audit["gui_layers_enabled"] == ["FALD compensation layer"]
     assert audit["pipe_layers"]["fald"] is True
     assert audit["hook"] == {"active": True, "needs_check": False}
-    # a FALD flag without a panel file (and not on the monitor's live mode) cannot run: the overlay stays asleep
+    # HDR FALD on a monitor currently live in SDR cannot run: the overlay stays asleep
     assert audit["overlay"] == {"awake": False, "dwm_hook_mode": False}
     assert na.neutral_violations(audit, require_session=False) == \
         ["FALD compensation layer is still ON for 0:HDR in DesktopLUT.ini after enter-neutral"]

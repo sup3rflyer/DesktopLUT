@@ -1,5 +1,6 @@
-"""Temporal drive state of the FALD layer — the reference for the shader's per-cell LED-law filter
-(``src/fald_shader.h`` pass 1b ``g_faldTemporalSource``, ``src/fald.cpp`` ``RunTemporal``; work guide H5 / item 4a).
+"""Temporal drive state of the FALD layer — the offline reference of the first-order LED-law filter (temporal modes
+1 / 2) the shader carried until 2026-11-12 (work guide H5 / item 4a). The running per-cell LED law is the panel clock,
+mode 3: ``shared/fald_temporal.h`` (both hosts) and :mod:`dlc.fald.paneltime`.
 
 STATUS 2026-09-20 — LEGACY MODES; THE TEXT BELOW IS THE 2026-09-15/17 DESIGN RECORD, NOT THE PANEL'S LAW.
 The PA32UCXR's LED time law was MEASURED on 2026-09-19/20 (phone camera, 120-fps Pro Video LOG, black-card control;
@@ -15,8 +16,10 @@ the lag with the OPPOSITE sign (here B_est leads B_true; on the panel B_est is o
 is temporal mode 3 "panel clock": :mod:`dlc.fald.paneltime` (``MODE_PANEL`` = 3 — NOT in ``MODE_NAMES`` below, which
 lists this module's modes only), C++ ``FALD_TEMPORAL_PANEL``. The tick parity is locked to the actually presented
 frame index and re-rolls on display mode sets; the software does not know it today (paneltime's ``parity`` −1).
-Modes 1 / 2 stay in the shader (default off) as the owner's A/B controls and are pinned by the tests; statements
-below that the measurement overtook are tagged [SUPERSEDED].
+Modes 1 / 2 were REMOVED from the shader and the hosts on 2026-11-12 (``shared/fald_temporal.h``: only 0 = off and
+3 = panel clock run; ``FaldTemporalModeOf`` maps a stored 1 / 2 to off). This module keeps them as the offline record
+of the rejected hypotheses (its own tests pin them); nothing in DesktopLUT runs them. Statements below that the
+measurement overtook are tagged [SUPERSEDED].
 
 The stateless layer recomputes every cell's drive from the frame it is given and switches the whole
 correction in the frame a cell's statistic crosses its threshold: a bright edge panning into a cell

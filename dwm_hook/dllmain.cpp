@@ -795,6 +795,14 @@ static void UpdateLocalTonemapFromShared() {
 	                       localEx.tail.layoutVersion == DWM_HOOK_TAIL_LAYOUT_VERSION &&
 	                       localEx.tail.tuningBytes == sizeof(DwmHookFaldTuning);
 
+	// A host-triggered FALD dump is only RECORDED under the lock below; it is armed by this object's destructor, which runs
+	// after unlockState's (declared after it), on every return path: nothing of the dump (its lock, any I/O, a log line)
+	// ever happens while g_hookStateLock is held exclusively.
+	struct DeferredFaldDumpArm {
+		bool armed = false;
+		int left = 0, top = 0;
+		~DeferredFaldDumpArm() { if (armed) FaldArmHookDump(left, top); }
+	} deferredDump;
 	AcquireSRWLockExclusive(&g_hookStateLock);
 	struct UnlockHookState { ~UnlockHookState() { ReleaseSRWLockExclusive(&g_hookStateLock); } } unlockState;
 	if (v1 == g_localConfigVersion) return;
@@ -977,7 +985,9 @@ static void UpdateLocalTonemapFromShared() {
 		if (dumpGen != 0 && dumpGen != s_lastFaldDumpGen) {
 			s_lastFaldDumpGen = dumpGen;
 			if (dumpIdx < numMons) {
-				FaldArmHookDump(local.monitors[dumpIdx].left, local.monitors[dumpIdx].top);
+				deferredDump.armed = true;   // armed after the lock is released (DeferredFaldDumpArm above)
+				deferredDump.left = local.monitors[dumpIdx].left;
+				deferredDump.top = local.monitors[dumpIdx].top;
 			}
 		}
 	}

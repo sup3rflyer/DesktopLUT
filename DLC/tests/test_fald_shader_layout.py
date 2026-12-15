@@ -116,12 +116,14 @@ def test_both_paths_dispatch_the_conv_grid_the_shader_expects(path):
     assert f"Dispatch(FaldConvGroupsX(p.cols, p.rows), FaldConvGroups(p.sub, FaldConvSoOf({v}->convVariant)), 1);" in body
     assert body.count("Dispatch(") == 1
     assert "CSSetShaderResources(36, 2, k4);" in body                           # the float4 views the pass declares at t36 / t37
-    # the variant chosen at build (the measured policy, or the test override) and its tables aliased: every variant's tables
-    # are resident for the auto-tune (shared/fald_conv_tune.h), which switches by the same call
-    assert f"SelectConvVariant({v}, FaldConvVariant(p.cols, p.rows, p.sub));" in c
+    # the variant chosen at build (the measured policy / host hint / cache, or the test override) and its tables
+    # built on demand (EnsureConvVariantBuffers) and aliased by SelectConvVariant
+    assert f"FaldConvVariant(p.cols, p.rows, p.sub)" in c and f"SelectConvVariant({v}, " in c
     assert f"{v}->kTrueBuf = {v}->kTrueBufV[v]; {v}->kTrueSRV = {v}->kTrueSRVV[v]; {v}->kTrue4SRV = {v}->kTrue4SRVV[v];" in c
-    assert "FaldConvTableLayout(p.kTrue, p.sub, 2 * p.reachTrueC + 1, 2 * p.reachTrueR + 1, S)" in c
-    assert "FaldConvTableLayout(p.kEst, p.sub, 2 * p.reachEstC + 1, 2 * p.reachEstR + 1, S)" in c
+    d3d_h = (_ROOT / "shared" / "fald_d3d.h").read_text(encoding="utf-8")
+    assert "FaldMakeConvVariantTables(" in c
+    assert "FaldConvTableLayout(p.kTrue, p.sub, 2 * p.reachTrueC + 1, 2 * p.reachTrueR + 1, S)" in d3d_h
+    assert "FaldConvTableLayout(p.kEst, p.sub, 2 * p.reachEstC + 1, 2 * p.reachEstR + 1, S)" in d3d_h
 
 
 def test_boost_is_a_persistent_count_finished_by_the_decide_pass():
@@ -145,7 +147,8 @@ def test_boost_is_a_persistent_count_finished_by_the_decide_pass():
         c = path.read_text(encoding="utf-8")
         assert "RunBoost(" not in c and "g_faldBoostSource" not in c
         assert f"{v}->boostCountUAV, nullptr," in c                                     # u3 of the sweep (u4 unused there)
-        assert f"MakeCounterBuffer(2, &{v}->boostCountBuf, &{v}->boostCountUAV)" in c   # zeroed at creation
+        dev = "g_device" if v == "r" else "g_dev"
+        assert f"FaldMakeCounterBuffer({dev}, 2, &{v}->boostCountBuf, &{v}->boostCountUAV)" in c   # zeroed at creation
         assert c.count("ClearUnorderedAccessViewFloat(" + v + "->activeUAV[") == 2         # the flag maps start zero
         assert f"RunDecide({v}, 0, partial);" in c and f"RunDecide({v}, 1, partial);" in c   # (the run's path sets the CB's runMode bit)
         assert c.index(f"RunStat({v}, 1);") < c.index(f"RunDecide({v}, 1, partial);") < c.index(f"RunConv({v}, mapSrv(trun.trueMap, 1")
@@ -223,7 +226,7 @@ def test_both_paths_dispatch_the_slices_and_run_the_combine(path, v):
             assert sid in c, f"{sid} is not created from the shipped bytecode"
         else:
             assert re.search(r"case " + sid + r":[^\n]*&" + hook_var + r"\)", c), f"{combine} not created from {sid}'s bytecode"
-    assert f"SafeRelease({v}->zonePartUAV); SafeRelease({v}->zonePartBuf);" in c
+    assert f"FaldSafeRelease({v}->zonePartUAV); FaldSafeRelease({v}->zonePartBuf);" in c
     assert f"if ({v}->zoneSlices > FALD_ZONE_SLICES_MAX)" in c                            # a slice grid D3D11 cannot dispatch
     assert "static const unsigned int FALD_ZONE_SLICES_MAX = 65535u;" in _SHADER.read_text(encoding="utf-8")
 

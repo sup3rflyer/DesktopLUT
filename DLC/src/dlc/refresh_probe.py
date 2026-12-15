@@ -1373,7 +1373,16 @@ def restore_run(run_dir: Path, *, api: Any, controller: Any) -> dict[str, Any]:
                 controller.set_layers(int(pre["monitor"]), str(pre["mode"]), **vl)
                 out["viewing_layers"] = {"want": vl, "ok": True}
             except Exception as exc:  # noqa: BLE001
-                out["viewing_layers"] = {"want": vl, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                other = {k: v for k, v in vl.items() if k != "fald"}
+                if vl.get("fald") and other and "fald" in str(exc).lower():
+                    try:
+                        controller.set_layers(int(pre["monitor"]), str(pre["mode"]), **other)
+                        out["viewing_layers"] = {"want": vl, "restored": sorted(other), "ok": False,
+                                                 "fald_not_restored": f"{type(exc).__name__}: {exc}"}
+                    except Exception:  # noqa: BLE001
+                        out["viewing_layers"] = {"want": vl, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                else:
+                    out["viewing_layers"] = {"want": vl, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
     out["ok"] = all((v or {}).get("ok", True) and not (v or {}).get("others_changed") for v in out.values()
                     if isinstance(v, dict))
     return out

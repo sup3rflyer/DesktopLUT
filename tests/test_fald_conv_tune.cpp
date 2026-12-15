@@ -37,7 +37,7 @@ TEST_CASE("FALD conv tune: the schedule is round-robin, the decision the fastest
         for (unsigned int v = 0; v < 4; v++) t.OnSample(v, us[v] + (k == 2 ? 1000.0 : 0.0));   // one spike each: the median ignores it
     CHECK(t.Decide());
     CHECK(t.GetState() == FaldConvTuner::State::Tuned);
-    CHECK(t.Variant() == 2u);
+    CHECK(t.Variant() == 2u);                                   // 90 < 95 x 0.95 = 90.25: past the switch margin
     CHECK(t.Medians()[0] == doctest::Approx(120.0));
     CHECK(t.Medians()[2] == doctest::Approx(90.0));
     CHECK(t.Decide());                                          // stays decided
@@ -59,6 +59,26 @@ TEST_CASE("FALD conv tune: the schedule is round-robin, the decision the fastest
     CHECK(c.Medians()[3] == doctest::Approx(4.0));
     CHECK_FALSE(c.Active());
     CHECK(std::string(FaldConvTuner::StateName(FaldConvTuner::State::Tuning)) == "tuning");
+}
+
+TEST_CASE("FALD conv tune: the policy's variant stays unless another is faster by more than the 5 % switch margin") {
+    CHECK(FALD_CONV_TUNE_SWITCH_MARGIN == doctest::Approx(0.05));
+    auto decide = [](unsigned int policy, const double (&us)[4]) {
+        FaldConvTuner t;
+        t.Start(policy);
+        for (unsigned int k = 0; k < FALD_CONV_TUNE_WARMUP + FALD_CONV_TUNE_SAMPLES; k++)
+            for (unsigned int v = 0; v < 4; v++) t.OnSample(v, us[v] + (k == 0 ? 500.0 : 0.0));   // (a slow warm-up each)
+        REQUIRE(t.Decide());
+        CHECK(t.GetState() == FaldConvTuner::State::Tuned);
+        return t.Variant();
+    };
+    CHECK(decide(1, { 110.0, 100.0, 96.0, 130.0 }) == 1u);     // 4 % faster: inside the jitter, the policy's stays
+    CHECK(decide(1, { 110.0, 100.0, 95.5, 130.0 }) == 1u);     // 4.5 %: still inside
+    CHECK(decide(1, { 110.0, 100.0, 94.0, 130.0 }) == 2u);     // 6 % faster: switches
+    CHECK(decide(1, { 96.5, 100.0, 96.0, 130.0 }) == 1u);      // two inside the margin: still the policy's
+    CHECK(decide(0, { 100.0, 50.0, 49.0, 130.0 }) == 2u);      // far past it: the fastest median, not the first past it
+    CHECK(decide(3, { 100.0, 100.0, 100.0, 100.0 }) == 3u);    // all equal: the policy's (not the lowest index)
+    CHECK(decide(2, { 80.0, 100.0, 100.0, 130.0 }) == 0u);     // the policy's slowest-but-one: the fastest wins
 }
 
 TEST_CASE("FALD conv tune: the cache file round-trips, replaces a key's line, keeps at most 64 lines") {

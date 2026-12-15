@@ -165,7 +165,7 @@ def test_refresh_grid_locks_to_the_runs_when_the_real_period_is_off_nominal():
     g = RefreshGrid(T)
     assert g.step(100.0) == (True, 0) and g.step(105.0) == (True, 0)                  # still inside the seeding refresh
     assert g.step(117.0) == (False, 1) and g.step(124.0) == (False, 0) and g.step(166.0) == (False, 3)
-    assert g.step(166.0 + 5000.0) == (False, 300) and g.runs == 0                     # a long pause: a large k, no reset
+    assert g.step(166.0 + 5000.0) == (False, 300) and g.runs == 0 and g.gain == 1.0    # a long pause: gain 1 re-acquisition, no reset
     assert g.step(5166.0 + T - 5.0)[1] == 1 and g.step(5166.0 + T - 10.0) == (False, 0)   # a little backwards: k = 0
     assert g.step(0.0) == (True, 0) and g.n == 0                                      # far backwards: start over
 

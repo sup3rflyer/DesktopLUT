@@ -40,9 +40,9 @@ struct FaldResources;
 // half) that is interpolated per pixel; per pixel ONE hue-preserving scale, only in zones that hold a speck, the zone
 // fields bilinear between zone centres. The balanced frame is what the rest of the layer sees (statistic rounds, boost
 // flags, Correct, output). Off = no resources, no dispatches, the shaders' results bit-identical. Limits of the two reaches:
-constexpr unsigned int FALD_STAR_EVEN_REACH_MAX = 12;
-constexpr unsigned int FALD_STAR_REACH_MAX = 4;
-// Clamp every field to its documented range (NaN -> the default; area / neighbour pairs kept ordered lo <= hi).
+// FALD_STAR_EVEN_REACH_MAX (12) and FALD_STAR_REACH_MAX (4), in shared/fald_panel.h beside the one clamp both paths run.
+// Clamp every field to its documented range (NaN -> the default; area / neighbour pairs kept ordered lo <= hi):
+// shared/fald_panel.h FaldSanitizeStarfieldFields, the same clamp the hook applies to the tuning tail.
 void FaldStarfieldClamp(FaldStarfieldSettings& s);
 
 // Temporal drive state ("LED lag"): constants, the time law, the panel clock, the settle hold and the per-run
@@ -69,6 +69,11 @@ struct FaldResources : FaldTemporalState {   // the temporal bookkeeping fields:
                                              // the mode or reloadSeq changes — no periodic re-read, no awake overlay
     bool valid = false;
     std::string lastError;
+    // Why the layer does not run (dwm_hook_config.h DwmHookFaldRefusal: NO_FILE, BAD_FILE, LATTICE, BUILD_FAILED; NONE once
+    // built), published in the core status word like the hook's (FaldCoreGovPublish, DwmHookFaldCoreExtra bits 24-27);
+    // publishedRefusal = what was published last (0xFFFFFFFF = nothing yet): published on a change only.
+    uint32_t refusal = 0;
+    uint32_t publishedRefusal = 0xFFFFFFFFu;
     // full-resolution intermediate: the main shader renders here, the FALD pixel pass reads it
     ID3D11Texture2D* inter = nullptr;
     ID3D11RenderTargetView* interRTV = nullptr;
@@ -192,6 +197,18 @@ struct FaldResources : FaldTemporalState {   // the temporal bookkeeping fields:
     FaldCoreTiming coreTiming;
     uint32_t coreGovPublishedGen = 0xFFFFFFFFu;
     ID3D11Buffer* cb = nullptr;
+    // The CB's contents as last written (FillCB skips a Map that would write the same 80 words; invalid after a build,
+    // a release, a failed Map).
+    uint32_t cbShadow[FALD_CB_BYTES / 4u] = {};
+    bool cbShadowValid = false;
+    // The conv variants whose tables could not be made on demand (bit v; not retried for this build), and the auto-tune's
+    // scratch likewise (EnsureConvVariantBuffers / EnsureConvTuneScratch: only the variant in use is built with the panel
+    // tables; the others and the scratch exist only while the tuner times them).
+    uint32_t convVariantFailed = 0;
+    bool tuneScratchFailed = false;
+    // The caller's identity of what made the intermediate at the previous run (FaldRunPasses passKey; 0 = unknown): the
+    // Desktop Duplication rects are a frame difference only between two runs whose main pass is the same function.
+    unsigned long long lastPassKey = 0;
     uint32_t debugMode = 0;
     uint32_t pedMode = 0;                    // FaldSettings::pedMode at the last FaldRunPasses (GUI toggle)
     unsigned long long framesRun = 0;
@@ -200,8 +217,10 @@ struct FaldResources : FaldTemporalState {   // the temporal bookkeeping fields:
 };
 
 // Diagnostic trace (appends "<ms> [tid] msg" to fald_trace.log next to the exe; thread-safe, cheap; the
-// file rolls over to fald_trace.old.log at 1 MB).
+// file rolls over to fald_trace.old.log at 1 MB). Off unless DLUT_FALD_TRACE=1 is in the environment (read once per
+// process): a normal run never opens the file. g_faldTraceOverride: -1 = the environment, 0 = off, 1 = on (tests only).
 void FaldTrace(const char* msg);
+extern int g_faldTraceOverride;
 
 // Process-global shaders (compiled in InitD3D via InitFaldShaders; released in ReleaseFaldShaders).
 bool InitFaldShaders();
@@ -247,12 +266,27 @@ bool FaldLayerRefused(const MonitorContext* ctx, const FaldSettings& settings);
 // shared/peak_detect.h, the smoothing pass's draw arguments + PEAK_ARGS_MOVED_OFFSET) and 0 when it is the same function
 // as at the previous run; null = the caller knows the pass is the same function whenever the key is equal (static). On a
 // partial run the layer copies it into its change flags (GPU to GPU) and a decide pass orders full sweeps when set.
+// passKey: the identity of the MAIN pass that made the intermediate (its constant buffer, cube, dynamic peak on / off — not
+// the image): the rects are a difference between the previous run's intermediate and this one only when both were made by
+// the same pass, so they count only when passKey equals the previous run's (0 = unknown: never; FALD_PASS_KEY_TRUSTED, the
+// default = the caller vouches for the rects as before). Every run records its passKey for the next one.
 #define FALD_RUN_HAS_FRAME_KEY 1
 #define FALD_RUN_HAS_RECTS 1
 #define FALD_RUN_HAS_FRAME_CHANGED 1
+#define FALD_RUN_HAS_PASS_KEY 1
+static const unsigned long long FALD_PASS_KEY_TRUSTED = ~0ull;
 void FaldRunPasses(MonitorContext* ctx, ID3D11RenderTargetView* finalRT, bool newContent = true, unsigned long long frameKey = 0,
                    const FaldChangeRect* rects = nullptr, int numRects = -1, ID3D11Buffer* frameChanged = nullptr,
-                   unsigned int frameChangedOffset = 0);
+                   unsigned int frameChangedOffset = 0, unsigned long long passKey = FALD_PASS_KEY_TRUSTED);
+// A captured frame went by without a layer run (render.cpp's early returns after AcquireNextFrame): its Desktop
+// Duplication rects never reached the layer, so the next run's rects do not cover everything that changed since the run
+// before — that run must not take the change-driven path. Touches nothing else (the LED-lag state, the fields stand).
+void FaldLayerMissedFrame(MonitorContext* ctx);
+// The overlay's conv auto-tune cache file (next to the INI; the test seam's path when set; empty = none): the host reads
+// it for the DWM hook's conv hint (src/dwm_inject.cpp), the hook itself never touches a file.
+std::string FaldConvTuneCacheFile();
+// Moves each time this process stored a record there (any thread): the host re-reads the file only when it moved.
+uint32_t FaldConvTuneCacheGeneration();
 // True while the temporal drive state still owes settle frames after the last content change (render thread).
 // The render loop then re-runs ONLY the FALD passes on the layer's own intermediate (the main pass output of the
 // last frame) and presents — no Desktop Duplication read (the released frame texture is not a valid source; HW

@@ -52,6 +52,22 @@ Result SetFaldEnabled(int mon, bool hdr, bool on);
 Result SetFaldPanelFile(int mon, bool hdr, const std::wstring& path, bool reload);
 // Takes a mode's panel file away and switches its layer off (the stage goes; the shared rows keep their values).
 Result ClearFaldPanelFile(int mon, bool hdr);
+// KEEP COPY: copies the mode's configured panel file into <DesktopLUT.exe's folder>\fald_panels\ (made when missing,
+// next to DesktopLUT.ini: the portable layout), checks the copy as BROWSE does (FaldPanelFileRefusal for this display
+// and mode), then points the mode at the copy (SetFaldPanelFile). A file of the same name already there is reused
+// only when its bytes are the same; otherwise the copy gets a free name ("name (2).bin"): another display's copy is
+// never overwritten. Refused while a calibration or live edit runs, and for a file already in that folder.
+Result CopyFaldPanelFileLocal(int mon, bool hdr);
+// The folder KEEP COPY uses: <DesktopLUT.exe's folder>\fald_panels (no trailing backslash; nothing is created).
+std::wstring FaldPanelsFolder();
+// Whether `path` lies inside FaldPanelsFolder() (string test only, no disk access: safe per frame).
+bool IsFaldPanelFileLocal(const std::wstring& path);
+// Pure (tested): whether `path` lies inside `folder` (case-insensitive; '/' = '\\'; "." / ".." resolved; a sibling
+// folder that merely starts with the same name is outside).
+bool IsPathInFolder(const std::wstring& path, const std::wstring& folder);
+// Pure (tested): the file name KEEP COPY gives the copy of `sourcePath`: its own name with characters Windows refuses
+// in a file name replaced by '_', "fald_panel.bin" when nothing usable is left.
+std::wstring FaldPanelLocalFileName(const std::wstring& sourcePath);
 // Applies `edit` to both modes' FALD settings under the lock (the shared rows: view, pedestal, LED lag,
 // starfield). `edit` returns true when it changed something; only then is the change pushed and saved.
 Result EditFaldShared(int mon, const std::function<bool(FaldSettings&)>& edit);
@@ -127,7 +143,7 @@ Result SetDisplayLabel(int slot, int liveIndex, const std::wstring& label);
 Result ForgetParkedDisplay(int slot, const std::wstring& displayName = {}, bool cleanupColorProfiles = true);
 
 // ---- Settings ------------------------------------------------------------------------------------
-void SetHotkeyEnabled(int hotkeyId, bool on);      // HOTKEY_GAMMA / HOTKEY_HDR_TOGGLE / HOTKEY_ANALYSIS
+void SetHotkeyEnabled(int hotkeyId, bool on);      // HOTKEY_GAMMA / HOTKEY_HDR_TOGGLE / HOTKEY_ANALYSIS / HOTKEY_FALD_TOGGLE
 
 // ---- Global hotkeys (the hub window's, GUI thread) ----------------------------------------------------
 // Registered once at startup and kept until exit, each while its Settings switch is on: they work whether or not the
@@ -137,6 +153,13 @@ void RegisterHotkeys();
 void UnregisterHotkeys();
 void ApplyHotkeyRegistration(int hotkeyId, bool on);   // WM_HOTKEY_REGISTER (SetHotkeyEnabled posts it)
 void OnHotkey(int hotkeyId);                            // WM_HOTKEY
+// The FALD hotkey (off by default): FALD on / off on the display holding the focused window (else the cursor), for
+// the mode that display is in, with an OSD line. Nothing while a calibration or live edit runs; "FALD: no panel file"
+// when that display's mode has none.
+enum class FaldHotkey { Ignore, ModeUnknown, LegacySdr, NoPanelFile, Toggle };
+// Pure (tested): what the FALD hotkey does for a display (`found` = the focused display is a live one;
+// `modeKnown` = fresh DXGI mode query succeeded; `fp16` = HDR or ACM SDR).
+FaldHotkey DecideFaldHotkey(bool found, bool calibrating, bool modeKnown, bool fp16, bool hasPanelFile);
 
 // ---- Analysis overlay (the readout of what is on the primary display) ---------------------------------------
 // On brings up what it measures through (the live layers start for it if nothing else runs them: the analysis-only

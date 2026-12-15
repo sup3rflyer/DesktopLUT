@@ -1274,6 +1274,9 @@ bool SaveSettingsImpl(const wchar_t* deleteSection) {
     IniWriteString(L"General", L"HotkeyHdrKey", keyBuf, iniPath.c_str());
     keyBuf[0] = (wchar_t)g_hotkeyAnalysisKey;
     IniWriteString(L"General", L"HotkeyAnalysisKey", keyBuf, iniPath.c_str());
+    WritePrivateProfileBool(L"General", L"HotkeyFaldEnabled", g_hotkeyFaldEnabled.load(), iniPath.c_str());
+    keyBuf[0] = (wchar_t)g_hotkeyFaldKey;
+    IniWriteString(L"General", L"HotkeyFaldKey", keyBuf, iniPath.c_str());
 
     // Save startup settings
     WritePrivateProfileBool(L"General", L"StartMinimized", g_startMinimized.load(), iniPath.c_str());
@@ -1393,6 +1396,10 @@ bool LoadSettings() {
     { wchar_t ch = towupper(keyBuf[0]); g_hotkeyHdrKey = (ch >= L'A' && ch <= L'Z') ? (char)ch : 'Z'; }
     IniGetStringW(L"General", L"HotkeyAnalysisKey", L"X", keyBuf, 4, iniPath.c_str());
     { wchar_t ch = towupper(keyBuf[0]); g_hotkeyAnalysisKey = (ch >= L'A' && ch <= L'Z') ? (char)ch : 'X'; }
+    // The FALD A/B toggle: off when the key is absent (an INI from before it), so nobody gets a new global hotkey.
+    g_hotkeyFaldEnabled.store(GetPrivateProfileBool(L"General", L"HotkeyFaldEnabled", false, iniPath.c_str()));
+    IniGetStringW(L"General", L"HotkeyFaldKey", L"F", keyBuf, 4, iniPath.c_str());
+    { wchar_t ch = towupper(keyBuf[0]); g_hotkeyFaldKey = (ch >= L'A' && ch <= L'Z') ? (char)ch : 'F'; }
 
     // Load startup settings
     g_startMinimized.store(GetPrivateProfileBool(L"General", L"StartMinimized", false, iniPath.c_str()));

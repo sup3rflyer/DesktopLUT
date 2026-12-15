@@ -111,10 +111,12 @@ class RefreshGrid:
             return True, 0
         k = max(int(math.floor(x + 0.5)), 0)
         r = min(max(x - k, -0.5), 0.5)
-        self.runs = min(self.runs + 1, 1000000)
-        a = max(1.0 / (self.runs + 1.0), LOCK_GAIN)
         if k > MAX_REFRESHES:
             self.runs = 0
+            a = 1.0
+        else:
+            self.runs = min(self.runs + 1, 1000000)
+            a = max(1.0 / (self.runs + 1.0), LOCK_GAIN)
         self.grid_ms += (k + a * r) * self.period
         self.residual, self.gain = r, a
         self.n += k

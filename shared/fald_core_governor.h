@@ -7,16 +7,30 @@
 // pixel pass (a "held" run: the new content corrected with the previous full run's fields — the dimming lags by at most
 // the cap's spacing, the picture never does).
 //
-// The rule:
+// The rule (duty-adjusted 2026-12-15: an idle-clocked GPU took 3.7 ms per full run for a blinking caret — 2 to 45 runs a
+// second, a GPU share of 1-10 % — and the per-run p90 against 15 % of ONE refresh capped it, released it 5.5 s later and
+// capped it again 0.7 s after that):
 //   * budget = kBudgetShare (15 %) of the REFRESH interval;
-//   * the p90 of the full path's GPU time over the last kWindow full runs (at least kMinSamples) above the budget ->
-//     Capped; kHardRun full runs in a row each longer than a whole refresh interval cap at once (an overrun that drops
-//     frames on every content frame: a weak GPU at 4K);
+//   * the demand interval = the mean wall time between full runs over the last kWindow full runs (each gap at most
+//     kMaxIntervalMs), never less than the refresh interval; fewer than kMinGaps gaps (or no OnFullRun clock at all) ->
+//     the refresh interval (the per-run rule as it was);
+//   * the duty-adjusted p90 = p90 x refresh / demand interval: the p90 of the full path's GPU time over the last kWindow
+//     full runs (at least kMinSamples) as if it ran on every refresh, i.e. the GPU share the layer actually takes. Full
+//     runs on every refresh (video, a game): the p90 itself; a caret every 250 ms at 60 Hz: p90 / 15;
+//   * Running -> Capped when the duty-adjusted p90 is above the budget; kHardRun full runs in a row each longer than a
+//     whole refresh interval, at an ACTIVE cadence (the gap before the run at most kHardRunGapFactor refresh intervals
+//     or kHardRunGapFactor run lengths: back-to-back demand, not a lone spike on an idle desktop), cap at once (an overrun
+//     that drops frames on every content frame: a weak GPU at 4K);
 //   * capped: full runs at most every `spacing` = p90 / kBudgetShare of wall time (the average GPU share stays at the
 //     budget: p90 every spacing), never less than the refresh interval, never more than kMaxSpacingMs; the full runs
-//     keep being measured and the spacing follows the p90;
-//   * released (Running again) when the p90 of the capped full runs is at or below budget / kReleaseMargin (hysteresis
-//     against flapping), on a mode change (SetMode: measured afresh), or the layer switched off and on;
+//     keep being measured and the spacing follows the (raw) p90;
+//   * released (Running again) when the duty-adjusted p90 of the capped full runs is at or below budget / kReleaseMargin.
+//     The cap's own throttling never releases it: a gap the spacing bound (shorter than the larger of the spacing now and
+//     at the previous full run plus one refresh interval) counts as ONE refresh interval of demand, so a binding cap
+//     reads as full demand and only a cheaper run or a genuinely sparser demand (gaps well past the spacing) releases;
+//   * a minimum dwell: after a Running <-> Capped change the opposite change waits kMinDwellMs on the callers' clock
+//     (the times OnFullRun / OnContentFrame passed; no clock passed = no dwell); the stutter guard, a mode change
+//     (SetMode: measured afresh), the force key (Configure) and the layer switched off and on do not wait;
 //   * forced (INI [General] FaldCoreForce=1, REFERENCE.md): never capped, the numbers still measured.
 // Pure logic (no D3D, no clock of its own: the callers pass times), ONE implementation for the overlay (src/fald.cpp)
 // and the hook (dwm_hook/hook_fald.cpp); unit-tested with injected timings (tests/test_fald_core_governor.cpp). The GPU
@@ -47,6 +61,7 @@ struct FaldCoreGovernorStatus {
     double contentMs = 0.0;   // the content-frame interval (median over the window; information)
     unsigned int samples = 0; // GPU samples in the window
     uint32_t generation = 0;  // bumps on every state change
+    double demandMs = 0.0;    // the demand interval the duty adjustment used (the refresh interval without a clock)
 };
 
 class FaldCoreGovernor {
@@ -59,6 +74,9 @@ public:
     static constexpr double kMaxSpacingMs = 1000.0;     // a cap never holds the fields longer than this
     static constexpr double kMaxIntervalMs = 1000.0;    // a longer content gap counts as this (a static desktop)
     static constexpr double kDefaultRefreshMs = 1000.0 / 60.0;   // an unknown refresh period
+    static constexpr double kMinDwellMs = 5000.0;       // a Running <-> Capped change holds at least this long
+    static constexpr unsigned int kMinGaps = 15;        // full-run gaps before the demand interval counts
+    static constexpr double kHardRunGapFactor = 4.0;    // the stutter guard's active cadence (refreshes or run lengths)
 
     // The force key. A change re-evaluates the state.
     void Configure(bool forced);
@@ -71,7 +89,7 @@ public:
     // May the full path run NOW (the caller's clock, ms)? Running / Forced: always; Capped: when `spacing` has passed
     // since the last full run (less half a refresh interval, so a present cadence never aliases to one more present).
     bool FullAllowed(double nowMs) const;
-    // The caller runs the full path now (its start time on the caller's clock).
+    // The caller runs the full path now (its start time on the caller's clock): the demand interval's clock.
     void OnFullRun(double nowMs);
     // A content frame at `nowMs`: the content-interval clock (information for the status).
     void OnContentFrame(double nowMs);
@@ -83,10 +101,19 @@ public:
     double SpacingMs() const { return state_ == FaldCoreGovState::Capped ? spacingMs_ : 0.0; }
     double MedianIntervalMs() const;  // over the window (0 = none)
     double P90() const;               // over the sample window (0 = none)
+    // The mean full-run gap over the gap window, at least the refresh interval (the refresh interval below kMinGaps gaps).
+    double DemandIntervalMs() const;
+    // p90 x refresh / demand interval: the GPU share of the full path as a cost per refresh (0 = no samples).
+    double DutyP90() const;
 
 private:
-    void Restart();                   // samples and the interval window cleared; Running unless forced / off
+    void Restart();                   // samples and the interval / gap windows cleared; Running unless forced / off
     void Cap(double p90Us);
+    void Release();
+    void MarkStateChange();           // the dwell's start (on the callers' clock, when one was passed)
+    bool DwellPassed() const;
+    void NoteClock(double nowMs);
+    void ClearGaps() { nGaps_ = headGaps_ = 0; }
     void Bump() { generation_++; }
     double SpacingFor(double p90Us) const;
 
@@ -105,6 +132,14 @@ private:
     double spacingMs_ = 0.0, capP90Us_ = 0.0;
     double lastFullMs_ = 0.0;
     bool haveLastFull_ = false;
+    double gaps_[kWindow] = {};       // full-run gaps (ms, at most kMaxIntervalMs; a throttle-bound gap = one refresh)
+    unsigned int nGaps_ = 0, headGaps_ = 0;
+    double lastGapMs_ = -1.0;         // the raw gap before the latest full run (-1 = unknown)
+    double lastFullSpacingMs_ = 0.0;  // the spacing in force at the latest full run (0 = not capped)
+    double clockMs_ = 0.0;            // the latest time the callers passed
+    bool haveClock_ = false;
+    double stateChangeMs_ = 0.0;      // the last Running <-> Capped change on that clock
+    bool haveStateChange_ = false;
     uint32_t generation_ = 0;
 };
 
@@ -115,20 +150,19 @@ extern int g_faldCoreHoldOverride;
 // The core passes' GPU time per run for the governor, in both hosts: a ring of kSlots timestamp-query sets, kStamps
 // stamps each, read back with DONOTFLUSH only once the GPU is done (a slot still in flight when its turn comes round
 // skips timing that run). The stamps of a run, in order:
-//   0 the run's start (before the starfield)   1 after the starfield
-//   2 = 1                                       3 after round 0's gain
-//   4 = 3                                       5 after round 1's gain
-//   6 = 5                                       7 the run's end (after the pixel pass)
-// core = (1 - 0) + (3 - 2) + (5 - 4) + (7 - 6); total = 7 - 0; star = 1 - 0. Stamps 1 / 2, 3 / 4 and 5 / 6 framed the flank
-// fade's passes until 2026-11-12: both hosts now stamp each pair back to back (zero), the layout kept so the ring and
-// its readers stay as they were. A held run is not timed (it is not a full run).
+//   0 the run's start (before the starfield)   1 after the starfield   2 the run's end (after the pixel pass)
+// core = total = 2 - 0; star = 1 - 0. Until 2026-12-15 the ring had 8 stamps (1 / 2, 3 / 4 and 5 / 6 framed the flank
+// fade's passes, removed 2026-11-12, then stamped back to back): FaldCoreTimingStamp still takes k = 1 .. 6 from the
+// callers and issues only k = 1. A held run is not timed (it is not a full run). A slot begun and never ended (a run that
+// threw between Begin and End) is closed by the next Begin on it, or by FaldCoreTimingCancel; it never yields a sample.
 struct FaldCoreTimingSample { double coreUs, totalUs, starUs; void* owner; };
 struct FaldCoreTiming {
     static const int kSlots = 4;
-    static const int kStamps = 8;
+    static const int kStamps = 3;
     ID3D11Query* dj[kSlots] = {};
     ID3D11Query* ts[kSlots][kStamps] = {};
     bool inFlight[kSlots] = {};
+    bool open[kSlots] = {};          // begun (the disjoint query open), not yet ended or cancelled
     void* owner[kSlots] = {};        // what a slot's result is credited to (the hook: the monitor)
     unsigned int head = 0;
     bool ok = false;
@@ -139,6 +173,9 @@ void FaldCoreTimingRelease(FaldCoreTiming* t);
 unsigned int FaldCoreTimingCollect(FaldCoreTiming* t, ID3D11DeviceContext* ctx, FaldCoreTimingSample* out, unsigned int maxOut);
 // The slot started for this run (stamp 0 issued), or -1 (no queries, or the slot is still in flight).
 int FaldCoreTimingBegin(FaldCoreTiming* t, ID3D11DeviceContext* ctx, void* owner);
-// Stamp k (1 .. kStamps - 2) of the slot; the last stamp + the disjoint query's end: End.
+// Stamp k of the slot: k = 1 (after the starfield) is stamp 1; k = 2 .. 6 (the old layout's empty pairs) do nothing.
+// The last stamp + the disjoint query's end: End.
 void FaldCoreTimingStamp(FaldCoreTiming* t, ID3D11DeviceContext* ctx, int slot, int k);
 void FaldCoreTimingEnd(FaldCoreTiming* t, ID3D11DeviceContext* ctx, int slot);
+// A run abandoned after Begin: the disjoint query is closed, the slot never yields a sample (optional: Begin heals it too).
+void FaldCoreTimingCancel(FaldCoreTiming* t, ID3D11DeviceContext* ctx, int slot);

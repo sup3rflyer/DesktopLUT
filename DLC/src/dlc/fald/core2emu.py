@@ -15,6 +15,28 @@ tree differs by rounding only).
     out = CoreEmu(o, subtexel_bits=8, sampler="warp").run(frame, core=CoreState())
 (The earlier rounds' twins — KC2c's zone deficit with a zone IIR, KC3's fine-grid deficit — went with their test modes on
 2026-11-12; the C++ no longer has them.)
+
+The DARK CAP (opt-in, a REFERENCE ONLY so far: ``CoreEmu(o, dark_cap=True)`` or ``flags=CORE_KC6``; shared/fald_core_mode.h
+reserves the bit FALD_CORE2_DARK_CAP = 256 and the mode number 5 = KC6, which the C++ does NOT run yet — a host or DLL
+that sends 5 runs as C). KC5 limits only brightening; darkening (g < 1) runs at full depth even in the low-alpha zones
+(G below ~2 nit) where the calibration measured the model's halo too deep (1.34 x at 20 nit ... 3 x at 1 nit) — the
+same rows alpha comes from. Over-deep darkening there prints a dark moat around dim text, stars and window borders. The
+dark cap applies the SAME zone field to the darkening, symmetric to KC5's alpha on the brightening:
+    ln g' = alpha_px ln g                                  for g < 1      (alpha_px = saturate(alpha_z bilinear))
+    ln g' = min(alpha_px ln g, max(A, 0))                  for g > 1      (KC5, unchanged)
+No cap field is applied to the darkening: A is the KNEE headroom (the brightest pixel's distance to the LCD ceiling), a
+brightening-only quantity — and capping darkening next to bright objects would remove the halo compensation itself.
+Where alpha_z = 1 (every zone of G >= 2 nit, a5) the dark cap is the identity, so lit content is KC5 bit for bit.
+The HLSL it stands for (fald_shader.h CoreGain; KC5 bit for bit while bit 256 is clear — the early return is unchanged):
+    float2 CoreGain(float2 g, float2 px) {
+        if ((coreFlags & 3u) == 0u) return g;
+        if (!(g.x > 1.0f)) {
+            if ((coreFlags & 256u) == 0u || !(g.x < 1.0f)) return g;                    // KC5: darkening untouched
+            g.x = exp(log(g.x) * saturate(coreZoneTex.SampleLevel(linearClamp, FineUV(px), 0).x));
+            return g;
+        }
+        ... (KC5's brightening path, unchanged)
+    }
 """
 from __future__ import annotations
 
@@ -32,6 +54,9 @@ CORE_ALPHA, CORE_FINE = 1, 8
 CORE_CAP = 64
 CORE_A5 = 128
 CORE_KC5 = CORE_ALPHA | CORE_FINE | CORE_CAP | CORE_A5   # = 201 (shared/fald_core_mode.h FALD_CORE2_KC5)
+# the dark cap (module docstring): RESERVED in shared/fald_core_mode.h (FALD_CORE2_DARK_CAP, mode 5), not in the HLSL yet
+CORE_DARK_CAP = 256
+CORE_KC6 = CORE_KC5 | CORE_DARK_CAP                      # = 457 (FALD_CORE2_KC6)
 
 
 @dataclass
@@ -83,11 +108,13 @@ def grad_mag(a):
 class CoreEmu(Emu):
     """Emu + the core. ``flags`` 0 or ``core=None`` in run() = Emu.run exactly."""
 
-    def __init__(self, o, flags: int = CORE_KC5, params: Optional[CoreParams] = None, **kw):
+    def __init__(self, o, flags: int = CORE_KC5, params: Optional[CoreParams] = None, dark_cap: bool = False, **kw):
         super().__init__(o, **kw)
-        if int(flags) not in (0, CORE_KC5):
-            raise ValueError(f"core flags {flags}: only KC5 ({CORE_KC5}) or 0 (the core off) exist")
-        self.flags = int(flags)
+        flags = int(flags) | (CORE_DARK_CAP if (dark_cap and int(flags)) else 0)
+        if flags not in (0, CORE_KC5, CORE_KC6):
+            raise ValueError(f"core flags {flags}: only KC5 ({CORE_KC5}), KC6 ({CORE_KC6}: KC5 + the dark cap, a reference "
+                             f"the C++ does not run yet) or 0 (the core off) exist")
+        self.flags = flags
         self.cp = params or CoreParams()
 
     # ---- the stat pass, round 0 (+)
@@ -126,14 +153,27 @@ class CoreEmu(Emu):
         k = np.exp(-(1.0 + cp.beta * np.maximum(grad_mag(lz) - cp.tau, 0.0)))
         return alpha_z, k, raw
 
+    def node_axis(self, n_px, zones, edges):
+        """The stat pass's nearest fine node per lattice pixel along one axis, CLAMPED INTO THE PIXEL'S OWN ZONE
+        (shared/fald_shader.h, the zone sweep: t = (p + 0.5) * (zones * sub) / lat - 0.5 in float32, then
+        clamp(floor(t + 0.5) - zone * sub, 0, sub - 1) + zone * sub). On an integer pitch the nearest node of a pixel is
+        always inside its own zone; on a FRACTIONAL pitch (docs/fald-fractional-pitch.md) the zone edges are rounded
+        (ZoneEdgeX / Y) and a pixel at a zone's border can be nearest to the neighbour's first node — the shader then
+        counts it in its own zone's border node (the sweep group stores only its own zone's S x S nodes)."""
+        S = self.sub
+        f32 = np.float32
+        t = ((np.arange(n_px, dtype=np.float32) + f32(0.5)) * f32(zones * S) / f32(n_px) - f32(0.5)).astype(np.float32)
+        zone = np.searchsorted(np.asarray(edges), np.arange(n_px), side="right") - 1
+        near = np.floor(t + f32(0.5)).astype(np.int64)                 # floor(t + 0.5f), float32
+        return np.clip(near - zone * S, 0, S - 1) + zone * S
+
     def node_peaks(self, img):
-        """per fine node the max of min(mc, white) over the pixels whose NEAREST node it is (the stat pass, round 0)"""
+        """per fine node the max of min(mc, white) over the pixels whose NEAREST node it is, clamped into the pixel's
+        own zone (the stat pass, round 0; :meth:`node_axis`)"""
         S = self.sub
         mc = np.minimum(img.max(axis=0), self.white)[self.oy: self.oy + self.latH, self.ox: self.ox + self.latW]
-        ty = (np.arange(self.latH) + 0.5) * (self.rows * S) / self.latH - 0.5
-        tx = (np.arange(self.latW) + 0.5) * (self.cols * S) / self.latW - 0.5
-        ny = np.clip(np.floor(ty + 0.5).astype(int), 0, self.rows * S - 1)
-        nx = np.clip(np.floor(tx + 0.5).astype(int), 0, self.cols * S - 1)
+        ny = self.node_axis(self.latH, self.rows, self.y_edges)
+        nx = self.node_axis(self.latW, self.cols, self.x_edges)
         out = np.zeros((self.rows * S, self.cols * S))
         np.maximum.at(out, (ny[:, None].repeat(mc.shape[1], 1), nx[None, :].repeat(mc.shape[0], 0)), mc)
         return out
@@ -172,7 +212,17 @@ class CoreEmu(Emu):
         lg = np.log(np.where(up, g, 1.0))
         lg = lg * np.clip(alpha_px, 0.0, 1.0)
         lg = np.minimum(lg, np.maximum(A_px, 0.0))
-        return np.where(up, np.exp(lg), g)
+        out = np.where(up, np.exp(lg), g)
+        if self.flags & CORE_DARK_CAP:
+            out = np.where(g < 1.0, self.dark_cap_gain(g, alpha_px), out)
+        return out
+
+    @staticmethod
+    def dark_cap_gain(g, alpha_px):
+        """The dark cap's darkening (module docstring): ln g' = saturate(alpha) ln g where g < 1, else g unchanged."""
+        dn = g < 1.0
+        lg = np.log(np.where(dn, g, 1.0)) * np.clip(alpha_px, 0.0, 1.0)
+        return np.where(dn, np.exp(lg), g)
 
     def run(self, frame_scrgb, fp16_out=True, temporal=None, star: Optional[StarfieldParams] = None, refreshes: int = 1,
             core: Optional[CoreState] = None, new_content: bool = True):

@@ -692,6 +692,57 @@ TEST_CASE("dlc setup: the run and characterize requests name the display, the mo
     CHECK(ReadText(root + L"\\DLC\\src\\dlc\\calibrate.py").find("\"characterize\": (") != std::string::npos);
 }
 
+// The + FALD empty state's request: every command, phase and seam it names is written so in the operator guide's FALD
+// section, and DLC's stage tool has the phases and the flags.
+TEST_CASE("dlc setup: the FALD profiling request names the guide's section, DLC's stage tool and the mode") {
+    const std::wstring root = RepoRoot();
+    REQUIRE_MESSAGE(!root.empty(), "the repository root (DLC\\pyproject.toml) was not found");
+    const std::string hdr = FaldProfilePrompt("Studio 32", true), sdr = FaldProfilePrompt("Studio 32", false);
+    CHECK(hdr.find("\"Studio 32\" (HDR)") != std::string::npos);
+    CHECK(sdr.find("\"Studio 32\" (SDR)") != std::string::npos);
+    CHECK(hdr.find("--mode HDR") != std::string::npos);
+    CHECK(sdr.find("--mode SDR") != std::string::npos);
+    // Mini-LED only; SDR needs Auto Color Management (the HDR request does not mention it); the user loads the file.
+    CHECK(hdr.find("mini-LED") != std::string::npos);
+    CHECK(hdr.find("not an OLED") != std::string::npos);
+    CHECK(sdr.find("Auto Color Management") != std::string::npos);
+    CHECK(hdr.find("Auto Color Management") == std::string::npos);
+    CHECK(hdr.find("> + FALD > BROWSE") != std::string::npos);
+    CHECK(hdr.find("Ask me before you start measuring") != std::string::npos);
+    // The guide: the doc and its section exist as named.
+    const std::string guide = ReadText(root + L"\\" + Native(kFaldProfileDoc));
+    REQUIRE(guide.size() > 1000);
+    const size_t section = guide.find(std::string("\n") + kFaldProfileHeading);
+    REQUIRE(section != std::string::npos);
+    CHECK(hdr.find(std::string(kFaldProfileDoc)) != std::string::npos);
+    CHECK(hdr.find(std::string(kFaldProfileHeading).substr(3)) != std::string::npos);
+    // The onboarding sections the request points to.
+    CHECK(guide.find("\n## 4. Onboarding a display") != std::string::npos);
+    // Every fact is in both requests and in the guide as written.
+    const std::vector<std::string>& facts = FaldProfilePromptFacts();
+    REQUIRE(!facts.empty());
+    for (const std::string& f : facts) {
+        INFO(f);
+        CHECK(hdr.find(f) != std::string::npos);
+        CHECK(sdr.find(f) != std::string::npos);
+        CHECK(guide.find(f) != std::string::npos);
+    }
+    // DLC's stage tool: the module, its flags and every phase the request names.
+    const std::string tool = ReadText(root + L"\\DLC\\src\\dlc\\stages\\fald_profile.py");
+    REQUIRE(tool.size() > 1000);
+    for (const char* flag : { "\"--phase\"", "\"--zones\"", "\"--diagonal-in\"" }) {
+        INFO(flag);
+        CHECK(tool.find(flag) != std::string::npos);
+    }
+    for (const char* phase : { "preflight", "register", "grid", "drive", "leak", "rings", "fit", "heldout", "export",
+                               "verify", "restore" }) {
+        INFO(phase);
+        CHECK(tool.find(std::string("\"") + phase + "\"") != std::string::npos);
+    }
+    CHECK(tool.find("panel_class") != std::string::npos);   // the seam the request says to stop on
+    CHECK(ReadText(root + L"\\DLC\\src\\dlc\\stages\\_common.py").find("\"--mode\"") != std::string::npos);
+}
+
 namespace {
 const DipRecord* RecordOf(const DipStoreData& d, const std::string& key) {
     for (const DipRecord& r : d.records) if (r.key == key) return &r;

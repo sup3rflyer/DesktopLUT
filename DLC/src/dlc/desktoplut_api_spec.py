@@ -101,7 +101,13 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
                           "A/B test modes and runtime.fald_core_mode were removed 2026-11-12) + "
                           "fald_core_mode_name ('KC5') + fald_core_governor (object {active, state, ...}; "
                           "absent on builds before 2026-10-23; the flank fade's fald_flank_fade, "
-                          "fald_low_ext and fald_flank_fade_governor are absent from 2026-11-12), and "
+                          "fald_low_ext and fald_flank_fade_governor are absent from 2026-11-12), "
+                          "fald_refusal (why the layer refuses to run: 'none' | 'no_file' | 'bad_file' | "
+                          "'lattice_mismatch' | 'twin_routing_unconfirmed' | 'build_failed' | 'legacy_sdr'; 'none' "
+                          "unless the layer is ON — the host checks the file (missing / not the mode's panel file), "
+                          "the render path in either engine reports the rest; absent on builds before 2026-12-15) + "
+                          "fald_twin_drops (integer 0..7, saturated: the render path's twin-context borrow drops "
+                          "since its last build; absent before 2026-12-15), and "
                           "fald_file_transfer 'pq'|'gamma' when the "
                           "panel file is readable; bypass_3dlut, bypass_primaries, bypass_grayscale (bool, every "
                           "pair: the interface's stage switches — the stage keeps its settings but is NOT applied; "
@@ -166,8 +172,9 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
                 "overlay": "object {awake:bool (the overlay render path is running and not auto-asleep), "
                            "dwm_hook_mode:bool}: which path renders what a meter sees. The awake FP16 "
                            "overlay reads 0.5-2.4 % below the sleeping one at low levels (DLC fald-lessons "
-                           "item 5); in hook mode the overlay-only layers (tonemap, fald) are off regardless "
-                           "of their flags. Recorded in the readiness neutral audit. Absent on pre-2026-09-13 "
+                           "item 5). In DWM hook mode the hook draws tone mapping, the 3D LUT and FALD (the "
+                           "overlay then wakes only for analysis or an editor preview); otherwise the overlay "
+                           "draws them. Recorded in the readiness neutral audit. Absent on pre-2026-09-13 "
                            "builds (None in the audit).",
             },
             mutates_state=False,
@@ -223,7 +230,7 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
                 "grayscale": ApiParamSpec("boolean", required=False, description="MHC correction-grayscale bit (optional)"),
                 "desktop_gamma": ApiParamSpec("boolean", required=False, description="Desktop Gamma bit, HDR only (optional)"),
                 "tonemap": ApiParamSpec("boolean", required=False, description="HDR tonemap shader flag, HDR only (optional)"),
-                "fald": ApiParamSpec("boolean", required=False, description="FALD compensation layer (Experimental), overlay path, per mode: HDR, or SDR under Windows ACM (optional)"),
+                "fald": ApiParamSpec("boolean", required=False, description="FALD compensation layer (Experimental; runs in the DWM hook in hook mode, else in the overlay), per mode: HDR, or SDR under Windows ACM. Switching it ON needs the mode's panel file (runtime.set_fald_params) to be there, be a FALD panel file of the mode's transfer, parse and fit the display — refused otherwise ('fald needs a panel file for this mode (runtime.set_fald_params first)', 'the mode's panel file is not a valid FALD panel file', 'panel file transfer ... does not match mode ...', '... is not a usable FALD panel file: ...', '... lattice does not fit the display: ...'), nothing of the call applied; a layer already on is left alone (builds from 2026-12-15) (optional)"),
                 "bypass_3dlut": ApiParamSpec("boolean", required=False, description="3D LUT stage bypass: the cube stays loaded, nothing applies it (optional; builds after 2026-10-13)"),
                 "bypass_primaries": ApiParamSpec("boolean", required=False, description="MHC primaries + white balance stage bypass: the profile is re-baked without the matrix (optional; builds after 2026-10-13)"),
                 "bypass_grayscale": ApiParamSpec("boolean", required=False, description="MHC grayscale + gamma stage bypass: the profile is re-baked with an identity 1D LUT (optional; builds after 2026-10-13)"),
@@ -465,12 +472,17 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
         ),
         ApiMethodSpec(
             "runtime.set_fald_params",
-            "FALD compensation layer (Experimental, overlay path; per mode since 2026-09-14: HDR, or SDR under "
-            "Windows ACM): set the per-panel parameter file produced by `python -m dlc.fald.export` for the target "
-            "monitor:mode. The file's transfer must match the mode (FLD1/FLD2 = PQ = HDR fit; FLD3 with transfer "
-            "gamma = SDR fit) — a mismatch is refused (`panel file transfer ... does not match mode ...`); a file "
-            "the header peek cannot classify is accepted here and refused by the GPU loader. Toggle the layer with "
-            "layers.set {fald}. Builds before 2026-09-14 refuse mode SDR (`fald is an HDR-only layer`). "
+            "FALD compensation layer (Experimental; runs in the DWM hook in hook mode, else in the overlay; per mode "
+            "since 2026-09-14: HDR, or SDR under Windows ACM): set the per-panel parameter file produced by "
+            "`python -m dlc.fald.export` for the target monitor:mode, checked as the interface's BROWSE checks it — "
+            "nothing is stored on a refusal: a local existing file; a FALD panel file (`params_path is not a valid "
+            "FALD panel file`) whose transfer matches the mode (FLD1/FLD2 = PQ = HDR fit; FLD3/FLD4 with transfer "
+            "gamma = SDR fit; `panel file transfer ... does not match mode ...`); from 2026-12-15 also one that "
+            "parses in full (`params_path is not a usable FALD panel file: ...`) and whose zone lattice fits the "
+            "display's live resolution (`params_path lattice does not fit the display: ...`). The mock checks the "
+            "header only. params_path \"\" (builds from 2026-12-15) clears the mode's file and switches its layer "
+            "off (result params_path '', transfer 'none', cleared true). Toggle the layer with layers.set {fald}. "
+            "Builds before 2026-09-14 refuse mode SDR (`fald is an HDR-only layer`). "
             "Builds from 2026-10-16 in DWM-hook mode hand the file to the resident hook without re-injecting "
             "and also return hook_delivery ('live' | 'reinject' | 'none') and hook_gen (the live delivery's "
             "generation): wait for state.get hook.fald_panels[display, mode].sent_gen == hook_gen with status "
@@ -478,10 +490,11 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
             {
                 "monitor": _monitor_param(),
                 "mode": _mode_param(),
-                "params_path": ApiParamSpec("string", description="Absolute path to the panel parameter file (*.bin)."),
+                "params_path": ApiParamSpec("string", description="Absolute path to the panel parameter file (*.bin); \"\" = clear the mode's file and switch its layer off."),
             },
             {"monitor_mode": "string", "params_path": "string",
-             "transfer": "'pq' | 'gamma' | 'unknown' (absent on pre-2026-09-14 builds)",
+             "transfer": "'pq' | 'gamma' ('none' for a clear; absent on pre-2026-09-14 builds, 'unknown' on builds "
+                         "before 2026-12-15 that accepted an unclassified file)",
              "hook_delivery": "'live' | 'reinject' | 'none'",
              "hook_gen": "integer (live delivery generation, 0 when not delivered live)"},
             mutates_state=True,
@@ -494,8 +507,9 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
             "influence x100, 7 temporal settling map red rising/blue falling, 8 the black-frame boost's non-black zone "
             "map, 9 the starfield balancing zone map — grey = zone weight, blue = peak pulled down; not "
             "persisted) and/or the pedestal mode "
-            "(ped_mode 0 = white pedestal, 1 = the FLD2 panel file's per-channel leak colour; persisted, "
-            "= the GUI 'Per-channel pedestal' checkbox). At least one of the two.",
+            "(ped_mode 0 = white pedestal, 1 = the panel file's per-channel leak colour — FLD2 and later; a no-op on "
+            "an FLD1 file, result ped_colour_in_file false; persisted, = the interface's FALD PEDESTAL row COLOUR / "
+            "WHITE, which sets both modes). At least one of the two.",
             {
                 "monitor": _monitor_param(),
                 "mode": _mode_param(),

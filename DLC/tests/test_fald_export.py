@@ -204,8 +204,8 @@ def test_gpuemu_and_core2emu_support_fractional_lattice(tmp_path):
     assert pn.shape == (12 * o["sub"], 12 * o["sub"]) and np.allclose(pn, 100.0)
 
 
-def test_export_runtime_compat_refuses_fld5(tmp_path):
-    """Runtime-compatible export refuses experimental FLD5 (ctxpow) because DesktopLUT C++ loads FLD1-FLD4."""
+def test_export_runtime_compat_accepts_fld5(tmp_path):
+    """Runtime-compatible export now supports FLD5 (P10 ctxpow) since DesktopLUT C++ loads FLD1-FLD5."""
     p = FaldParams(width=960, height=540, cols=12, rows=12, stat_kind="ctxpow")
-    with pytest.raises(ValueError, match="FLD5"):
-        export_panel_params(FaldModel(p), tmp_path / "ctx.bin", require_runtime_compat=True)
+    out = export_panel_params(FaldModel(p), tmp_path / "ctx.bin", require_runtime_compat=True)
+    assert out["format"] == "FLD5" and out["stat_kind"] == "ctxpow" and out["self_check"] == "strict_runtime"

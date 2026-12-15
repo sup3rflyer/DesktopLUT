@@ -35,6 +35,16 @@ struct DisplayRow {
     bool reminderDue = false;       // for the mode the display is in
     bool dlcRun = false;            // the DLC run (Snapshot::run) measures this display
     FaldCoreGovReport coreGov[2];   // the core layer's rate-cap governor's status, likewise (src/fald_core_status.h)
+    // Why FALD refuses to run, per mode ([0] SDR, [1] HDR; DwmHookFaldRefusal, 0 = none), only while that mode has a
+    // panel file and the layer is switched on: the host's own check of the file first (FaldPanelFileRefusal: missing,
+    // unusable / wrong mode, lattice does not fit this display), else the render path's report (coreGov[].refusal) for
+    // the mode the display is in. faldRefusalWhy = the host check's one line (empty for a render-path refusal).
+    uint32_t faldRefusal[2] = { 0, 0 };
+    std::wstring faldRefusalWhy[2];
+    bool faldPedColourInFile[2] = { false, false };   // the mode's panel file carries a pedestal colour (FLD2+; FLD1 = no)
+    // What the mode's panel file holds (FaldPanelFileSummary, from the same cached load as the refusal check; empty =
+    // no file, a file that does not parse, or one on a drive the GUI thread does not poll), whether the layer is on or not.
+    std::wstring faldFileSummary[2];
     RefreshTrimStatus refreshTrim;  // the refresh-rate trim (HDR) as of its last reconcile (monitor -1: none yet)
 };
 

@@ -193,7 +193,12 @@ every injected state is lost.
 - Every offset-based pointer read is SEH-guarded (`__try/__except`), in helpers without C++ destructors (MSVC cannot
   mix them). See `ReadOverlaySwapChainInfo`, `GetMonitorPositionFromContext`, `GetBackBuffer_25H2`.
 - D3D state set on DWM's context must be restored on the exception path too.
-- Every `device->Create*` goes through `EXECUTE_WITH_LOG`. Release and null a persistent slot before re-creating it.
+- Every `device->Create*` is checked. In the LUT / tone-map pass (`hook_render.cpp`) that means `EXECUTE_WITH_LOG`,
+  which throws; release and null a persistent slot before re-creating it, so a throw leaves it empty. The FALD layer
+  (`hook_fald.cpp`, its factories in `shared/fald_d3d.h`) and the standing MHC stage never throw: they check each
+  `HRESULT` and return false, and the caller releases what it made and draws the frame without that layer. By the time
+  the FALD passes run, the LUT pass has already drawn into the intermediate instead of the back buffer, so an exception
+  there would leave the back buffer unwritten (`hook_fald.h`). Code added to either file follows that file's way.
 - Static-assert inline constant-buffer structs against their `ByteWidth`.
 - Teardown: `MH_DisableHook(MH_ALL_HOOKS)`, `MH_Uninitialize()`, reset globals after freeing them,
   `FlushInstructionCache` after every inline patch and restore.
@@ -309,6 +314,9 @@ pre-corrects each pixel. A per-panel file, fitted with DLC, carries every panel-
 - `shared/fald_temporal.*` (LED lag: off or the panel clock),
   `shared/fald_panel_live.*` (handing a new panel file to a resident hook without re-injection),
   `shared/fald_exempt.h` (DesktopLUT's own windows keep the corrected picture while a FALD view is on).
+- `shared/fald_d3d.h`: what both hosts do with D3D the same way: the resource factories, the constant buffer's 88
+  words (`FaldFillCBWords`) and its upload, the change-driven path's settings key. A new CB word or resource goes
+  there once, not into `src/fald.cpp` and `dwm_hook/hook_fald.cpp` separately.
 - Runs on FP16 back buffers only: HDR and ACM SDR, never legacy SDR. Each mode has its own file.
 - Rules:
   - With a feature off, output is bit-identical to the layer without it.

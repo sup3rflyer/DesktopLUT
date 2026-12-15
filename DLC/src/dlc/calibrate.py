@@ -1674,6 +1674,25 @@ class Calibration:
             self.ctx.log(f"viewing layers restored: {', '.join(sorted(want))} back ON "
                          f"(profile now {res.get('profile_name')})")
         except Exception as exc:  # noqa: BLE001
+            # If FALD refused (e.g. missing/invalid panel file), still restore the other viewing layers.
+            other = {k: v for k, v in want.items() if k != "fald"}
+            if want.get("fald") and other and "fald" in str(exc).lower():
+                try:
+                    res = self.controller.set_layers(self.monitor, self.mode, **other)
+                    rec["restored"] = True
+                    rec["restore_after"] = res.get("after")
+                    rec["restore_profile"] = res.get("profile_name")
+                    rec["fald_not_restored"] = f"{type(exc).__name__}: {exc}"
+                    self.ctx.log(f"viewing layers partially restored ({', '.join(sorted(other))} back ON); "
+                                 f"FALD skipped ({rec['fald_not_restored']})")
+                    self.runlog.anomaly("run", kind="fald_not_restored",
+                                        message=f"FALD could not be restored ({rec['fald_not_restored']}); "
+                                                f"other layers ({', '.join(sorted(other))}) restored — check the panel file")
+                    self.calib["viewing_layers"] = rec
+                    self._save()
+                    return rec
+                except Exception:  # noqa: BLE001 - fall through and record original error
+                    pass
             rec["restored"] = False
             rec["restore_error"] = f"{type(exc).__name__}: {exc}"
             self.ctx.log(f"could not restore the viewing layers ({rec['restore_error']}); "
@@ -3039,7 +3058,17 @@ class Calibration:
           settle / white / noise model may not transfer; ``characterize`` itself is exempt — it is
           re-learning the DIP);
         * ``unknown_on_emissive`` — the presenter can't report its window (older daemon / no
-          presenter) on an emissive panel: someone must confirm it by hand.
+          presenter) on an emissive panel: someone must confirm it by hand;
+        * ``fald_window_boost_mismatch`` — a WINDOWED patch on black (not full field) on a non-emissive
+          display whose DesktopLUT FALD layer is ON in the user's stack (:meth:`_fald_layer_in_use`). The
+          FALD layer corrects toward a uniform FULL-FIELD reference (boost = 1) and its boost LUT divides
+          out the panel's own window-on-black LED boost (the PA32UCXR: about +15 % at a 10 % window).
+          An MHC calibrated on a window absorbs that boost into the curve, and the layer subtracts it a
+          second time on small content (and full-field content lands under target). Recommendation
+          ``proceed`` (a judgment: the run may not be meant for viewing with the layer on).
+          When the layer is NOT seen on but the panel class is local dimming (``backlight_local``),
+          the same fact is an ADVISORY only (``advisories``, logged and in the digest — no seam): the
+          window boost is the panel's, and whether the user will view through the layer is unknown.
 
         A non-emissive display with no profile window and no DIP stamp (the default LCD path) only
         RECORDS the window — no seam."""
@@ -3082,17 +3111,56 @@ class Calibration:
                             "detail": f"the presenter cannot report its patch window "
                                       f"({out['reason_unknown']}) and the panel is emissive "
                                       f"({self.display.panel.tech}) — confirm the window by hand"})
+        advisories: list[dict[str, str]] = []
+        if known and not emissive and not full_field:
+            fald_on = self._fald_layer_in_use()
+            local_dimming = cp.panel_emission_class(self.display) == "backlight_local"
+            out["fald_layer_on"] = fald_on
+            out["local_dimming"] = local_dimming
+            if fald_on or local_dimming:
+                why = ("the DesktopLUT FALD layer is ON for this display" if fald_on
+                       else f"the panel is local-dimming ({self.display.panel.tech or 'backlight_local'})")
+                entry = {"code": "fald_window_boost_mismatch",
+                         "detail": f"{here} — a non-full-field window, and {why}: the FALD layer corrects "
+                                   f"toward a uniform full-field reference (boost = 1) and its boost "
+                                   f"LUT removes the panel's window-on-black LED boost (about +15 % at "
+                                   f"a 10 % window on a mini-LED). An MHC calibrated on a windowed patch "
+                                   f"absorbs that boost, which the layer then subtracts a second time; "
+                                   f"measure full field (--patch-size 100) for a display viewed "
+                                   f"through the FALD layer"}
+                (reasons if fald_on else advisories).append(entry)
         out["reasons"] = reasons
+        out["advisories"] = advisories
         out["seam"] = bool(reasons)
         if reasons:
             hard = any(r["code"] in ("profile_mismatch", "emissive_full_field") for r in reasons)
             out["recommendation"] = "abort" if hard else "proceed"
+            # A FALD-only seam asks for FULL FIELD; every other reason for the profile's / an ABL-safe window.
+            fald_only = all(r["code"] == "fald_window_boost_mismatch" for r in reasons)
+            advice = ("start the dogegen daemon full field (`--patch-size 100`): the FALD layer's "
+                      "reference is a uniform field" if fald_only else self._abl_safe_window_advice())
+            profile_alt = ("" if fald_only else
+                           " (or set the display's patch_window_area_pct in the profile to the window you intend)")
             out["question"] = (
                 "; ".join(r["detail"] for r in reasons)
-                + f". abort = stop now (nothing measured) and {self._abl_safe_window_advice()}"
-                  " (or set the display's patch_window_area_pct in the profile to the window you "
-                  "intend); proceed = measure at the current window (it is right for this panel).")
+                + f". abort = stop now (nothing measured) and {advice}{profile_alt}; "
+                  "proceed = measure at the current window (it is right for this panel).")
         return out
+
+    def _fald_layer_in_use(self) -> Optional[bool]:
+        """Whether the user's stack has the DesktopLUT FALD layer ON for this monitor:mode: the CAPTURED
+        state when the viewing layers were already captured (``calib['viewing_layers']['before']`` — the
+        layer is switched off for the run after that, so the live state would say off), else the live
+        ``state.get`` layers. ``None`` = unknown (a server without ``layers``, or no pipe)."""
+        rec = self.calib.get("viewing_layers")
+        if isinstance(rec, dict) and rec.get("captured") and isinstance(rec.get("before"), dict):
+            return bool(rec["before"].get("fald", False))
+        try:
+            state = self.controller.state() or {}
+        except Exception:  # noqa: BLE001 - unknown, never a failure of the check
+            return None
+        layers = CalibrationController.layers_from_state(state, self.monitor, self.mode)
+        return None if layers is None else bool(layers.get("fald", False))
 
     def _transport_tell(self, link_bpc: Optional[int] = None) -> dict[str, Any]:
         """Advisory (never a gate): a 3D-LUT flow measured below the panel's bit depth, or on a
@@ -3364,6 +3432,10 @@ class Calibration:
                                                 "profile_area_pct", "dip_area_pct")}
             if window_size.get("seam"):
                 self.ctx.log("patch window: " + "; ".join(r["detail"] for r in window_size["reasons"]))
+            for adv in window_size.get("advisories") or ():
+                self.ctx.log("patch window (advisory): " + adv["detail"])
+                self.runlog.note("preflight", "patch window advisory: " + adv["code"], code=adv["code"],
+                                 detail=adv["detail"])
             # LIVE link format (bpc + encoding) vs --bit-depth and the profile's panel.bit_depth —
             # measured, never assumed; a disagreement is the preflight:link-depth seam below.
             self.runlog.note("preflight", "reading the live display-link bit depth + encoding")
@@ -13590,6 +13662,15 @@ def _reassert_viewing_layers(controller: Any, calib_state: Optional[dict[str, An
         return {"reasserted": sorted(want), "monitor": int(mon), "mode": str(md),
                 "profile": (res or {}).get("profile_name")}
     except Exception as exc:  # noqa: BLE001 - surfaced to the operator, never fatal to teardown
+        other = {k: v for k, v in want.items() if k != "fald"}
+        if want.get("fald") and other and "fald" in str(exc).lower():
+            try:
+                res = controller.set_layers(int(mon), str(md), **other)
+                return {"reasserted": sorted(other), "monitor": int(mon), "mode": str(md),
+                        "profile": (res or {}).get("profile_name"),
+                        "fald_not_restored": f"{type(exc).__name__}: {exc}"}
+            except Exception:  # noqa: BLE001
+                pass
         return {"reasserted": [], "error": f"{type(exc).__name__}: {exc}", "layers": sorted(want),
                 "monitor": int(mon), "mode": str(md)}
 

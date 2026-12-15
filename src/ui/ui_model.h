@@ -3,6 +3,7 @@
 // (tests/test_ui_model.cpp). The views turn its output into pixels.
 
 #include "types.h"
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,10 @@ struct PathRuntime {
     bool hookActive = false;   // the hook is injected
     bool editHeld = false;     // a live edit holds tone mapping and FALD off on this display, this mode (mhc_preview.h)
     bool offerFald = false;    // the path offers FALD where a mode has no panel file (the Pipeline page; see below)
+    // Why FALD refuses to run on this display, per side ([0] SDR, [1] HDR): a DwmHookFaldRefusal code (0 = none). The
+    // caller fills it (ui_snapshot DisplayRow::faldRefusal: the host's own check of the panel file, and the render
+    // path's report for the mode the display is in); only consulted while the layer is switched on.
+    uint32_t faldRefusal[2] = { 0, 0 };
 };
 
 // The pixel path for one display, in pixel order: what the desktop goes through on its way to the

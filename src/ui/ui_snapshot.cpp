@@ -9,6 +9,7 @@
 #include "desktoplut_ipc_server.h"
 #include "processing.h"   // IsProcessingTransitionActive
 #include "windows_tonemap.h"   // EdidHdrPeakNits
+#include "fald.h"              // FaldPanelFileStamp / FaldPanelFileHasPedColour (shared/fald_panel.h)
 #include <dxgi1_6.h>
 #include <mutex>
 
@@ -37,6 +38,76 @@ Mode FromDisplayColorMode(DisplayColorMode m) {
 const ModeEntry* FindMode(HMONITOR h) {
     for (const ModeEntry& e : g_modeCache) if (e.hmon == h) return &e;
     return nullptr;
+}
+
+// The host's check of a FALD panel file (FaldPanelFileRefusal, its summary + the pedestal-colour peek), cached: TakeSnapshot runs
+// per frame and the check reads and parses the whole file, so it re-runs only when the path, the mode, the display's
+// frame or the file's stamp (size + last write, polled at most every 2 s) changed. GUI thread only.
+struct FaldFileCheck {
+    std::wstring path;
+    bool hdr = false;
+    int width = 0, height = 0;
+    bool stamped = false;
+    unsigned long long size = 0, mtime = 0;
+    ULONGLONG polledAt = 0;
+    uint32_t refusal = 0;
+    std::wstring why;
+    std::wstring summary;   // FaldPanelFileSummary from the same load (empty: the file did not parse)
+    bool pedColour = false;
+};
+std::vector<FaldFileCheck> g_faldFileChecks;
+constexpr ULONGLONG kFaldFilePollMs = 2000;
+constexpr size_t kFaldFileChecksMax = 32;
+
+bool IsLocalFixedPath(const std::wstring& path) {
+    if (path.size() < 3 || path[0] == L'\\' || path[1] != L':' || (path[2] != L'\\' && path[2] != L'/')) return false;
+    wchar_t root[4] = { path[0], L':', L'\\', L'\0' };
+    const UINT t = GetDriveTypeW(root);
+    return t == DRIVE_FIXED || t == DRIVE_RAMDISK;
+}
+
+FaldFileCheck CheckFaldFile(const std::wstring& path, bool hdr, int width, int height) {
+    const ULONGLONG now = GetTickCount64();
+    size_t at = g_faldFileChecks.size();
+    for (size_t i = 0; i < g_faldFileChecks.size(); i++) {
+        const FaldFileCheck& e = g_faldFileChecks[i];
+        if (e.hdr == hdr && e.width == width && e.height == height && e.path == path) { at = i; break; }
+    }
+    if (at < g_faldFileChecks.size() && now - g_faldFileChecks[at].polledAt < kFaldFilePollMs) return g_faldFileChecks[at];
+    if (!IsLocalFixedPath(path)) {
+        // Avoid polling network shares or removable drives on the GUI thread; cache the skip for kFaldFilePollMs
+        // so GetDriveTypeW is not called every frame either.
+        if (at >= g_faldFileChecks.size()) {
+            if (g_faldFileChecks.size() >= kFaldFileChecksMax) g_faldFileChecks.erase(g_faldFileChecks.begin());
+            g_faldFileChecks.emplace_back();
+            at = g_faldFileChecks.size() - 1;
+        }
+        FaldFileCheck& skip = g_faldFileChecks[at];
+        skip = FaldFileCheck{};
+        skip.path = path; skip.hdr = hdr; skip.width = width; skip.height = height;
+        skip.polledAt = now;
+        skip.pedColour = true;
+        return skip;
+    }
+    unsigned long long size = 0, mtime = 0;
+    const bool stamped = FaldPanelFileStamp(path, size, mtime);
+    if (at < g_faldFileChecks.size()) {
+        FaldFileCheck& e = g_faldFileChecks[at];
+        e.polledAt = now;
+        if (e.stamped == stamped && e.size == size && e.mtime == mtime) return e;   // the same file: the same verdict
+    } else {
+        if (g_faldFileChecks.size() >= kFaldFileChecksMax) g_faldFileChecks.erase(g_faldFileChecks.begin());
+        g_faldFileChecks.emplace_back();
+        at = g_faldFileChecks.size() - 1;
+        FaldFileCheck& e = g_faldFileChecks[at];
+        e.path = path; e.hdr = hdr; e.width = width; e.height = height; e.polledAt = now;
+    }
+    FaldFileCheck& e = g_faldFileChecks[at];
+    e.stamped = stamped; e.size = size; e.mtime = mtime;
+    e.why.clear();
+    e.refusal = FaldPanelFileRefusal(path, hdr, width, height, &e.why, &e.summary);
+    e.pedColour = FaldPanelFileHasPedColour(path);
+    return e;
 }
 
 }  // namespace
@@ -137,6 +208,26 @@ void TakeSnapshot(Snapshot& out) {
             r.heightPx = mi.rcMonitor.bottom - mi.rcMonitor.top;
         }
         for (int h = 0; h < 2; h++) FaldCoreGovReportFor(r.liveIndex, r.hmon, h == 1, r.coreGov[h]);
+        for (int h = 0; h < 2; h++) {   // why FALD refuses (only while the mode's layer is switched on)
+            const FaldSettings& f = h == 1 ? r.settings.hdrColorCorrection.fald : r.settings.sdrColorCorrection.fald;
+            r.faldRefusal[h] = 0;
+            r.faldRefusalWhy[h].clear();
+            r.faldPedColourInFile[h] = false;
+            r.faldFileSummary[h].clear();
+            if (f.paramsPath.empty()) continue;
+            const FaldFileCheck c = CheckFaldFile(f.paramsPath, h == 1, r.widthPx, r.heightPx);
+            r.faldPedColourInFile[h] = c.pedColour;   // the pedestal row wants it on or off (FLD1 = no colour)
+            r.faldFileSummary[h] = c.summary;         // the PANEL FILE's details row, on or off
+            if (!f.enabled) continue;
+            if (c.refusal != 0u) {
+                r.faldRefusal[h] = c.refusal;
+                r.faldRefusalWhy[h] = c.why;
+            } else if (r.coreGov[h].known && r.coreGov[h].refusal != 0u &&
+                       (r.mode == Mode::Unknown || PipelineIsHdr(r.mode) == (h == 1))) {
+                // the render path's report, for the mode the display is in (an entry of the other mode is history)
+                r.faldRefusal[h] = r.coreGov[h].refusal;
+            }
+        }
     }
 
     // DLC records for every display, live and remembered.

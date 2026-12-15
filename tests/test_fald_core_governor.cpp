@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -188,6 +189,205 @@ TEST_CASE("FALD core governor: every state change bumps the generation once; the
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// The duty-adjusted rule, the minimum dwell, the stutter guard's cadence (2026-12-15: an idle-clocked GPU's blinking caret
+// capped and flapped, tools/bench/runs/20261114-032140_ebf3bb0-hdr-rest/hook_stamped.log)
+// ---------------------------------------------------------------------------------------------------------------------
+namespace {
+
+// A host as both hosts drive it: per present the finished samples (the timing ring hands them back `lag` full runs late),
+// the content frame, the cap's decision, the full run. Counts the full runs and the GPU time they took.
+struct GovSim {
+    FaldCoreGovernor& g;
+    int lag;
+    double pend[8] = {};
+    int np = 0;
+    int fulls = 0;
+    double gpuMs = 0.0;
+    GovSim(FaldCoreGovernor& gov, int lagRuns) : g(gov), lag(lagRuns) {}
+    bool Present(double t, double us, bool content = true) {
+        while (np > lag) { g.OnSample(pend[0]); for (int i = 1; i < np; i++) pend[i - 1] = pend[i]; np--; }
+        if (content) g.OnContentFrame(t);
+        if (!g.FullAllowed(t)) return false;
+        g.OnFullRun(t);
+        if (np < 8) pend[np++] = us;
+        fulls++;
+        gpuMs += us / 1000.0;
+        return true;
+    }
+};
+
+// the times (ms) of every state change while presenting at `stepMs` from t0 to t1 with the cost cost(t)
+template <class F>
+double RunRecording(GovSim& s, double t0, double t1, double stepMs, F cost, std::vector<double>& changes) {
+    uint32_t gen = s.g.Status().generation;
+    double t = t0;
+    for (; t < t1; t += stepMs) {
+        s.Present(t, cost(t));
+        const uint32_t now = s.g.Status().generation;
+        if (now != gen) { changes.push_back(t); gen = now; }
+    }
+    return t;
+}
+
+}  // namespace
+
+TEST_CASE("FALD core governor: an idle-clocked blinking caret (3.7 ms full runs a few times a second) is never capped") {
+    {   // the log's case: 3.7 ms every 250 ms at 60 Hz = 1.5 % of the GPU; the per-run rule capped it (3.7 > 2.5 ms)
+        FaldCoreGovernor g = Running(16.667);
+        GovSim s(g, 2);
+        bool everCapped = false;
+        for (double t = 0.0; t < 120000.0; t += 250.0) { s.Present(t, 3700.0); if (g.State() != FaldCoreGovState::Running) everCapped = true; }
+        CHECK_FALSE(everCapped);
+        CHECK(g.Status().generation == 1u);
+        CHECK(g.DemandIntervalMs() == doctest::Approx(250.0));
+        CHECK(g.DutyP90() == doctest::Approx(3700.0 * 16.667 / 250.0));   // 0.25 ms per refresh
+        CHECK(g.Status().demandMs == doctest::Approx(250.0));
+        CHECK(g.Status().p90Us == doctest::Approx(3700.0));               // the raw p90 is still reported
+        CHECK(s.fulls == 480);                                             // nothing held
+    }
+    {   // an irregular caret + clock: gaps 50 / 100 / 250 / 500 ms (2 - 20 runs a second), costs 3.0 - 3.7 ms
+        FaldCoreGovernor g = Running(16.667);
+        GovSim s(g, 3);
+        const double gaps[] = { 50.0, 100.0, 250.0, 500.0, 100.0, 50.0 };
+        double t = 0.0;
+        bool everCapped = false;
+        for (int i = 0; i < 2000; i++) {
+            s.Present(t, i % 3 == 0 ? 3700.0 : 3000.0);
+            if (g.State() != FaldCoreGovState::Running) everCapped = true;
+            t += gaps[i % 6];
+        }
+        CHECK_FALSE(everCapped);
+        CHECK(g.DemandIntervalMs() > 100.0);
+    }
+    {   // the same cost fed without a clock (OnSample alone: the legacy contract) is the per-run rule as before
+        FaldCoreGovernor g = Running(16.667);
+        for (int i = 0; i < 30; i++) g.OnSample(3700.0);
+        CHECK(g.State() == FaldCoreGovState::Capped);
+        CHECK(g.DemandIntervalMs() == doctest::Approx(16.667));
+    }
+    {   // the same 3.7 ms on EVERY refresh (a video at idle clocks) is 22 % of the GPU: capped
+        FaldCoreGovernor g = Running(16.667);
+        GovSim s(g, 2);
+        double t = 0.0;
+        for (int i = 0; i < 60; i++, t += 16.667) s.Present(t, 3700.0);
+        CHECK(g.State() == FaldCoreGovState::Capped);
+    }
+}
+
+TEST_CASE("FALD core governor: a continuous overload at 60 / 144 / 240 Hz caps, keeps its spacing and never releases itself") {
+    const double rates[] = { 1000.0 / 60.0, 1000.0 / 144.0, 1000.0 / 240.0 };
+    for (double r : rates) {
+        CAPTURE(r);
+        FaldCoreGovernor g = Running(r);
+        GovSim s(g, 2);
+        // 1.55 x the budget: the cap lets every 2nd present through (spacing 1.55 r, threshold 1.05 r). The throttled
+        // full runs alone would read 0.775 x the budget — x 1.25 = 0.97, a release; the cap must not take its own
+        // throttling for sparse demand.
+        const double cost = 1.55 * g.BudgetUs();
+        double t = 0.0;
+        while (g.State() == FaldCoreGovState::Running && t < 2000.0) { s.Present(t, cost); t += r; }
+        REQUIRE(g.State() == FaldCoreGovState::Capped);
+        CHECK(t < 40.0 * r);                                           // the 30th sample (+ the ring's lag)
+        const uint32_t gen = g.Status().generation;
+        s.fulls = 0; s.gpuMs = 0.0;
+        const double t0 = t;
+        for (; t < t0 + 60000.0; t += r) s.Present(t, cost);
+        CHECK(g.State() == FaldCoreGovState::Capped);
+        CHECK(g.Status().generation == gen);                           // no release, no flapping for a minute
+        CHECK(g.Status().spacingMs == doctest::Approx(cost / 1000.0 / 0.15));
+        const double presents = 60000.0 / r;
+        CHECK((double)s.fulls == doctest::Approx(presents / 2.0).epsilon(0.02));   // every 2nd present
+        CHECK(s.gpuMs / 60000.0 <= FaldCoreGovernor::kBudgetShare + 1e-6);       // the GPU share stays at the budget
+        // and cheaper with headroom (0.5 x the budget): released (the dwell long passed)
+        for (int i = 0; i < 400; i++, t += r) s.Present(t, 0.5 * g.BudgetUs());
+        CHECK(g.State() == FaldCoreGovState::Running);
+    }
+}
+
+TEST_CASE("FALD core governor: a Running <-> Capped change holds at least kMinDwellMs (clock jitter never flaps it)") {
+    {   // 240 Hz: capped, then cheap at once — released only 5 s after the cap; dear again at once — capped 5 s later
+        const double r = 1000.0 / 240.0;
+        FaldCoreGovernor g = Running(r);
+        GovSim s(g, 2);
+        std::vector<double> ch;
+        double t = RunRecording(s, 0.0, 1000.0, r, [](double) { return 1500.0; }, ch);   // budget 625 us
+        REQUIRE(ch.size() == 1u);
+        const double tCap = ch[0];
+        CHECK(tCap < 200.0);                                           // no dwell before the first change
+        t = RunRecording(s, t, tCap + 8000.0, r, [](double) { return 200.0; }, ch);
+        REQUIRE(ch.size() == 2u);
+        CHECK(g.State() == FaldCoreGovState::Running);
+        CHECK(ch[1] - tCap >= FaldCoreGovernor::kMinDwellMs);         // 30 cheap capped runs took ~0.13 s: the dwell held it
+        CHECK(ch[1] - tCap <= FaldCoreGovernor::kMinDwellMs + 2.0 * r);
+        const double tRel = ch[1];
+        RunRecording(s, t, tRel + 8000.0, r, [](double) { return 1500.0; }, ch);
+        REQUIRE(ch.size() == 3u);
+        CHECK(g.State() == FaldCoreGovState::Capped);
+        CHECK(ch[2] - tRel >= FaldCoreGovernor::kMinDwellMs);
+        CHECK(ch[2] - tRel <= FaldCoreGovernor::kMinDwellMs + 2.0 * r);
+    }
+    {   // 144 Hz: the cost swings across the budget every second (clock ramps) for a minute: no two changes < 5 s apart
+        const double r = 1000.0 / 144.0;
+        FaldCoreGovernor g = Running(r);
+        GovSim s(g, 2);
+        const double budget = g.BudgetUs();
+        std::vector<double> ch;
+        RunRecording(s, 0.0, 60000.0, r, [budget](double t) { return ((int)(t / 1000.0) % 2 == 0) ? 1.4 * budget : 0.5 * budget; }, ch);
+        CHECK(ch.size() >= 2u);                                        // it does follow the load
+        CHECK(ch.size() <= 13u);                                       // 60 s / 5 s + the first change
+        for (size_t i = 1; i < ch.size(); i++) CHECK(ch[i] - ch[i - 1] >= FaldCoreGovernor::kMinDwellMs);
+    }
+    {   // a mode change / a re-enable / the force key measure afresh: no dwell after them
+        FaldCoreGovernor g = Running(16.667);
+        GovSim s(g, 0);
+        double t = 0.0;
+        for (int i = 0; i < 40; i++, t += 16.667) s.Present(t, 5000.0);
+        REQUIRE(g.State() == FaldCoreGovState::Capped);
+        g.SetMode(2);
+        REQUIRE(g.State() == FaldCoreGovState::Running);
+        int n = 0;
+        for (; n < 200 && g.State() == FaldCoreGovState::Running; n++, t += 16.667) s.Present(t, 5000.0);
+        CHECK(g.State() == FaldCoreGovState::Capped);
+        CHECK(n <= 31);                                                // the 30th sample, not 5 s
+    }
+}
+
+TEST_CASE("FALD core governor: the stutter guard caps back-to-back overruns at once, not a lone spike on an idle desktop") {
+    {   // 60 Hz, 20 ms runs back to back: the third caps (no window, and no dwell after a release)
+        FaldCoreGovernor g = Running(16.667);
+        double t = Feed(g, 0.0, 2, 20.0, 20000.0);
+        CHECK(g.State() == FaldCoreGovState::Running);
+        t = Feed(g, t, 1, 20.0, 20000.0);
+        CHECK(g.State() == FaldCoreGovState::Capped);
+        // released (cheap, after the dwell) ...
+        t = Feed(g, t, 600, 16.667, 500.0);
+        REQUIRE(g.State() == FaldCoreGovState::Running);
+        // ... and three overruns right after the release cap at once, dwell or not
+        Feed(g, t, 3, 20.0, 20000.0);
+        CHECK(g.State() == FaldCoreGovState::Capped);
+    }
+    {   // an iGPU at 4K: 0.4 s runs, the presents GPU-bound 0.4 s apart (> 4 refreshes, but the run itself fills the gap)
+        FaldCoreGovernor g = Running(16.667);
+        Feed(g, 0.0, 3, 400.0, 400000.0);
+        CHECK(g.State() == FaldCoreGovState::Capped);
+    }
+    {   // idle: 68 ms spikes (another app's GPU work, a clock change) a second apart — 40 in a row, 6.8 % of the GPU
+        FaldCoreGovernor g = Running(16.667);
+        bool everCapped = false;
+        double t = 0.0;
+        for (int i = 0; i < 40; i++) { t = Feed(g, t, 1, 1000.0, 68000.0); if (g.State() != FaldCoreGovState::Running) everCapped = true; }
+        CHECK_FALSE(everCapped);
+        CHECK(g.DutyP90() == doctest::Approx(68000.0 * 16.667 / 1000.0));
+    }
+    {   // spikes 300 ms apart (> 4 refreshes and > 4 x 68 ms): not back to back
+        FaldCoreGovernor g = Running(16.667);
+        double t = Feed(g, 0.0, 1, 300.0, 1000.0);
+        Feed(g, t, 5, 300.0, 68000.0);
+        CHECK(g.State() == FaldCoreGovState::Running);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // WARP: a held run keeps the fields, reproduces the output on the same frame, leaves no residue (the overlay; the hook:
 // test_fald_hook.cpp)
 // ---------------------------------------------------------------------------------------------------------------------
@@ -357,4 +557,129 @@ TEST_CASE("FALD core governor: a held run keeps the fields, reproduces the outpu
         CHECK(lay.ctx.fald->coreGov.State() == FaldCoreGovState::Running);
     }
     g_faldCoreHoldOverride = saved;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The timing ring on WARP: three stamps per slot; core = total = end - start, star = stamp 1 - start; the old layout's
+// stamps 2 .. 6 are no-ops; a slot begun and never ended never yields a sample and does not jam the ring
+// ---------------------------------------------------------------------------------------------------------------------
+namespace {
+
+struct TimingWarp {
+    ID3D11Device* dev = nullptr; ID3D11DeviceContext* ic = nullptr;
+    ID3D11Texture2D* tex = nullptr; ID3D11RenderTargetView* rtv = nullptr;
+    bool ok = false;
+    TimingWarp() {
+        D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &fl, 1, D3D11_SDK_VERSION, &dev, nullptr, &ic))) return;
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = 1024; td.Height = 1024; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        ok = SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &tex)) && SUCCEEDED(dev->CreateRenderTargetView(tex, nullptr, &rtv));
+    }
+    ~TimingWarp() {
+        if (rtv) rtv->Release();
+        if (tex) tex->Release();
+        if (ic) { ic->ClearState(); ic->Flush(); ic->Release(); }
+        if (dev) dev->Release();
+    }
+    void Work(int clears) {
+        for (int i = 0; i < clears; i++) { const float c[4] = { 0.1f * (float)i, 0.5f, 0.25f, 1.0f }; ic->ClearRenderTargetView(rtv, c); }
+    }
+    // a full run as both hosts stamp it: star work, stamps 1 + 2, round 0, 3 + 4, round 1, 5 + 6, the pixel pass, End
+    int Run(FaldCoreTiming* t, void* owner, int starClears, int restClears) {
+        const int slot = FaldCoreTimingBegin(t, ic, owner);
+        if (slot < 0) return slot;
+        Work(starClears);
+        FaldCoreTimingStamp(t, ic, slot, 1); FaldCoreTimingStamp(t, ic, slot, 2);
+        Work(restClears);
+        FaldCoreTimingStamp(t, ic, slot, 3); FaldCoreTimingStamp(t, ic, slot, 4);
+        Work(restClears);
+        FaldCoreTimingStamp(t, ic, slot, 5); FaldCoreTimingStamp(t, ic, slot, 6);
+        Work(restClears);
+        FaldCoreTimingEnd(t, ic, slot);
+        return slot;
+    }
+    // everything finished so far (the GPU is WARP: a flush and a few polls); stops once `want` samples came back
+    unsigned int Drain(FaldCoreTiming* t, FaldCoreTimingSample* out, unsigned int maxOut, unsigned int want) {
+        unsigned int n = 0;
+        for (int i = 0; i < 20000 && n < want; i++) {
+            ic->Flush();
+            n += FaldCoreTimingCollect(t, ic, out + n, maxOut - n);
+            if (n < want) std::this_thread::yield();
+        }
+        return n;
+    }
+};
+
+}  // namespace
+
+TEST_CASE("FALD core timing: three stamps per slot; core = total = end - start, star = stamp 1 - start (WARP)") {
+    static_assert(FaldCoreTiming::kStamps == 3, "start, after the starfield, end");
+    CHECK(FaldCoreTiming::kStamps == 3);
+    TimingWarp w;
+    REQUIRE(w.ok);
+    FaldCoreTiming t;
+    REQUIRE(FaldCoreTimingCreate(&t, w.dev));
+    for (int s = 0; s < FaldCoreTiming::kSlots; s++) {
+        CHECK(t.dj[s] != nullptr);
+        for (int k = 0; k < FaldCoreTiming::kStamps; k++) CHECK(t.ts[s][k] != nullptr);
+    }
+    int ownerA = 0, ownerB = 0, ownerX = 0;
+    FaldCoreTimingSample smp[FaldCoreTiming::kSlots] = {};
+    {   // one run: one sample, credited to its owner; core == total exactly, 0 <= star <= total
+        REQUIRE(w.Run(&t, &ownerA, 4, 40) >= 0);
+        const unsigned int n = w.Drain(&t, smp, FaldCoreTiming::kSlots, 1);
+        REQUIRE(n == 1u);
+        CHECK(smp[0].owner == &ownerA);
+        CHECK(smp[0].coreUs == smp[0].totalUs);
+        CHECK(smp[0].totalUs >= 0.0);
+        CHECK(smp[0].totalUs < 10e6);
+        CHECK(smp[0].starUs >= 0.0);
+        CHECK(smp[0].starUs <= smp[0].totalUs);
+        CHECK(FaldCoreTimingCollect(&t, w.ic, smp, FaldCoreTiming::kSlots) == 0u);   // read once
+    }
+    {   // stamps outside the layout and slots outside the ring do nothing (no crash, no stray query)
+        const int slot = FaldCoreTimingBegin(&t, w.ic, &ownerB);
+        REQUIRE(slot >= 0);
+        FaldCoreTimingStamp(&t, w.ic, slot, 0);
+        FaldCoreTimingStamp(&t, w.ic, slot, 7);
+        FaldCoreTimingStamp(&t, w.ic, slot, -1);
+        FaldCoreTimingStamp(&t, w.ic, -1, 1);
+        FaldCoreTimingStamp(&t, w.ic, FaldCoreTiming::kSlots, 1);
+        FaldCoreTimingEnd(&t, w.ic, -1);
+        FaldCoreTimingEnd(&t, w.ic, FaldCoreTiming::kSlots);
+        FaldCoreTimingStamp(&t, w.ic, slot, 1);
+        FaldCoreTimingEnd(&t, w.ic, slot);
+        FaldCoreTimingEnd(&t, w.ic, slot);                             // a second End: nothing (the slot is closed)
+        REQUIRE(w.Drain(&t, smp, FaldCoreTiming::kSlots, 1) == 1u);
+        CHECK(smp[0].owner == &ownerB);
+        CHECK(smp[0].coreUs == smp[0].totalUs);
+    }
+    {   // a run abandoned after Begin (Cancel) and one abandoned without a word (healed by the next Begin on its slot):
+        // neither yields a sample; the ring keeps timing
+        const int c = FaldCoreTimingBegin(&t, w.ic, &ownerX);
+        REQUIRE(c >= 0);
+        w.Work(2);
+        FaldCoreTimingCancel(&t, w.ic, c);
+        CHECK_FALSE(t.open[c]);
+        CHECK_FALSE(t.inFlight[c]);
+        const int a = FaldCoreTimingBegin(&t, w.ic, &ownerX);         // never ended
+        REQUIRE(a >= 0);
+        CHECK(t.open[a]);
+        CHECK(w.Drain(&t, smp, FaldCoreTiming::kSlots, 1) == 0u);
+        unsigned int good = 0, stray = 0;
+        for (int i = 0; i < 3 * FaldCoreTiming::kSlots; i++) {         // wraps over both abandoned slots
+            REQUIRE(w.Run(&t, &ownerA, 1, 4) >= 0);
+            const unsigned int n = w.Drain(&t, smp, FaldCoreTiming::kSlots, 1);
+            for (unsigned int k = 0; k < n; k++) { if (smp[k].owner == &ownerA) good++; else stray++; }
+        }
+        CHECK(good == 3u * (unsigned int)FaldCoreTiming::kSlots);
+        CHECK(stray == 0u);
+        for (int s = 0; s < FaldCoreTiming::kSlots; s++) CHECK_FALSE(t.open[s]);
+    }
+    FaldCoreTimingRelease(&t);
+    CHECK_FALSE(t.ok);
+    CHECK(FaldCoreTimingBegin(&t, w.ic, &ownerA) == -1);
 }

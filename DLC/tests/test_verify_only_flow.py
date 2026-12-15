@@ -897,9 +897,13 @@ def _sdr_in_hdr_panel(white: float = 116.0) -> SyntheticPanel:
 
 
 def _hdr_display_with_layers(tmp_path: Path) -> CalibrationController:
+    import struct
     ctrl = CalibrationController.mock()
     ctrl.set_hdr(0, True)
     _seed_stack(ctrl, mode="HDR", cube=_cube(tmp_path / "hdr_installed.cube"))
+    panel = tmp_path / "hdr_fald_panel.bin"
+    panel.write_bytes(struct.pack("<I", 0x464C4431) + bytes(31 * 4))
+    ctrl.call("runtime.set_fald_params", {"monitor": 0, "mode": "HDR", "params_path": str(panel)})
     ctrl.set_layers(0, "HDR", desktop_gamma=True, fald=True, tonemap=True)
     return ctrl
 

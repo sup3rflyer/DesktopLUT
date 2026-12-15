@@ -288,6 +288,33 @@ TEST_CASE("CalibSnapshot: two displays in one session each keep their own origin
     CHECK(live[1].sdrPath == L"C:\\luts\\b.cube");
 }
 
+TEST_CASE("CalibSnapshot: a FALD view on at enter does not come back with the restore") {
+    // debugMode is transient (never persisted): a view the user had on when DLC entered must not be put back by
+    // calibration.exit(restore_snapshot=true). Everything else of the FALD settings is restored.
+    std::vector<MonitorSettings> live = { CsUser(kA, 0, L"C:\\luts\\a.cube") };
+    live[0].hdrColorCorrection.fald.paramsPath = L"C:\\fald\\pa32_hdr.fld";
+    live[0].hdrColorCorrection.fald.debugMode = 1;
+    live[0].hdrColorCorrection.fald.pedMode = 1;
+    live[0].sdrColorCorrection.fald.paramsPath = L"C:\\fald\\pa32_sdr.fld";
+    live[0].sdrColorCorrection.fald.debugMode = 4;
+    CalibSnapshotStore store;
+    store.Enter(live, 0, true, 1000);
+    REQUIRE(store.captures.size() == 1);
+    CHECK(store.captures[0].settings.hdrColorCorrection.fald.debugMode == 0);
+    CHECK(store.captures[0].settings.sdrColorCorrection.fald.debugMode == 0);
+    CsClear(live[0], true);
+    live[0].hdrColorCorrection.fald.debugMode = 2;   // a view set during the session ends with it too
+    const CalibRestorePlan plan = PlanCalibRestore(store, live);
+    REQUIRE(plan.steps.size() == 1);
+    RestoreCapturedSettings(live[0], store.captures[plan.steps[0].capture].settings);
+    CHECK(live[0].hdrColorCorrection.fald.debugMode == 0);
+    CHECK(live[0].sdrColorCorrection.fald.debugMode == 0);
+    CHECK(live[0].hdrColorCorrection.fald.enabled);
+    CHECK(live[0].hdrColorCorrection.fald.pedMode == 1);
+    CHECK(live[0].hdrColorCorrection.fald.paramsPath == L"C:\\fald\\pa32_hdr.fld");
+    CHECK(live[0].sdrColorCorrection.fald.paramsPath == L"C:\\fald\\pa32_sdr.fld");
+}
+
 TEST_CASE("CalibSnapshot: an out-of-range monitor captures nothing") {
     std::vector<MonitorSettings> live = { CsUser(kA, 0, L"C:\\luts\\a.cube") };
     CalibSnapshotStore store;

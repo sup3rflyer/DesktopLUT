@@ -7,22 +7,28 @@ plans one meter spot needs, assembles the reads into the fit datasets, fits the
 work guide §1), reports the held-out accuracy the LLM judges, and provides a synthetic panel so the
 whole chain runs under ``--simulate``.
 
-What the pass measures (one meter spot, ≈ 35–45 min on an i1D3; the research probe took ≈ 3 h):
+What the pass measures (one meter spot, ≈ 40 min on an i1D3 of which ≈ 21 are reads; ``--express`` ≈ 16 min of reads;
+an SDR run that inherits an HDR run's panel geometry ≈ 9 — :func:`plan_summary`; the research probe took ≈ 3 h). Distances below are the PA32UCXR's (80 x 45-px
+zones at 0.1845 mm/px); on another panel they follow its zone pitch (:func:`zone_scale`, :func:`area_scale`):
 
-======  ==========================================================  ================================
-phase   patterns                                                    yields
-======  ==========================================================  ================================
-register  black; whole cells at ±2/±3 columns, full rows at ±5/±6   sensor position (self-registration)
-grid      grey field, window edge stepped 5 px across the nearest   origin phase of the spec grid
+========  =========================================================  ================================
+phase     patterns                                                   yields
+========  =========================================================  ================================
+register  black; on a grey field a bright window's left (top) edge   sensor position (self-registration)
+          stepped across the nominal sensor x (y)
+grid      grey field, a bar's near edge stepped across the first     origin phase of the spec grid
           cell boundary right of / below the meter
-drive     white + R/G/B full fields; flat-field sweep; a small       white_nits, chan_weights, the SDR
-          window in a black cell at 7 levels (leak ∝ drive);         gamma, drive_curve, A0, tmin,
-          size ramp + slivers; hole; peak windows on the meter        peak-size law
-leak      code-0 field: window at 5 gaps × R/L/U/D, 4 diagonals      K_true (Stage A)
-rings     grey-10 rings at 8 gaps × R/L, 6 × U/D, fine 90–200 px     K_est: scale, phase, aniso (Stage B)
-          + grey-5 / grey-20 rings (held out)
+drive     white + R/G/B full fields; flat-field sweep; a window at   white_nits, chan_weights, the SDR
+          the keep-out gap on black at 6 levels (leak ∝ drive);      gamma, drive_curve, A0, tmin
+          size ramp + slivers in one cell; holes; peak windows       (hole / peak: evidence, fitted
+          on the meter                                               only with a boost table)
+leak      code-0 field: window at 5 gaps R/L, 4 gaps U/D, 4 corners  K_true (Stage A)
+rings     grey-10 rings at 8 gaps R/L, 6 U/D, a 1/8-cell fine sweep  K_est: scale, phase, aniso; A0 and
+          across one cell; area + drive windows; grey-5 / grey-20    the drive exponent through the
+          rings at the near gaps (held out)                          ring (Stage B)
 heldout   diagonal rings, superposition, R/G/B/orange fields         predictions FROZEN first, then read
-======  ==========================================================  ================================
+verify    flats + rings OFF / identity / ON with the exported file   the acceptance scorecard
+========  =========================================================  ================================
 
 The camera pass of the research programme is not needed: every shipped parameter came from the
 meter; the LED sits at the geometric cell centre (probe §26, assumed here) and the fit's held-out
@@ -69,6 +75,83 @@ FINE_STEPS_PER_CELL = 8
 BAR_MM = (40 * PROART_PX_MM, 600 * PROART_PX_MM)
 RAMP_MM = 320 * PROART_PX_MM
 RAMP_STRIP_MM = 8 * PROART_PX_MM
+
+# Every other PA32-pixel number of the plans and the fit (leak / ring gaps, window sizes, slivers, holes, peak windows,
+# the registration sweep, the A0 / kernel / aperture / phase boxes) is expressed in the PA32UCXR's zones and converted to
+# the panel's: a 65-inch 16x9 TV has 240-px zones (57 600 px², 16x the PA32's 3600), a 96x54 4K panel 40-px ones. The
+# factors (:func:`zone_scale`, :func:`area_scale`, :func:`fit_scale`) are snapped to exactly 1 within GEOM_SNAP of the
+# PA32, so every PA32 / quarter-PA32 plan and fit keeps its numbers bit for bit (the HW-validated recipe).
+PA32_CELL_PX = (80.0, 45.0)
+PA32_PITCH_MM = PA32_CELL_PX[0] * PROART_PX_MM
+GEOM_SNAP = 0.02
+WINDOW_PX = 200                        # the PA32's window: 2.5 zones wide
+HOLE_MAX_FRAC = 0.6                    # a scaled hole / peak window never exceeds this share of the shorter side
+
+
+def _snap(f: float) -> float:
+    return 1.0 if abs(float(f) - 1.0) <= GEOM_SNAP else float(f)
+
+
+def zone_scale(g: "PanelGeometry") -> float:
+    """The panel's zone width over the PA32's (panel px), snapped to 1 within :data:`GEOM_SNAP`: distances that are
+    measured in zones (gaps, window sizes) follow it."""
+    return _snap(g.cell_w / PA32_CELL_PX[0])
+
+
+def area_scale(g: "PanelGeometry") -> float:
+    """The panel's zone AREA over the PA32's (80 x 45 = 3600 px²), snapped to 1: the in-zone area probes (slivers, size
+    ramp, ring area windows) and A0 follow it (their linear sizes by its square root)."""
+    return _snap(g.cell_w * g.cell_h / (PA32_CELL_PX[0] * PA32_CELL_PX[1]))
+
+
+def pixel_scale(g: "PanelGeometry") -> float:
+    """The PA32's pixel pitch over the panel's, snapped to 1: physical lengths in px (the meter's aperture and the
+    registration sweep that must cross it) follow it."""
+    return _snap(PROART_PX_MM / g.px_mm)
+
+
+def zpx(g: "PanelGeometry", px: float) -> int:
+    """A PA32-pixel plan distance in this panel's px at the same distance in ZONES (identity on the PA32)."""
+    return max(1, int(round(float(px) * zone_scale(g))))
+
+
+def apx(g: "PanelGeometry", px: float) -> int:
+    """A PA32-pixel in-zone size at the same share of the zone AREA (identity on the PA32)."""
+    return max(1, int(round(float(px) * math.sqrt(area_scale(g)))))
+
+
+def max_gap(g: "PanelGeometry", axis: str, size: float) -> Optional[int]:
+    """The farthest gap a ``size``-px window reaches from the PANEL CENTRE along ``axis`` ("h" / "v") with a quarter
+    zone to spare (a nominal meter sits a few px off the centre). None on the PA32 (its ladders are pinned and fit)."""
+    if zone_scale(g) == 1.0:
+        return None
+    ext, cell = (g.width, g.cell_w) if axis == "h" else (g.height, g.cell_h)
+    return int(math.floor(ext / 2.0 - size - 0.25 * cell))
+
+
+def scaled_gaps(g: "PanelGeometry", gaps: Sequence[float], min_gap: int, *, limit: Optional[float] = None) -> list[int]:
+    """A PA32 gap ladder in this panel's zones, nearest first. Gaps inside the keep-out are dropped (as on the PA32 —
+    its 110-px ring sits inside the 120-px keep-out); a RESCALED ladder that lost points to the keep-out starts at the
+    keep-out itself, so a dense panel (zones far smaller than the meter body) still gets its nearest measurable gap.
+    ``limit`` (:func:`max_gap`; rescaled ladders only): gaps beyond what the panel holds from its centre become that
+    farthest gap (a 65-inch 16x9 TV has 8 zones from its centre to the edge, the PA32's 900-px gap is 11 of its zones) —
+    the ladder keeps its far point instead of losing it to the panel edge."""
+    s = zone_scale(g)
+    vals = sorted({zpx(g, v) for v in gaps})
+    out = [v for v in vals if v >= min_gap]
+    if s != 1.0 and len(out) < len(vals) and (not out or out[0] > min_gap):
+        out.insert(0, int(min_gap))
+    if s != 1.0 and limit is not None and limit >= min_gap:
+        out = sorted({min(v, int(limit)) for v in out})
+    return out
+
+
+def _capped(g: "PanelGeometry", px: float) -> float:
+    """A scaled on-meter size (hole, peak window) capped at :data:`HOLE_MAX_FRAC` of the shorter side (never on the PA32:
+    a rescaled ladder only)."""
+    if zone_scale(g) == 1.0:
+        return px
+    return min(float(px), HOLE_MAX_FRAC * min(g.width, g.height))
 
 
 # ---------------------------------------------------------------------------- geometry
@@ -196,9 +279,13 @@ class PanelGeometry:
         """A :class:`FaldParams` carrying this geometry (and a scale giving integer reduced cells)."""
         scale, w, h = choose_scale(self.width, self.height, self.cols, self.rows)
         # a rescaled canvas keeps the panel's physical size: px_mm shrinks/grows with it
-        kw = dict(width=w, height=h, cols=self.cols, rows=self.rows, px_mm=self.px_mm * self.width / w, scale=scale,
+        px_mm_c = self.px_mm * self.width / w
+        f_ap = _snap(PROART_PX_MM / px_mm_c)                                          # the aperture is a physical size
+        f_area = _snap((w / self.cols) * (h / self.rows) / (PA32_CELL_PX[0] * PA32_CELL_PX[1]))   # A0 follows the zone
+        kw = dict(width=w, height=h, cols=self.cols, rows=self.rows, px_mm=px_mm_c, scale=scale,
                   transfer=self.transfer, code_bits=self.bit_depth, white_nits=self.white_nits,
-                  sdr_gamma=self.sdr_gamma, est_support_cells=5, aperture_px=60.0)
+                  sdr_gamma=self.sdr_gamma, est_support_cells=5, aperture_px=60.0 * f_ap,
+                  stat_area0_px2=STAGE_A_X0["stat_area0_px2"] * f_area)
         kw.update(over)
         return FaldParams(**kw)
 
@@ -279,11 +366,11 @@ def _drop_offpanel(pats: list) -> list:
     return keep
 
 
-def plan_dropped(g: "PanelGeometry") -> dict[str, int]:
+def plan_dropped(g: "PanelGeometry", *, express: bool = False) -> dict[str, int]:
     """How many patterns each plan loses to the panel edge at this meter position (preflight evidence)."""
     out = {}
     for name, fn in PLANS.items():
-        raw = fn.__wrapped__(g) if hasattr(fn, "__wrapped__") else None
+        raw = fn.__wrapped__(g, **_plan_kwargs(fn, express=express)) if hasattr(fn, "__wrapped__") else None
         if raw is None:
             continue
         out[name] = len(raw) - len(_drop_offpanel(raw))
@@ -292,36 +379,59 @@ def plan_dropped(g: "PanelGeometry") -> dict[str, int]:
 
 REG_SPAN_PX = 100          # must exceed the aperture radius (~55 px ring-fit) + the placement error so both plateaus are reached
 REG_STEP_PX = 10
+REG_MIN_SPAN_PX = 40
+EXPRESS_STEP_FACTOR = 2    # --express: registration / grid sweeps at twice the step (half the reads, same span)
 
 
-def plan_register(g: PanelGeometry, level_nits: float = RING_MAIN_NITS) -> list[Pattern]:
+def register_sweep(g: "PanelGeometry", express: bool = False) -> tuple[int, int]:
+    """(span, step) px of the registration sweep: the PA32's ±100 px in 10-px steps, in physical size (the aperture and
+    the placement error are physical: :func:`pixel_scale`), never narrower than ±40 px; ``express`` doubles the step."""
+    s = pixel_scale(g)
+    span = max(REG_MIN_SPAN_PX, int(round(REG_SPAN_PX * s)))
+    step = max(1, int(round(REG_STEP_PX * s)))
+    if express:
+        step *= EXPRESS_STEP_FACTOR
+    span = (span // step) * step                     # the sweep lands on the nominal spot and on both ends
+    return span, step
+
+
+def plan_register(g: PanelGeometry, level_nits: float = RING_MAIN_NITS, express: bool = False) -> list[Pattern]:
     """Sensor self-registration, kernel-free: on a grey field a bright window's LEFT edge is stepped across
     the nominal sensor x (then its TOP edge across y). The reading follows the aperture's coverage — an
     S-curve whose midpoint is the sensor centre and whose 10–90 % width is the effective aperture. Bright
     reads, ~1 min, valid in SDR and HDR (the earlier kernel-ratio method was degenerate with the firmware's
-    sample phase on a grey field and needed code-0 leaks on black — unmeasurable at SDR white)."""
+    sample phase on a grey field and needed code-0 leaks on black — unmeasurable at SDR white).
+    The sweep is :func:`register_sweep` (``express``: twice the step)."""
     fc = g.grey(level_nits)
     bg = _bg(fc)
     win = g.grey(0.5 * g.white_nits)
     size = max(600, int(7 * g.cell_w))
     mx, my = g.meter
+    span, step = register_sweep(g, express)
     pats = [Pattern("REG:black", "register", [_bg((0, 0, 0))], (0, 0, 0), "aux", note="full-field black (meter floor)"),
             Pattern("REG:ref", "register", [bg], fc, "aux", note="field alone")]
-    for d in range(-REG_SPAN_PX, REG_SPAN_PX + 1, REG_STEP_PX):
+    for d in range(-span, span + 1, step):
         pats.append(Pattern(f"REG:x{d:+d}", "register", [bg, (win, g.rect(mx + d, my - size / 2, size, size))], fc, "aux",
                             note=f"window left edge at x={mx + d}", meta={"axis": "x", "edge_px": mx + d, "d": d}))
-    for d in range(-REG_SPAN_PX, REG_SPAN_PX + 1, REG_STEP_PX):
+    for d in range(-span, span + 1, step):
         pats.append(Pattern(f"REG:y{d:+d}", "register", [bg, (win, g.rect(mx - size / 2, my + d, size, size))], fc, "aux",
                             note=f"window top edge at y={my + d}", meta={"axis": "y", "edge_px": my + d, "d": d}))
     pats.append(Pattern("REG:ref_end", "register", [bg], fc, "aux", note="drift"))
     return pats
 
 
-def plan_grid(g: PanelGeometry, level_nits: float = 5.0, step_px: int = 5, span_px: int = 30) -> list[Pattern]:
+def plan_grid(g: PanelGeometry, level_nits: float = 5.0, step_px: Optional[int] = None, span_px: Optional[int] = None,
+              express: bool = False) -> list[Pattern]:
     """Origin-phase check of the spec grid: on a grey field, a window whose near edge is stepped ``step_px``
     across the first cell boundary beyond the keep-out, right of (x) and below (y) the meter. The ring
     reading steps where the edge crosses the boundary; the step position vs the spec boundary is the
-    origin offset (0 on the ProArt). Grey 5 nits: the ring is deeper at low grey (ProArt grey-5 +10 %, grey-10 +7 %)."""
+    origin offset (0 on the ProArt). Grey 5 nits: the ring is deeper at low grey (ProArt grey-5 +10 %, grey-10 +7 %).
+    The transition is a ramp of width A0 / cell, i.e. proportional to the zone size: the PA32's ±30 px in 5-px steps
+    follow :func:`zone_scale` (``express``: twice the step)."""
+    if step_px is None:
+        step_px = max(1, int(round(5 * zone_scale(g)))) * (EXPRESS_STEP_FACTOR if express else 1)
+    if span_px is None:
+        span_px = max(step_px * 3, (int(round(30 * zone_scale(g))) // step_px) * step_px)
     fc = g.grey(level_nits)
     bg = _bg(fc)
     c, r = g.meter_cell
@@ -346,13 +456,26 @@ def plan_grid(g: PanelGeometry, level_nits: float = 5.0, step_px: int = 5, span_
 
 DRIVE_FRACTIONS = (0.01, 0.03, 0.1, 0.3, 0.6, 1.0)          # of white: the drive-curve levels
 FLAT_FRACTIONS = (0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.4, 0.7, 1.0)   # of white: the EOTF sweep
+EXPRESS_FLAT_FRACTIONS = (0.01, 0.05, 0.2, 0.4, 1.0)                  # --express: still >= 3 points for the SDR gamma
+SIZE_RAMP_PX = (10, 20, 40, 80, 160, 320)
+EXPRESS_SIZE_RAMP_PX = (10, 40, 160, 320)
+SLIVERS_PX = ((10, 40), (20, 20), (40, 20), (40, 40))     # + the whole cell
+HOLE_PX = (300, 600, 1200)
+EXPRESS_HOLE_PX = (600,)
+PEAK_PX = (40, 160, 320, 640)
+EXPRESS_PEAK_PX = (40, 320)
+# the drive groups read on BLACK (or, for the holes / peak windows, the pedestal / the meter's own zones): an SDR run that
+# inherits an HDR run's K_true (`--inherit`) does not fit Stage A and skips them
+DARK_DRIVE_GROUPS = ("lda_lum", "lda_size", "sliver", "hole", "peak")
 
 
-def plan_drive(g: PanelGeometry) -> list[Pattern]:
+def plan_drive(g: PanelGeometry, express: bool = False, dark: bool = True) -> list[Pattern]:
     """White / R / G / B full fields (white_nits, chan_weights); flat-field EOTF sweep (the SDR gamma;
-    HDR: PQ tracking evidence); a 40-px window in a black cell ≥ 2 columns right of the meter at 6 levels
-    (its leak at the meter ∝ the cell's drive → drive_curve); size ramp + slivers in that cell (the area
-    statistic / A0); black hole in a bright field (tmin); white windows ON the meter (peak-size law)."""
+    HDR: PQ tracking evidence); a 200-px window at the keep-out gap on black at 6 levels (its leak at the meter ∝ the
+    cell's drive → drive_curve); size ramp + slivers in the first cell past the keep-out (the area statistic / A0); black
+    holes in a bright field (tmin); white windows ON the meter (peak-size law). Sizes follow the zone
+    (:func:`zpx` / :func:`apx`). ``express`` thins the flat sweep, the size ramp, the holes and the peak windows;
+    ``dark=False`` (an inherited K_true) keeps only the full fields and the flat sweep."""
     black = _bg((0, 0, 0))
     W = g.white
     c, r = g.meter_cell
@@ -365,60 +488,82 @@ def plan_drive(g: PanelGeometry) -> list[Pattern]:
     pats = [Pattern("DRV:white", "white", [(W, FULL)], W, "abs", note="full-field white")]
     for ch, code in (("R", (g.max_code, 0, 0)), ("G", (0, g.max_code, 0)), ("B", (0, 0, g.max_code))):
         pats.append(Pattern(f"DRV:{ch}", "primaries", [(code, FULL)], code, "aux", note=f"full-field {ch}", meta={"ch": ch}))
-    for f in FLAT_FRACTIONS:
+    for f in (EXPRESS_FLAT_FRACTIONS if express else FLAT_FRACTIONS):
         code = g.grey(f * g.white_nits)
         pats.append(Pattern(f"DRV:flat{f:g}", "flat", [_bg(code)], code, "aux", note=f"flat {f:g}·white", meta={"fraction": f, "code": code[0]}))
     pats.append(Pattern("DRV:black", "flat", [black], (0, 0, 0), "aux", note="full-field black (floor)", meta={"fraction": 0.0, "code": 0}))
-    # drive curve: a 200-px window at the keep-out gap (area-saturated → the cell drives at the window's
+    if dark:
+        _drive_dark(g, pats, src, sx0, sy0, express)
+    pats.append(Pattern("DRV:black_end", "flat", [black], (0, 0, 0), "aux", note="drift"))
+    return pats
+
+
+def _drive_dark(g: PanelGeometry, pats: list, src: tuple[int, int], sx0: float, sy0: float, express: bool) -> None:
+    black = _bg((0, 0, 0))
+    W = g.white
+    win = zpx(g, WINDOW_PX)
+    # drive curve: a window at the keep-out gap (area-saturated → the cell drives at the window's
     # level) at fractions of white; its leak at the meter ∝ drive. Dark reads: usable when the code-0 leak
     # is above the meter floor (HDR panels); the stage falls back to the ring version otherwise.
     for f in DRIVE_FRACTIONS:
         code = g.white if f >= 1.0 else g.grey(f * g.white_nits)     # the top point is FULL drive (code max), not the planned white
-        pats.append(Pattern(f"DRV:lum{f:g}", "lda_lum", [black, (code, g.window(g.min_gap_h, 200, "R"))], (0, 0, 0), "abs",
-                            note=f"200px window at gap {g.min_gap_h} R at {f:g}·white", meta={"fraction": f, "size_px": 200}))
+        pats.append(Pattern(f"DRV:lum{f:g}", "lda_lum", [black, (code, g.window(g.min_gap_h, win, "R"))], (0, 0, 0), "abs",
+                            note=f"{win}px window at gap {g.min_gap_h} R at {f:g}·white", meta={"fraction": f, "size_px": win}))
     # size ramp (area statistic): anchored top-left in the source cell, growing right/down
-    for s in (10, 20, 40, 80, 160, 320):
+    for s in sorted({apx(g, s0) for s0 in (EXPRESS_SIZE_RAMP_PX if express else SIZE_RAMP_PX)}):
         pats.append(Pattern(f"DRV:size{s}", "lda_size", [black, (W, g.rect(sx0, sy0, s, s))], (0, 0, 0), "abs",
                             note=f"{s}px white in cell {src}", meta={"size_px": s}))
-    # slivers inside one cell: equal-area shapes must read alike (area law), area steps set A0
+    # slivers inside one cell: equal-area shapes must read alike (area law), area steps set A0 (sizes at the PA32's share
+    # of the zone area, never taller than the zone)
     cx1 = (src[0] + 1) * g.cell_w
     cyc = src[1] * g.cell_h + g.cell_h / 2
-    for w, h in ((10, 40), (20, 20), (40, 20), (40, 40), (int(g.cell_w), int(g.cell_h))):
+    slivers = [(min(apx(g, w), int(g.cell_w)), min(apx(g, h), int(g.cell_h))) for w, h in SLIVERS_PX]
+    slivers.append((int(g.cell_w), int(g.cell_h)))
+    seen: set = set()
+    for w, h in slivers:
+        if (w, h) in seen:
+            continue
+        seen.add((w, h))
         pats.append(Pattern(f"DRV:sliver{w}x{h}", "sliver", [black, (W, g.rect(cx1 - w, cyc - h / 2, w, h))], (0, 0, 0), "abs",
                             note=f"{w}x{h} px at the cell's right edge", meta={"w": w, "h": h}))
     # hole: black square on the meter in a bright field (the pedestal seen from the other side)
     hf = g.grey(0.1 * g.white_nits)
     pats.append(Pattern("DRV:hole_black", "hole", [black], (0, 0, 0), "aux", note="black reference"))
-    for s in (300, 600, 1200):
+    for s in sorted({int(round(_capped(g, max(zpx(g, s0), 2 * g.min_gap_h)))) for s0 in (EXPRESS_HOLE_PX if express else HOLE_PX)}):
         pats.append(Pattern(f"DRV:hole{s}", "hole", [_bg(hf), ((0, 0, 0), g.rect(g.meter[0] - s / 2, g.meter[1] - s / 2, s, s))], (0, 0, 0), "abs",
                             note=f"{s}px hole in a 0.1·white field", meta={"size_px": s}))
     # peak windows on the meter
-    for s in (40, 160, 320, 640):
+    for s in sorted({int(round(_capped(g, zpx(g, s0)))) for s0 in (EXPRESS_PEAK_PX if express else PEAK_PX)}):
         pats.append(Pattern(f"DRV:peak{s}", "peak", [black, (W, g.rect(g.meter[0] - s / 2, g.meter[1] - s / 2, s, s))], W, "abs",
                             note=f"{s}px white ON the meter", meta={"size_px": s}))
-    pats.append(Pattern("DRV:black_end", "flat", [black], (0, 0, 0), "aux", note="drift"))
-    return pats
 
 
 LEAK_GAPS_H = (120, 180, 300, 480, 900)
 LEAK_GAPS_V = (200, 300, 480, 900)
+EXPRESS_LEAK_GAPS_H = (120, 300, 900)
+EXPRESS_LEAK_GAPS_V = (200, 480, 900)
+LEAK_DIAG_TAGS = ("DR", "DL", "UR", "UL")
+EXPRESS_LEAK_DIAG_TAGS = ("DR", "UL")       # one corner pair: the p-norm's diagonal evidence, mirrored
 
 
-def plan_leak(g: PanelGeometry) -> list[Pattern]:
+def plan_leak(g: PanelGeometry, express: bool = False) -> list[Pattern]:
     """Code-0 field, a white window at increasing gaps in four directions + four diagonal corners:
-    the raw leak profile (K_true, Stage A). Gaps below the keep-out are dropped."""
+    the raw leak profile (K_true, Stage A). Gaps follow the zone (:func:`scaled_gaps`); gaps below the keep-out are
+    dropped. ``express``: three gaps per direction and two corners."""
     black = _bg((0, 0, 0))
     W = g.white
-    size = 200
+    size = zpx(g, WINDOW_PX)
+    gh = scaled_gaps(g, EXPRESS_LEAK_GAPS_H if express else LEAK_GAPS_H, g.min_gap_h, limit=max_gap(g, "h", size))
+    gv = scaled_gaps(g, EXPRESS_LEAK_GAPS_V if express else LEAK_GAPS_V, g.min_gap_v, limit=max_gap(g, "v", size))
     pats = [Pattern("LEAK:black", "leak0", [black], (0, 0, 0), "aux", note="reference")]
-    for side, gaps, mn in (("R", LEAK_GAPS_H, g.min_gap_h), ("L", LEAK_GAPS_H, g.min_gap_h), ("D", LEAK_GAPS_V, g.min_gap_v), ("U", LEAK_GAPS_V, g.min_gap_v)):
+    for side, gaps, mn in (("R", gh, g.min_gap_h), ("L", gh, g.min_gap_h), ("D", gv, g.min_gap_v), ("U", gv, g.min_gap_v)):
         for gap in gaps:
             if gap < mn:
                 continue
             pats.append(Pattern(f"LEAK:{side}{gap}", "leak0", [black, (W, g.window(gap, size, side))], (0, 0, 0), "abs",
                                 note=f"gap {gap}px {side}", meta={"side": side, "gap": gap}))
-    for tag in ("DR", "DL", "UR", "UL"):
-        gap = max(240, g.min_gap_v)
+    for tag in (EXPRESS_LEAK_DIAG_TAGS if express else LEAK_DIAG_TAGS):
+        gap = max(zpx(g, 240), g.min_gap_v)
         pats.append(Pattern(f"LEAK:{tag}{gap}", "leak0@diag", [black, (W, g.diag_window(gap, size, tag))], (0, 0, 0), "abs",
                             note=f"corner gap {gap}px {tag}", meta={"side": tag, "gap": gap}))
     pats.append(Pattern("LEAK:black_end", "leak0", [black], (0, 0, 0), "aux", note="drift"))
@@ -427,16 +572,23 @@ def plan_leak(g: PanelGeometry) -> list[Pattern]:
 
 RING_GAPS_H = (110, 140, 180, 240, 300, 360, 480, 700)
 RING_GAPS_V = (200, 240, 300, 360, 480, 700)
+EXPRESS_RING_GAPS_H = (140, 240, 360, 700)
+EXPRESS_RING_GAPS_V = (200, 300, 480, 700)
+RING_AREA_PX = (10, 20, 40, 80)
+RING_DRIVE_FRACTIONS = (0.03, 0.1, 0.3, 0.6)
 
 
 def plan_rings(g: PanelGeometry, main_nits: float = RING_MAIN_NITS, held_nits: Sequence[float] = (5.0, 20.0),
-               fine: bool = True) -> list[Pattern]:
+               fine: bool = True, express: bool = False) -> list[Pattern]:
     """Grey rings: the panel's compensation ERROR next to a white window (ratio to the field alone).
     Grey-``main_nits`` in four directions + the fine near-field sweep (:func:`fine_gaps`) = Stage B; the other levels
     are held out at the :func:`near_gaps`. Levels are in nits (the fit works in nits); the stage clamps them to the
-    panel's range."""
+    panel's range. Gaps and sizes follow the zone. The rings@area / rings@drive windows come AFTER the main level's
+    ``_end`` twin (the order the PA32 run files were drawn in — pinned, tests/test_fald_flow_rules.py): their drift
+    correction is the nearest twin's value (:func:`drift_ref` clamps to the bracket), not the static mean.
+    ``express``: four gaps per direction and the fine sweep at quarter-cell steps (the held-out levels stay whole)."""
     W = g.white
-    size = 200
+    size = zpx(g, WINDOW_PX)
     pats: list[Pattern] = []
 
     def level_block(nits: float, gaps_h, gaps_v, fine_list, group: str, ranked: bool = False):
@@ -459,20 +611,25 @@ def plan_rings(g: PanelGeometry, main_nits: float = RING_MAIN_NITS, held_nits: S
                                     note=f"fine gap {gap}px {side}", meta={"side": side, "gap": gap, "nits": nits}))
         pats.append(Pattern(ref + "_end", group, [bg], fc, "aux", note="drift"))
 
-    level_block(main_nits, RING_GAPS_H, RING_GAPS_V, fine_gaps(g) if fine else (), "rings")
+    fl = fine_gaps(g) if fine else []
+    if express:
+        fl = fl[::2]
+    level_block(main_nits, scaled_gaps(g, EXPRESS_RING_GAPS_H if express else RING_GAPS_H, g.min_gap_h, limit=max_gap(g, "h", size)),
+                scaled_gaps(g, EXPRESS_RING_GAPS_V if express else RING_GAPS_V, g.min_gap_v, limit=max_gap(g, "v", size)),
+                fl, "rings")
     # area law + drive curve seen through the RING (bright reads — the SDR-safe route to A0 and the drive
-    # curve): windows of growing area with a fixed near edge, and the 200-px window at fractions of white
+    # curve): windows of growing area with a fixed near edge, and the main window at fractions of white
     fc = g.grey(main_nits)
     bg = _bg(fc)
     ref = f"RING{main_nits:g}:ref"
     gap = g.min_gap_h
-    for a in (10, 20, 40, 80):
+    for a in sorted({apx(g, a0) for a0 in RING_AREA_PX}):
         pats.append(Pattern(f"RING{main_nits:g}:area{a}", "rings@area", [bg, (W, g.rect(g.meter[0] + gap, g.meter[1] - a / 2, a, a))], fc, "ratio", ref,
                             note=f"{a}x{a} px at gap {gap} R", meta={"side": "R", "gap": gap, "area_px2": a * a, "nits": main_nits}))
-    for f in (0.03, 0.1, 0.3, 0.6):
+    for f in RING_DRIVE_FRACTIONS:
         code = g.grey(f * g.white_nits)
         pats.append(Pattern(f"RING{main_nits:g}:drive{f:g}", "rings@drive", [bg, (code, g.window(gap, size, "R"))], fc, "ratio", ref,
-                            note=f"200px window at {f:g}·white, gap {gap} R", meta={"side": "R", "gap": gap, "fraction": f, "nits": main_nits}))
+                            note=f"{size}px window at {f:g}·white, gap {gap} R", meta={"side": "R", "gap": gap, "fraction": f, "nits": main_nits}))
     for nits in held_nits:
         level_block(nits, near_gaps(g), (), (), "rings@held", ranked=True)
     return pats
@@ -483,19 +640,20 @@ def plan_heldout(g: PanelGeometry, nits: float = RING_MAIN_NITS) -> list[Pattern
     highlight (the comp table), a dim orange next to a highlight. Predictions are frozen BEFORE the
     reads (the stage writes them next to the plan)."""
     W = g.white
-    size = 200
+    size = zpx(g, WINDOW_PX)
     fc = g.grey(nits)
     bg = _bg(fc)
     pats = [Pattern("HO:ref", "rings@diag", [bg], fc, "aux", note="field alone")]
-    dg = max(240, g.min_gap_v)
+    dg = max(zpx(g, 240), g.min_gap_v)
     for tag in ("DR", "DL", "UR", "UL"):
         pats.append(Pattern(f"HO:{tag}{dg}", "rings@diag", [bg, (W, g.diag_window(dg, size, tag))], fc, "ratio", "HO:ref",
                             note=f"diagonal {tag} gap {dg}", meta={"side": tag, "gap": dg}))
-    g2 = max(240, g.min_gap_v)
-    pats.append(Pattern("HO:R240+L240", "superpose", [bg, (W, g.window(240, size, "R")), (W, g.window(240, size, "L"))], fc, "ratio", "HO:ref",
-                        note="two windows", meta={"gap": 240}))
-    pats.append(Pattern(f"HO:R240+D{g2}", "superpose", [bg, (W, g.window(240, size, "R")), (W, g.window(g2, size, "D"))], fc, "ratio", "HO:ref",
-                        note="right + below", meta={"gap": 240}))
+    g2 = max(zpx(g, 240), g.min_gap_v)
+    gs = max(zpx(g, 240), g.min_gap_h)
+    pats.append(Pattern(f"HO:R{gs}+L{gs}", "superpose", [bg, (W, g.window(gs, size, "R")), (W, g.window(gs, size, "L"))], fc, "ratio", "HO:ref",
+                        note="two windows", meta={"gap": gs}))
+    pats.append(Pattern(f"HO:R{gs}+D{g2}", "superpose", [bg, (W, g.window(gs, size, "R")), (W, g.window(g2, size, "D"))], fc, "ratio", "HO:ref",
+                        note="right + below", meta={"gap": gs}))
     pats.append(Pattern("HO:ref_end", "rings@diag", [bg], fc, "aux", note="drift"))
     # coloured fields at the ring level's luminance: the panel keys on the max channel, the meter reads Y
     lum = {"R": 0.2627, "G": 0.6780, "B": 0.0593}
@@ -508,7 +666,7 @@ def plan_heldout(g: PanelGeometry, nits: float = RING_MAIN_NITS) -> list[Pattern
         ref = f"HO:{ch}:ref"
         pats.append(Pattern(ref, "comp", [cbg], code, "aux", note=f"{ch} field alone"))
         for side in ("R", "L"):
-            gap = max(120, g.min_gap_h)
+            gap = max(zpx(g, 120), g.min_gap_h)
             pats.append(Pattern(f"HO:{ch}:{side}{gap}", "comp", [cbg, (W, g.window(gap, size, side))], code, "ratio", ref,
                                 note=f"{ch} field, window {side} {gap}", meta={"side": side, "gap": gap, "ch": ch}))
     # orange (fire-lit skin) at half the ring level
@@ -517,7 +675,10 @@ def plan_heldout(g: PanelGeometry, nits: float = RING_MAIN_NITS) -> list[Pattern
     ocode = tuple(g.code(v * y_o) for v in o)
     obg = _bg(ocode)
     pats.append(Pattern("HO:orange:ref", "orange", [obg], ocode, "aux", note="orange alone"))
-    for gap in (max(120, g.min_gap_h), 900):
+    far = zpx(g, 900)
+    lim = max_gap(g, "h", size)
+    far = min(far, lim) if lim is not None and lim >= g.min_gap_h else far
+    for gap in sorted({max(zpx(g, 120), g.min_gap_h), far}):
         pats.append(Pattern(f"HO:orange:R{gap}", "orange", [obg, (W, g.window(gap, size, "R"))], ocode, "ratio", "HO:orange:ref",
                             note=f"orange, window R {gap}", meta={"side": "R", "gap": gap}))
     return pats
@@ -528,7 +689,7 @@ def plan_verify(g: PanelGeometry, levels: Sequence[float] = (5.0, 20.0)) -> list
     at three gaps left/right at two levels. Each pattern is read with the layer OFF, in identity
     (debug 4 — the overlay path without the correction, the A/B baseline) and ON."""
     W = g.white
-    size = 200
+    size = zpx(g, WINDOW_PX)
     pats = []
     for nits in levels:
         fc = g.grey(nits)
@@ -602,7 +763,7 @@ def plan_augment(g: PanelGeometry) -> list[Pattern]:
     Names carry the real gap px; ``meta.gap_rank`` is the role (0/1/2 = the near gap used). Every ratio's model
     baseline is its reference field (``meta.base_code`` for the ramps, whose background is not the reference)."""
     W = g.white
-    size = 200
+    size = zpx(g, WINDOW_PX)
     mx, my = g.meter
     near = near_gaps(g)
     bw, bh = g.mm_px(BAR_MM[0]), g.mm_px(BAR_MM[1])
@@ -683,22 +844,79 @@ PLANS: dict[str, Callable[..., list[Pattern]]] = {
     "register": plan_register, "grid": plan_grid, "drive": plan_drive, "leak": plan_leak,
     "rings": plan_rings, "heldout": plan_heldout, "verify": plan_verify, "augment": plan_augment,
 }
+# the phases whose plans have an --express form (heldout / verify / augment are validation: never thinned)
+EXPRESS_PLANS = ("register", "grid", "drive", "leak", "rings")
+# the measuring phases an SDR run that inherits an HDR run's panel geometry skips (and drive drops its dark patterns)
+INHERIT_SKIPS = ("register", "grid", "leak")
+
+
+def _plan_kwargs(fn, *, express: bool = False) -> dict[str, Any]:
+    name = getattr(fn, "__name__", "")
+    return {"express": True} if express and name.replace("plan_", "") in EXPRESS_PLANS else {}
+
+
+def make_plan(name: str, g: PanelGeometry, *, express: bool = False, inherited: bool = False) -> list[Pattern]:
+    """The phase ``name``'s patterns for this run: ``express`` = the thinned plans (:data:`EXPRESS_PLANS`), ``inherited``
+    = an inherited K_true (drive without its dark patterns)."""
+    fn = PLANS[name]
+    kw = _plan_kwargs(fn, express=express)
+    if name == "drive" and inherited:
+        kw["dark"] = False
+    return fn(g, **kw)
+
+
+# Read-time model of the wall-clock estimate, from the PA32UCXR HDR run files (2026-09-14, phase elapsed_s / reads):
+# register 3.2 s, grid 4.1, rings 3.7 (grey / bright fields), leak 9.8 (code-0 fields: the i1D3's long dark
+# integration + the zone decay bump), drive 6.9 (half dark) — a read costs READ_S, a read on a black field READ_DARK_S
+# more; verify reads three states per pattern and waits for the overlay path before each (VERIFY_STATE_WAIT_S).
+READ_S = 3.3
+READ_DARK_S = 6.5
+VERIFY_STATE_WAIT_S = 1.0
+
+
+def _plan_seconds(name: str, pats: Sequence[Pattern]) -> float:
+    t = sum(READ_S + (READ_DARK_S if tuple(p.field) == (0, 0, 0) else 0.0) for p in pats)
+    return 3.0 * (t + VERIFY_STATE_WAIT_S * len(pats)) if name == "verify" else t
+
+
+def plan_summary(g: PanelGeometry, *, express: bool = False, inherited: bool = False) -> dict[str, Any]:
+    """Reads per measuring phase of this run's plan and the wall-clock estimate of the READS (minutes, the read-time
+    model above; verify reads every pattern three times) — preflight evidence for the operator. The fit, the seams and
+    the operator's time come on top."""
+    phases = [p for p in ("register", "grid", "drive", "leak", "rings", "heldout", "verify")
+              if not (inherited and p in INHERIT_SKIPS)]
+    reads, secs = {}, {}
+    for name in phases:
+        pats = make_plan(name, g, express=express, inherited=inherited)
+        reads[name] = 3 * len(pats) if name == "verify" else len(pats)
+        secs[name] = _plan_seconds(name, pats)
+    total = sum(reads.values())
+    return {"reads": reads, "total_reads": total, "minutes_est": round(sum(secs.values()) / 60.0, 1),
+            "minutes_by_phase": {k: round(v / 60.0, 1) for k, v in secs.items()},
+            "express": bool(express), "inherited": bool(inherited), "skipped_phases": list(INHERIT_SKIPS) if inherited else []}
 
 
 # ---------------------------------------------------------------------------- reads → datasets
 @dataclass
 class Read:
+    """One meter read. ``t_read_s`` = how long it took; ``t`` = when it finished (epoch seconds; None in files from
+    before 2026-12-15 — the drift correction then orders reads by their place in the plan)."""
+
     name: str
     xyz: Optional[tuple[float, float, float]]
     t_read_s: float = 0.0
     error: Optional[str] = None
+    t: Optional[float] = None
 
     @property
     def y(self) -> Optional[float]:
         return None if self.xyz is None else float(self.xyz[1])
 
     def as_dict(self) -> dict[str, Any]:
-        return {"name": self.name, "xyz": list(self.xyz) if self.xyz else None, "t_read_s": self.t_read_s, "error": self.error}
+        d = {"name": self.name, "xyz": list(self.xyz) if self.xyz else None, "t_read_s": self.t_read_s, "error": self.error}
+        if self.t is not None:
+            d["t"] = self.t
+        return d
 
 
 REF_TWIN_TOL = 0.03          # a reference and its _end twin further apart than this (relative) = one of them is an outlier
@@ -747,10 +965,56 @@ def ref_means(patterns: Sequence[Pattern], reads: dict[str, Read], *, other: Opt
     return out
 
 
+def drift_ref(patterns: Sequence[Pattern], reads: dict[str, Read], p: Pattern, means: Optional[dict[str, float]] = None,
+              *, floor_nits: float = REF_FLOOR_NITS) -> tuple[Optional[float], str]:
+    """(the reference's Y at the moment ``p`` was read, rule). The reference and its ``_end`` twin bracket their block in
+    time; the reference level at ``p`` is the piecewise-linear interpolation between the two reads, clamped outside the
+    bracket — a slow drift (warm-up, ABL) then cancels from every ratio instead of only on average. Time = the reads'
+    timestamps when all three carry one, else their order in the plan (files from before the stamp). With one usable
+    twin, twins at the meter floor (black: read noise) or twins read at the same moment the static mean of
+    :func:`ref_means` is used (``means`` when the caller has it)."""
+    ref = p.ref or ""
+    means = ref_means(patterns, reads) if means is None else means
+    a, b = reads.get(ref), reads.get(ref + "_end")
+    if a is None or b is None or a.y is None or b.y is None or min(a.y, b.y) <= floor_nits:
+        return means.get(ref), "mean"
+    me = reads.get(p.name)
+    if me is not None and a.t is not None and b.t is not None and me.t is not None:
+        t0, t1, t, rule = float(a.t), float(b.t), float(me.t), "time"
+    else:
+        order = {q.name: i for i, q in enumerate(patterns)}
+        if ref not in order or ref + "_end" not in order or p.name not in order:
+            return means.get(ref), "mean"
+        t0, t1, t, rule = float(order[ref]), float(order[ref + "_end"]), float(order[p.name]), "order"
+    if t1 == t0:
+        return means.get(ref), "mean"
+    u = min(1.0, max(0.0, (t - t0) / (t1 - t0)))
+    return float(a.y + (b.y - a.y) * u), rule
+
+
+NOISE_REL = 0.01            # relative error floor of one read (repeatability + the model's own practical floor)
+NOISE_FLOOR_NITS = 0.003    # the i1D3's absolute noise floor (≈ the synthetic panel's read noise)
+
+
+def noise_weight(y_nits: float, rel: float = NOISE_REL, floor_nits: float = NOISE_FLOOR_NITS) -> float:
+    """Residual weight of a read at ``y_nits``: sigma = max(rel · y, floor), in the log domain sigma / y, normalised so a
+    read above floor / rel counts 1 (bright reads keep the group weighting as it was) and a read near the floor counts
+    as little as its noise says."""
+    if not (y_nits > 0.0):
+        return 0.0
+    return float(min(1.0, rel * y_nits / max(rel * y_nits, floor_nits)))
+
+
 def build_items(patterns: Sequence[Pattern], reads: dict[str, Read], meter: tuple[float, float],
-                floor_nits: float = 0.012, weight: bool = True) -> list[dict[str, Any]]:
-    """Fit items ``{group, name, shapes, y, base, meter, w}`` (the fald_fit.py shape): absolute reads
-    above the meter floor, ring ratios to their reference. Aux patterns are skipped."""
+                floor_nits: float = 0.012, weight: bool = True, *, drift: str = "interp",
+                noise: Optional[tuple[float, float]] = (NOISE_REL, NOISE_FLOOR_NITS)) -> list[dict[str, Any]]:
+    """Fit items ``{group, name, shapes, y, base, meter, w, nw}`` (the fald_fit.py shape): absolute reads
+    above the meter floor, ring ratios to their reference. Aux patterns are skipped.
+
+    ``drift`` "interp" = each ratio's reference is time-interpolated between the twins that bracket it
+    (:func:`drift_ref`, ``ref_rule`` on the item), "mean" = the static twin mean. ``noise`` (rel, floor nits) = the
+    noise weight ``nw`` (:func:`noise_weight` of the read — for a ratio of the dimmer of the read and its reference),
+    multiplied into the residual; None = every ``nw`` 1."""
     refs = ref_means(patterns, reads)
     items = []
     for p in patterns:
@@ -762,15 +1026,21 @@ def build_items(patterns: Sequence[Pattern], reads: dict[str, Read], meter: tupl
         if p.kind == "abs":
             if rd.y < floor_nits:
                 continue
-            items.append({"group": p.group, "name": p.name, "shapes": p.shapes, "y": rd.y, "base": None, "meter": tuple(meter), "w": 1.0})
+            nw = noise_weight(rd.y, *noise) if noise else 1.0
+            items.append({"group": p.group, "name": p.name, "shapes": p.shapes, "y": rd.y, "base": None, "meter": tuple(meter),
+                          "w": 1.0, "nw": nw})
         else:
-            yref = refs.get(p.ref or "")
+            if drift == "interp":
+                yref, rule = drift_ref(patterns, reads, p, refs)
+            else:
+                yref, rule = refs.get(p.ref or ""), "mean"
             if not yref or yref < floor_nits:
                 continue
             bc = p.meta.get("base_code")
             base = [((bc, bc, bc), FULL)] if bc is not None else [p.shapes[0]]
+            nw = noise_weight(min(rd.y, yref), *noise) if noise else 1.0
             items.append({"group": p.group, "name": p.name, "shapes": p.shapes, "y": rd.y / yref, "base": base,
-                          "meter": tuple(meter), "w": 1.0, "level": p.meta.get("nits")})
+                          "meter": tuple(meter), "w": 1.0, "nw": nw, "level": p.meta.get("nits"), "ref_rule": rule})
     return weight_items(items) if weight else items
 
 
@@ -1130,7 +1400,9 @@ class Evaluator:
 
 
 def residuals(ev: Evaluator, items) -> np.ndarray:
-    return np.array([it["w"] * (math.log(max(ev.predict(it), 1e-6)) - math.log(max(it["y"], 1e-6))) for it in items])
+    """Group-weighted (``w``), noise-weighted (``nw``, 1 when absent) log errors."""
+    return np.array([it["w"] * it.get("nw", 1.0) * (math.log(max(ev.predict(it), 1e-6)) - math.log(max(it["y"], 1e-6)))
+                     for it in items])
 
 
 def group_report(ev: Evaluator, items) -> dict[str, dict[str, Any]]:
@@ -1165,6 +1437,21 @@ STAGE_A_LO = {"core_mm": 1.5, "tail_mm": 8.0, "tail_frac": 0.02, "tmin": 5e-5, "
 STAGE_A_HI = {"core_mm": 25.0, "tail_mm": 90.0, "tail_frac": 0.9, "tmin": 1e-2, "aperture_px": 140.0, "kernel_pnorm": 2.5,
               "stat_area0_px2": 6000.0}
 STAGE_A_MIN_SPARE_ITEMS = 3        # fewer Stage-A items than n_params + 3: kernel_pnorm is frozen at its start
+# Stage A hygiene: the holes (the meter in a black square of a bright field) and the peak windows (white ON the meter, a
+# few zones lit on black — the black-frame LED boost's regime) carry the panel's boost / the meter zone's own light, which
+# a model WITHOUT a boost table cannot describe: they would bend K_true / A0 to absorb it. Fitted only with a boost
+# table; otherwise reported as evidence (``stage_a_excluded`` in the fit result).
+STAGE_A_BOOST_GROUPS = ("hole", "peak")
+# Stage B (the PA32's numbers; geometry-scaled by fit_scale / phase_box)
+STAGE_B_SCALE_MM = (3.0, 120.0)    # the estimate's 1/e length box
+STAGE_B_SCALE0_MM = 15.0
+PHASE_X_BOUND_PX = 100.0           # the refine's phase box (±1.25 zone on the PA32)
+PHASE_Y_BOUND_PX = 60.0
+# the cold phase multistart, fractions of the zone width / height (one cell period): x first at y 0, then y at the best x
+PHASE_X_GRID = (-0.5, -0.25, 0.0, 0.25)          # the PA32's -40 / -20 / 0 / +20 px
+PHASE_X_GRID_QUICK = (-0.375, 0.0)               # the PA32's -30 / 0 px
+PHASE_Y_GRID = (-0.5, -0.25, 0.0, 0.25)
+PHASE_Y_GRID_QUICK = (-0.5, 0.0)
 # absolute reads with the meter on BLACK (the pedestal Lmax·B_true·tmin): without one above the floor tmin is set by the
 # drive curve alone (review 2026-09-15: a synthetic SDR panel with 4 peak reads refitted tmin 10x the truth, "converged")
 STAGE_A_DARK_GROUPS = ("leak0", "leak0@diag", "hole", "lda_lum", "lda_size", "sliver")
@@ -1195,16 +1482,106 @@ KNOTS_VETO_MIN_N = 3
 KNOTS_NET_MAX_PP = 0.1             # 4. n-weighted mean change over the describable groups <= +0.1 pp
 
 
+def fit_scale(p: FaldParams) -> dict[str, float]:
+    """The fitter's box factors for ``p``'s canvas vs the PA32's (each snapped to 1 within :data:`GEOM_SNAP`): ``mm`` =
+    LED pitch (kernels and the estimate scale are physical lengths that scale with the pitch), ``ap`` = PA32 px_mm over
+    the canvas px_mm (the meter aperture is a physical size), ``area`` = zone area in px (A0), ``cw`` / ``ch`` = zone
+    width / height in px (the estimate's sample phase)."""
+    return {"mm": _snap(p.cell_w * p.px_mm / PA32_PITCH_MM), "ap": _snap(PROART_PX_MM / p.px_mm),
+            "area": _snap(p.cell_w * p.cell_h / (PA32_CELL_PX[0] * PA32_CELL_PX[1])),
+            "cw": _snap(p.cell_w / PA32_CELL_PX[0]), "ch": _snap(p.cell_h / PA32_CELL_PX[1])}
+
+
+def stage_a_box(p: FaldParams) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
+    """(start, lower, upper) of Stage A for ``p``'s geometry: :data:`STAGE_A_X0` / ``_LO`` / ``_HI`` (the PA32's) with the
+    kernels in LED pitch, the aperture in mm and A0 in zone area (:func:`fit_scale`). Identity on the PA32: a 65-inch
+    16x9 TV's A0 box is 3 200 … 96 000 px² (the PA32's 200 … 6 000 x 16), so its A0 is never clamped at a PA32 bound."""
+    f = fit_scale(p)
+    k = {"core_mm": f["mm"], "tail_mm": f["mm"], "aperture_px": f["ap"], "stat_area0_px2": f["area"]}
+    sc = lambda d: {n: v * k.get(n, 1.0) for n, v in d.items()}            # noqa: E731
+    return sc(STAGE_A_X0), sc(STAGE_A_LO), sc(STAGE_A_HI)
+
+
+def phase_box(p: FaldParams) -> tuple[float, float]:
+    """Stage B's phase box (x, y) px for ``p``: the PA32's ±100 / ±60 px in zones (±1.25 / ±1.33 zone)."""
+    f = fit_scale(p)
+    return PHASE_X_BOUND_PX * f["cw"], PHASE_Y_BOUND_PX * f["ch"]
+
+
+COND_WARN = 1e6             # a Jacobian condition number above this: the fit has a (near-)flat direction
+
+
+def lsq_diagnostics(res, names: Sequence[str] = ()) -> dict[str, Any]:
+    """What :func:`scipy.optimize.least_squares` says about its own answer: ``status`` (> 0 = a tolerance was met; 0 =
+    the evaluation budget ran out), ``success``, ``nfev``, ``optimality`` (first-order, the gradient's inf-norm) and the
+    condition number of the Jacobian at the answer (``cond_J``: SVD of ``res.jac`` with every column scaled to norm 1, so
+    parameter units do not count — near-collinear parameters do) over the parameters the DATA pins —
+    a parameter held by its box (``at_bound``, least_squares' active mask) or with no effect on any residual
+    (``unidentified``: a zero Jacobian column) is listed, not counted (its column would make every fit "singular");
+    ``cond_J_all`` is the whole Jacobian's. ``weakest_direction`` = the parameter loadings of the smallest singular vector."""
+    out: dict[str, Any] = {"status": int(res.status), "success": bool(res.success), "nfev": int(res.nfev),
+                           "optimality": float(res.optimality), "message": str(res.message)}
+    try:
+        jac = np.asarray(res.jac, dtype=np.float64)
+        if jac.ndim == 2 and jac.size:
+            n = jac.shape[1]
+            nm = list(names) if names and len(names) == n else [f"x{i}" for i in range(n)]
+            act = np.asarray(getattr(res, "active_mask", np.zeros(n)), dtype=np.int64).reshape(-1)
+            if act.size != n:
+                act = np.zeros(n, dtype=np.int64)
+            cn = np.linalg.norm(jac, axis=0)
+            unident = cn <= 1e-12 * max(float(cn.max()), 1e-300)
+            keep = (act == 0) & ~unident
+            out["at_bound"] = [nm[i] for i in range(n) if act[i] != 0]
+            out["unidentified"] = [nm[i] for i in range(n) if unident[i] and act[i] == 0]
+            s_all = np.linalg.svd(jac, compute_uv=False)
+            out["cond_J_all"] = float(s_all[0] / s_all[-1]) if s_all[-1] > 0 else float("inf")
+            if keep.any():
+                sub = jac[:, keep] / cn[keep]          # unit-free: each column scaled to norm 1 (mm vs px vs fractions)
+                _, sv, vt = np.linalg.svd(sub, full_matrices=False)
+                out["singular_values"] = [float(v) for v in sv]
+                out["cond_J"] = float(sv[0] / sv[-1]) if sv[-1] > 0 else float("inf")
+                kn = [nm[i] for i in range(n) if keep[i]]
+                out["weakest_direction"] = {k: round(float(w), 3) for k, w in zip(kn, vt[-1]) if abs(w) >= 0.2}
+            else:
+                out["singular_values"], out["cond_J"], out["weakest_direction"] = [], 1.0, {}
+    except (np.linalg.LinAlgError, ValueError, TypeError) as exc:
+        out["cond_J"] = None
+        out["cond_error"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
+def diagnostics_warnings(stage: str, diag: Optional[dict[str, Any]], *, quick: bool = False) -> list[dict[str, Any]]:
+    """The ``fit_warnings`` rows of one least-squares run: not converged (status <= 0; under ``quick`` that is the small
+    budget, said so) and ill-conditioned (cond_J > :data:`COND_WARN` or singular)."""
+    if not diag:
+        return []
+    out = []
+    if int(diag.get("status", 1)) <= 0:
+        out.append({"stage": stage, "kind": "not_converged", "quick": bool(quick), "nfev": diag.get("nfev"),
+                    "detail": (f"{stage}: the evaluation budget ran out before a tolerance was met (nfev {diag.get('nfev')}"
+                               + ("; --quick budget" if quick else "") + f"): {diag.get('message')}")})
+    cond = diag.get("cond_J")
+    if cond is None or not math.isfinite(float(cond)) or float(cond) > COND_WARN:
+        out.append({"stage": stage, "kind": "ill_conditioned", "cond_J": cond, "weakest": diag.get("weakest_direction"),
+                    "detail": f"{stage}: Jacobian condition number {cond if cond is None else f'{float(cond):.3g}'} "
+                              f"(> {COND_WARN:g}) — weakest direction {diag.get('weakest_direction')}: those parameters "
+                              "trade off against each other on this data"})
+    return out
+
+
 def fit_stage_a(ev: Evaluator, items, *, quick: bool = False, log=print, x0: Optional[dict[str, float]] = None,
                 active: Sequence[str] = STAGE_A_PARAMS) -> dict[str, Any]:
     """K_true (core, tail, share, p-norm), tmin, A0 and the meter aperture from the absolute reads.
 
-    ``x0`` overrides the start values (a warm start: clipped strictly inside the bounds); parameters not in ``active``
-    are held at their start value. With fewer items than n_params + 3, kernel_pnorm is frozen at its start (SDR: 8
-    absolute reads for 7 parameters). ``frozen`` in the result lists every parameter that was not fitted."""
+    The start and the box follow the panel's geometry (:func:`stage_a_box`). ``x0`` overrides the start values (a warm
+    start: clipped strictly inside the bounds); parameters not in ``active`` are held at their start value. With fewer
+    items than n_params + 3, kernel_pnorm is frozen at its start (SDR: 8 absolute reads for 7 parameters). ``frozen`` in
+    the result lists every parameter that was not fitted; ``diagnostics`` = :func:`lsq_diagnostics`."""
     from scipy.optimize import least_squares
     names = list(STAGE_A_PARAMS)
-    start = dict(STAGE_A_X0)
+    box_x0, box_lo, box_hi = stage_a_box(ev.params)
+    start = dict(box_x0)
     if x0:
         start.update({k: float(v) for k, v in x0.items() if k in start})
     act = [n for n in names if n in active]
@@ -1213,7 +1590,7 @@ def fit_stage_a(ev: Evaluator, items, *, quick: bool = False, log=print, x0: Opt
         act.remove("kernel_pnorm")
         reason = f"kernel_pnorm frozen at {start['kernel_pnorm']:g}: {len(items)} Stage-A items < {len(act) + 1} params + {STAGE_A_MIN_SPARE_ITEMS}"
     frozen = [n for n in names if n not in act]
-    lo = np.log([STAGE_A_LO[n] for n in act]); hi = np.log([STAGE_A_HI[n] for n in act])
+    lo = np.log([box_lo[n] for n in act]); hi = np.log([box_hi[n] for n in act])
     xs = np.log([start[n] for n in act])
     if x0:
         xs = np.clip(xs, lo + 1e-6, hi - 1e-6)
@@ -1238,7 +1615,10 @@ def fit_stage_a(ev: Evaluator, items, *, quick: bool = False, log=print, x0: Opt
     v = values(res.x)
     apply(v)
     out: dict[str, Any] = {**{n: float(val) for n, val in v.items()}, "rms": float(math.sqrt(np.mean(res.fun ** 2))),
-                           "frozen": frozen}
+                           "frozen": frozen, "diagnostics": lsq_diagnostics(res, act),
+                           "bounds": {n: [float(box_lo[n]), float(box_hi[n])] for n in act}}
+    # always present (an empty list = nothing ran into its box)
+    out["at_bound"] = [n for n, x, l, h in zip(act, res.x, lo, hi) if x - l < 1e-3 or h - x < 1e-3]
     if reason:
         out["frozen_reason"] = reason
     return out
@@ -1254,30 +1634,59 @@ def fit_stage_b(ev: Evaluator, items, *, quick: bool = False, log=print, fit_dri
     is the drive exponent's start."""
     from scipy.optimize import least_squares
     white = ev.params.white_nits
+    fs = fit_scale(ev.params)
+    bx, by = phase_box(ev.params)
+    a0_lo, a0_hi = STAGE_A_LO["stat_area0_px2"] * fs["area"], STAGE_A_HI["stat_area0_px2"] * fs["area"]
+    sc_lo, sc_hi = math.log(STAGE_B_SCALE_MM[0] * fs["mm"]), math.log(STAGE_B_SCALE_MM[1] * fs["mm"])
+    dim_lo, dim_hi = math.log(1e-3), math.log(0.6)
+    grid_rows: list[dict[str, float]] = []
     if warm:
         cur = ev.params
         ph, xb = float(cur.est_phase_px), np.log([max(cur.est_scale_mm, 1e-9), max(cur.drive_dim, 1e-9)])
         py0, an0 = float(cur.est_phase_py), math.log(max(cur.est_aniso, 1e-9))
     else:
-        best = None
-        for ph in ([-30.0, 0.0] if quick else [-40.0, -20.0, 0.0, 20.0]):
-            def f(x, ph=ph):
-                ev.set(est_kind="exp", est_scale_mm=float(np.exp(x[0])), drive_dim=float(np.exp(x[1])), est_phase_px=ph)
+        # 2-D phase multistart over one cell period: the phase-x starts at phase y 0, then the phase-y starts at the best
+        # x (a half-cell local minimum in either axis is escaped); each start is the cheap 2-parameter (scale, dim) fit,
+        # the refine starts at the best (x, y)
+        cw, ch = ev.params.cell_w, ev.params.cell_h
+        x_starts = [float(np.clip(fr * cw, -bx + 1.0, bx - 1.0)) for fr in (PHASE_X_GRID_QUICK if quick else PHASE_X_GRID)]
+        y_starts = [float(np.clip(fr * ch, -by + 1.0, by - 1.0)) for fr in (PHASE_Y_GRID_QUICK if quick else PHASE_Y_GRID)]
+        x_start0 = np.array([math.log(STAGE_B_SCALE0_MM * fs["mm"]), math.log(0.1)])
+
+        def small_fit(phx: float, phy: float, x_init):
+            def f(x):
+                ev.set(est_kind="exp", est_scale_mm=float(np.exp(x[0])), drive_dim=float(np.exp(x[1])), est_phase_px=phx,
+                       est_phase_py=phy)
                 r = residuals(ev, items)
-                log(f"   B[ph={ph:+.0f}]: scale={np.exp(x[0]):.4g} dim={np.exp(x[1]):.4g}  rms={math.sqrt(np.mean(r * r)):.4f}")
+                log(f"   B[ph=({phx:+.0f},{phy:+.0f})]: scale={np.exp(x[0]):.4g} dim={np.exp(x[1]):.4g}  rms={math.sqrt(np.mean(r * r)):.4f}")
                 return r
-            res = least_squares(f, np.log([15.0, 0.1]), bounds=(np.log([3.0, 1e-3]), np.log([120.0, 0.6])),
+            x_init = np.clip(x_init, np.array([sc_lo, dim_lo]) + 1e-6, np.array([sc_hi, dim_hi]) - 1e-6)
+            res = least_squares(f, x_init, bounds=(np.array([sc_lo, dim_lo]), np.array([sc_hi, dim_hi])),
                                 diff_step=0.05, max_nfev=4 if quick else 15, xtol=1e-3, ftol=1e-3)
-            rms = math.sqrt(np.mean(res.fun ** 2))
+            rms = float(math.sqrt(np.mean(res.fun ** 2)))
+            grid_rows.append({"phase_px": phx, "phase_py": phy, "rms": rms})
+            return rms, res.x
+
+        best = None
+        for phx in x_starts:
+            rms, xr = small_fit(phx, 0.0, x_start0)
             if best is None or rms < best[0]:
-                best = (rms, ph, res.x)
-        _, ph, xb = best
-        py0, an0 = 0.0, 0.0
+                best = (rms, phx, 0.0, xr)
+        bx_best = best[1]
+        for phy in y_starts:
+            if abs(phy) < 1e-9:
+                continue                                   # (bx_best, 0) is the x grid's own row
+            rms, xr = small_fit(bx_best, phy, best[3])
+            if rms < best[0]:
+                best = (rms, bx_best, phy, xr)
+        _, ph, py0, xb = best
+        an0 = 0.0
 
     a0_fixed = ev.params.stat_area0_px2
     # the refine's parameter vector: a frozen coordinate must be LEFT OUT, not pinned by bounds (a ±1e-6 box
     # stalled the trust region on the HDR HW refit: phase_py / aniso never moved from their start values)
-    active = ["est_scale_mm", "drive_dim", "est_phase_px", "est_phase_py", "est_aniso"] + (["stat_area0_px2"] if fit_area0 else [])         + (["drive_k"] if fit_drive_k else [])
+    active = (["est_scale_mm", "drive_dim", "est_phase_px", "est_phase_py", "est_aniso"]
+              + (["stat_area0_px2"] if fit_area0 else []) + (["drive_k"] if fit_drive_k else []))
 
     def unpack(x):
         v = dict(zip(active, x))
@@ -1298,14 +1707,13 @@ def fit_stage_b(ev: Evaluator, items, *, quick: bool = False, log=print, fit_dri
             + (f" k={np.exp(dict(zip(active, x))['drive_k']):.3f}" if fit_drive_k else "") + f"  rms={math.sqrt(np.mean(r * r)):.4f}")
         return r
 
-    spec = {"est_scale_mm": (xb[0], np.log(3.0), np.log(120.0), 0.05), "drive_dim": (xb[1], np.log(1e-3), np.log(0.6), 0.05),
-            "est_phase_px": (ph, -100.0, 100.0, 0.1), "est_phase_py": (py0, -60.0, 60.0, 0.2), "est_aniso": (an0, np.log(0.25), np.log(2.0), 0.05),
-            "stat_area0_px2": (math.log(ev.params.stat_area0_px2), np.log(200.0), np.log(6000.0), 0.1),
+    spec = {"est_scale_mm": (xb[0], sc_lo, sc_hi, 0.05), "drive_dim": (xb[1], dim_lo, dim_hi, 0.05),
+            "est_phase_px": (ph, -bx, bx, 0.1), "est_phase_py": (py0, -by, by, 0.2), "est_aniso": (an0, np.log(0.25), np.log(2.0), 0.05),
+            "stat_area0_px2": (math.log(ev.params.stat_area0_px2), math.log(a0_lo), math.log(a0_hi), 0.1),
             "drive_k": (math.log(k_start), math.log(0.2), math.log(1.5), 0.05)}
     x0 = [spec[n][0] for n in active]; lo = [spec[n][1] for n in active]; hi = [spec[n][2] for n in active]; steps = [spec[n][3] for n in active]
-    x0 = np.array(x0)
-    if warm:
-        x0 = np.clip(x0, np.array(lo) + 1e-6, np.array(hi) - 1e-6)
+    # every start inside its box (a warm start, or a cold A0 from a geometry whose box moved)
+    x0 = np.clip(np.array(x0, dtype=np.float64), np.array(lo) + 1e-6, np.array(hi) - 1e-6)
     res = least_squares(gfun, x0, bounds=(lo, hi), diff_step=steps, max_nfev=5 if quick else 40, xtol=1e-3, ftol=1e-3)
     kw = unpack(res.x)
     ev.set(est_kind="exp", **kw)
@@ -1313,29 +1721,81 @@ def fit_stage_b(ev: Evaluator, items, *, quick: bool = False, log=print, fit_dri
     if fit_drive_k:
         out["drive_k"] = float(np.exp(dict(zip(active, res.x))["drive_k"]))
     out["rms"] = float(math.sqrt(np.mean(res.fun ** 2)))
+    out["diagnostics"] = lsq_diagnostics(res, active)
+    out["bounds"] = {"est_scale_mm": [math.exp(sc_lo), math.exp(sc_hi)], "est_phase_px": [-bx, bx], "est_phase_py": [-by, by],
+                     "stat_area0_px2": [a0_lo, a0_hi]}
+    # always present (an empty list = nothing ran into its box)
+    out["at_bound"] = [n for n, x, l, h in zip(active, res.x, lo, hi) if x - l < 1e-3 or h - x < 1e-3]
+    if grid_rows:
+        out["phase_grid"] = grid_rows
     return out
 
 
-def fit_knots(ev: Evaluator, items, *, quick: bool = False, log=print) -> dict[str, Any]:
+def _second_differences(z: np.ndarray) -> np.ndarray:
+    z = np.asarray(z, dtype=np.float64)
+    return z[2:] - 2.0 * z[1:-1] + z[:-2] if len(z) >= 3 else np.zeros(0)
+
+
+def fit_knots(ev: Evaluator, items, *, quick: bool = False, log=print, lam: float = 0.0) -> dict[str, Any]:
     """Free-form (monotone) radial estimate profile over the model's knots, started from the fitted
     exponential — the near-field refinement that closed the ProArt's 120-px ring (probe §34/§34a).
-    The caller gates it on the held-out report (never ship it blind)."""
+    The caller gates it on the held-out report (never ship it blind).
+
+    ``lam`` > 0 adds the smoothness penalty sqrt(lam) · Δ²z on the knot decrements (``z``, the log-weight drop per
+    segment) to the residual vector: a free profile then bends only where the data asks. ``rms`` is the data's alone."""
     from scipy.optimize import least_squares
     p = ev.params
     cell_mm = p.cell_w * p.px_mm
     logw0 = exp_knot_logw(p.est_scale_mm, p.est_knot_cells, cell_mm)
     z0 = knot_decrements_of(logw0)
+    root = math.sqrt(max(0.0, float(lam)))
+    n_data = len(items)
 
     def f(z):
         ev.set(est_kind="knots", est_knot_logw=knot_logw_from_decrements(z))
         r = residuals(ev, items)
         log(f"   K: rms={math.sqrt(np.mean(r * r)):.4f}")
-        return r
+        return np.concatenate([r, root * _second_differences(z)]) if root > 0 else r
 
     res = least_squares(f, z0, diff_step=0.1, max_nfev=4 if quick else 30, xtol=1e-3, ftol=1e-3)
     logw = knot_logw_from_decrements(res.x)
     ev.set(est_kind="knots", est_knot_logw=logw)
-    return {"est_knot_logw": list(logw), "rms": float(math.sqrt(np.mean(res.fun ** 2)))}
+    data = res.fun[:n_data]
+    return {"est_knot_logw": list(logw), "rms": float(math.sqrt(np.mean(data ** 2))), "lam": float(lam),
+            "roughness": float(np.sum(_second_differences(res.x) ** 2)), "diagnostics": lsq_diagnostics(res)}
+
+
+KNOT_LAMBDAS = (0.0, 1e-4, 1e-3, 1e-2, 1e-1)
+KNOT_CV_FOLDS = 3
+
+
+def select_knot_lambda(params: FaldParams, items, *, lambdas: Sequence[float] = KNOT_LAMBDAS, folds: int = KNOT_CV_FOLDS,
+                       quick: bool = False, log=print) -> dict[str, Any]:
+    """The knot smoothness weight by K-fold cross-validation over the TRAINING items only (``items`` = Stage B's; the
+    held-out groups never enter): fold k = every item whose index i in ``items`` has i mod K == k (deterministic). Per
+    lambda, the knots are fitted on the other folds (from ``params``' exponential) and scored on fold k by the mean
+    squared weighted residual; the lambda with the lowest mean score wins (ties: the smaller lambda — the fit changes
+    least). Returns {lam, table, folds}."""
+    lambdas = sorted({float(x) for x in lambdas})
+    table = []
+    k = max(2, min(int(folds), len(items)))
+    for lam in lambdas:
+        scores = []
+        for fold in range(k):
+            train = [it for i, it in enumerate(items) if i % k != fold]
+            test = [it for i, it in enumerate(items) if i % k == fold]
+            if not train or not test:
+                continue
+            ev = Evaluator(params)
+            fit_knots(ev, train, quick=quick, log=lambda *a: None, lam=lam)
+            r = residuals(ev, test)
+            scores.append(float(np.mean(r * r)))
+        cv = float(np.mean(scores)) if scores else float("inf")
+        table.append({"lam": lam, "cv_mse": cv, "folds_scored": len(scores)})
+        log(f"   knots CV lam={lam:g}: {cv:.6g}")
+    best = min(table, key=lambda r: (r["cv_mse"], r["lam"]))
+    return {"lam": best["lam"], "table": table, "folds": k, "rule": f"{k}-fold CV over the Stage-B items (i mod {k}); "
+            "lowest mean squared weighted residual, ties to the smaller lambda"}
 
 
 def ring_magnitudes(items) -> dict[str, float]:
@@ -1487,8 +1947,12 @@ def drive_floor_grid(ev: "Evaluator", dim_items, *, log=print) -> dict[str, Any]
             "n_dim_items": len(dim_items), "rule": rule}
 
 
+INHERITED_STAGE_A = ("core_mm", "tail_mm", "tail_frac", "kernel_pnorm", "aperture_px", "tmin")
+
+
 def run_fit(base: FaldParams, items: list[dict[str, Any]], *, quick: bool = False, knots: str = "auto",
-            fit_drive_k: bool = False, k0: float = DRIVE_K0, log=print) -> dict[str, Any]:
+            fit_drive_k: bool = False, k0: float = DRIVE_K0, log=print, knot_smooth: str = "off",
+            fixed_stage_a: Optional[dict[str, float]] = None) -> dict[str, Any]:
     """The whole fit: Stage A on the absolute groups, Stage B on the grey-main rings, held-out report;
     ``knots`` = "never" | "auto" (fit, keep by :func:`knots_gate`) | "always". Returns params + reports; nothing here
     accepts anything.
@@ -1500,21 +1964,39 @@ def run_fit(base: FaldParams, items: list[dict[str, Any]], *, quick: bool = Fals
     raises an anomaly; ``tmin_unstable``: a round moved tmin by more than a factor 1.5 or put it within 10 % of a bound).
     The Stage-A rms / report are then recomputed at the FINAL k, tmin and estimate (the cold ones stay as ``*_at_k0``).
     ``stage_a_checks`` flags an underdetermined Stage A (no dark absolute read, or fewer items than fitted params + 3).
-    With a usable drive curve (HDR) ``k0`` is ignored and the path is one Stage A + one Stage B."""
+    With a usable drive curve (HDR) ``k0`` is ignored and the path is one Stage A + one Stage B.
+
+    Stage A hygiene: without a boost table (``base.boost_lut`` empty) the hole / peak groups
+    (:data:`STAGE_A_BOOST_GROUPS`) are not fitted when the other absolute reads pin Stage A (:func:`stage_a_groups`;
+    ``stage_a_group_rule``); the exported model's errors on them are ``stage_a_excluded``.
+    ``fixed_stage_a`` (an SDR run inheriting an HDR run's panel geometry, ``--inherit``): those K_true / aperture /
+    tmin values are set and Stage A is not fitted (``stage_a_inherited``; no tmin <-> k rounds — tmin is not refitted).
+    ``knot_smooth`` "cv" = the knots' smoothness weight by :func:`select_knot_lambda` (training items only), "off" = none.
+    ``fit_warnings`` lists every least-squares run that did not converge or is ill-conditioned
+    (:func:`diagnostics_warnings`)."""
     t0 = time.time()
     if fit_drive_k:
         base = replace(base, drive_curve=power_drive_curve(base.white_nits, k0))
+    if fixed_stage_a:
+        base = replace(base, **{k: float(v) for k, v in fixed_stage_a.items() if k in INHERITED_STAGE_A})
     ev = Evaluator(base)
     by = lambda *gs: [d for d in items if d["group"] in gs]
-    a_items = by(*STAGE_A_GROUPS)
+    a_groups, a_rule = stage_a_groups(items, boosted=bool(base.boost_lut))
+    a_items = [] if fixed_stage_a else by(*a_groups)
+    excluded = by(*[g for g in STAGE_A_GROUPS if g not in a_groups]) if not fixed_stage_a else by(*STAGE_A_GROUPS)
     b_items = by(*STAGE_B_GROUPS)
     held = by(*HELD_GROUPS)
     out: dict[str, Any] = {"n_items": len(items), "groups": sorted({d["group"] for d in items})}
+    out["stage_a_groups"] = [] if fixed_stage_a else list(a_groups)
+    out["stage_a_group_rule"] = "inherited" if fixed_stage_a else a_rule
+    out["stage_a_inherited"] = ({k: float(getattr(base, k)) for k in INHERITED_STAGE_A} if fixed_stage_a else None)
     out["stage_a_checks"] = None
+    warnings: list[dict[str, Any]] = []
     if a_items:
         out["stage_a"] = fit_stage_a(ev, a_items, quick=quick, log=log)
         out["stage_a_report"] = group_report(ev, a_items)
         out["stage_a_checks"] = stage_a_checks(out["stage_a"], a_items)
+        warnings += diagnostics_warnings("stage_a", out["stage_a"].get("diagnostics"), quick=quick)
     else:
         out["stage_a"] = None
     # A0: Stage A owns it when the absolute sliver / size-ramp reads were above the meter floor (the HW-validated
@@ -1527,9 +2009,10 @@ def run_fit(base: FaldParams, items: list[dict[str, Any]], *, quick: bool = Fals
     if b_items:
         out["stage_b"] = fit_stage_b(ev, b_items, quick=quick, log=log, fit_drive_k=fit_drive_k, fit_area0=not has_area_abs,
                                      k_start=k0)
-        if fit_drive_k:
+        if fit_drive_k and not fixed_stage_a:
             out["drive_k_consistency"] = _drive_k_rounds(ev, out, a_items, b_items, k0=k0, has_area_abs=has_area_abs,
                                                          quick=quick, log=log)
+        warnings += diagnostics_warnings("stage_b", out["stage_b"].get("diagnostics"), quick=quick)   # the last Stage B run
         out["stage_b_report"] = group_report(ev, b_items)
     else:
         out["stage_b"] = None
@@ -1563,7 +2046,13 @@ def run_fit(base: FaldParams, items: list[dict[str, Any]], *, quick: bool = Fals
     if knots != "never" and b_items:
         near = [g for g in NEAR_FIELD_GROUPS if by(g)]
         near_exp = {g: out["stage_b_report"].get(g, {}).get("mean_abs") for g in near}
-        kres = fit_knots(ev, b_items, quick=quick, log=log)
+        smooth = None
+        if knot_smooth == "cv":
+            smooth = select_knot_lambda(ev.params, b_items, quick=quick, log=log)
+        kres = fit_knots(ev, b_items, quick=quick, log=log, lam=smooth["lam"] if smooth else 0.0)
+        warnings += diagnostics_warnings("knots", kres.get("diagnostics"), quick=quick)
+        if smooth:
+            kres["smooth"] = smooth
         held_k = group_report(ev, held) if held else {}
         near_rep = group_report(ev, by(*near)) if near else {}
         near_k = {g: near_rep.get(g, {}).get("mean_abs") for g in near}
@@ -1584,6 +2073,10 @@ def run_fit(base: FaldParams, items: list[dict[str, Any]], *, quick: bool = Fals
     # the exported model on the ABSOLUTE reads: with A0 owned by rings@area (SDR) the exported A0 is Stage B's, so the
     # peak / hole / leak reads Stage A fitted with its own A0 can be missed — reported, never hidden
     out["abs_report_exported"] = group_report(ev, a_items) if a_items else {}
+    # evidence only: the absolute groups Stage A did not fit (hole / peak without a boost table; all of them under an
+    # inherited K_true), seen through the exported model
+    out["stage_a_excluded"] = group_report(ev, excluded) if excluded else {}
+    out["fit_warnings"] = warnings
     out["params"] = params_dict(ev.params)
     out["elapsed_s"] = round(time.time() - t0, 1)
     return out
@@ -1597,6 +2090,24 @@ def _tmin_bound_hit(tmin: float) -> Optional[str]:
     if math.log(hi / tmin) < TMIN_BOUND_MARGIN_DLOG:
         return f"tmin {tmin:.3g} within 10 % of the upper bound {hi:g}"
     return None
+
+
+def stage_a_groups(items, *, boosted: bool) -> tuple[tuple[str, ...], str]:
+    """(the groups Stage A fits, rule). With a boost table every absolute group (``boost_table``). Without one the
+    boost-regime groups (:data:`STAGE_A_BOOST_GROUPS`) are left out (``boost_groups_excluded``) — unless the rest cannot
+    pin Stage A (:func:`stage_a_checks` on what remains: no dark read, or too few items — an SDR-white panel whose code-0
+    reads sit at the meter floor): then they stay in (``boost_groups_kept``), since no Stage A at all is worse than a
+    boost-biased one, and the caller says so."""
+    if boosted:
+        return tuple(STAGE_A_GROUPS), "boost_table"
+    rest = tuple(g for g in STAGE_A_GROUPS if g not in STAGE_A_BOOST_GROUPS)
+    rem = [d for d in items if d["group"] in rest]
+    frozen = [] if len(rem) >= len(STAGE_A_PARAMS) + STAGE_A_MIN_SPARE_ITEMS else ["kernel_pnorm"]
+    if rem and not stage_a_checks({"frozen": frozen}, rem)["underdetermined"]:
+        return rest, "boost_groups_excluded"
+    if not any(d["group"] in STAGE_A_BOOST_GROUPS for d in items):
+        return rest, "boost_groups_excluded"
+    return tuple(STAGE_A_GROUPS), "boost_groups_kept"
 
 
 def stage_a_checks(sa: dict[str, Any], a_items) -> dict[str, Any]:
@@ -1708,7 +2219,8 @@ def predictions(params: FaldParams, patterns: Sequence[Pattern], meter) -> dict[
 
 
 def compare_predictions(patterns: Sequence[Pattern], reads: dict[str, Read], pred: dict[str, float]) -> dict[str, Any]:
-    """Held-out scorecard: per group mean/max |err| against the frozen predictions."""
+    """Held-out scorecard: per group mean/max |err| against the frozen predictions (ratios to the time-interpolated
+    reference, :func:`drift_ref`)."""
     refs = ref_means(patterns, reads)
     rows: dict[str, list] = {}
     for p in patterns:
@@ -1716,7 +2228,7 @@ def compare_predictions(patterns: Sequence[Pattern], reads: dict[str, Read], pre
             continue
         y = reads[p.name].y
         if p.kind == "ratio":
-            yref = refs.get(p.ref or "")
+            yref, _ = drift_ref(patterns, reads, p, refs)
             if not yref:
                 continue
             meas = y / yref
@@ -1731,6 +2243,54 @@ def compare_predictions(patterns: Sequence[Pattern], reads: dict[str, Read], pre
         out[g] = {"n": len(rs), "mean_abs": float(np.mean(np.abs(errs))) if len(errs) else None,
                   "max_abs": float(np.max(np.abs(errs))) if len(errs) else None, "rows": rs}
     return out
+
+
+# ---------------------------------------------------------------------------- identity panel file
+def identity_panel_params(g: PanelGeometry) -> FaldParams:
+    """A neutral panel description for this geometry and transfer: the geometry's default kernels, ``tmin`` 0 (no
+    pedestal term). Exported with the gain clamp 1..1 (:func:`export_identity_panel_file`) the layer runs every pass and
+    changes nothing — the pipeline / identity-regime check that needs no fitted file."""
+    return g.base_params(tmin=0.0)
+
+
+def export_identity_panel_file(g: PanelGeometry, out_path) -> dict[str, Any]:
+    """Write an IDENTITY panel file for ``g`` (its lattice, transfer, white and SDR gamma; gain clamp 1..1, tmin 0) at
+    ``out_path``: a file DesktopLUT loads and runs (every pass, the full GPU cost) whose output is the input — for an
+    operator to validate the pipeline or to take identity-regime reads (``augment`` / ``verify`` identity) without first
+    fitting a panel file. Checked like every export (strict read-back). Returns the export info + ``identity`` True."""
+    from pathlib import Path
+    from .export import export_panel_params
+    p = identity_panel_params(g)
+    info = export_panel_params(FaldModel(p), Path(out_path), gain_clip=(1.0, 1.0), frame=(int(g.width), int(g.height)))
+    info["identity"] = True
+    info["gain_clip"] = [1.0, 1.0]
+    return info
+
+
+# ---------------------------------------------------------------------------- inheriting an HDR run's panel geometry
+def inherit_from_fit(fit: dict[str, Any], src_geometry: dict[str, Any], g: PanelGeometry) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """(record, refusal) of an SDR run inheriting the PHYSICAL panel description of a completed run of the same display
+    (``fit`` = its fit result JSON, ``src_geometry`` = its recorded geometry, ``g`` = the new run's): the registered
+    sensor position, the physical pixel pitch, K_true (core, tail, share, p-norm), the meter aperture and tmin — what
+    does not depend on the signal mode. A0, the estimate, the drive curve, white and the SDR gamma are the new run's to
+    measure. Refused (None, reason) when the resolution or the zone grid differ, or the fit carries no parameters."""
+    sw, sh = int(src_geometry.get("width", -1)), int(src_geometry.get("height", -1))
+    sc, sr = int(src_geometry.get("cols", -1)), int(src_geometry.get("rows", -1))
+    if (sw, sh) != (int(g.width), int(g.height)):
+        return None, f"the inherited run was profiled at {sw}x{sh}; this run is {g.width}x{g.height}"
+    if (sc, sr) != (int(g.cols), int(g.rows)):
+        return None, f"the inherited run has {sc}x{sr} zones; this run has {g.cols}x{g.rows} (--zones)"
+    params = fit.get("params") or {}
+    missing = [k for k in INHERITED_STAGE_A if not _finite(params.get(k))]
+    if missing:
+        return None, f"the inherited fit carries no {missing}"
+    meter = src_geometry.get("meter")
+    if not meter or len(meter) != 2:
+        return None, "the inherited run records no sensor position"
+    rec = {"stage_a": {k: float(params[k]) for k in INHERITED_STAGE_A}, "meter": [int(meter[0]), int(meter[1])],
+           "px_mm": float(src_geometry.get("px_mm") or g.px_mm), "transfer": src_geometry.get("transfer"),
+           "body_mm": list(src_geometry.get("body_mm") or DEFAULT_BODY_MM)}
+    return rec, None
 
 
 # ---------------------------------------------------------------------------- synthetic panel (simulate)
@@ -1750,10 +2310,16 @@ class SyntheticFaldPanel:
         """Plausible-but-different-from-the-fit-start truth (so a recovered fit means something). A gamma (SDR)
         geometry gets a power-law drive curve (k = SYNTH_SDR_DRIVE_K) at its white: with the FaldParams default
         HDR-nits curve as the truth, the fit's own fallback start was the truth and the sim could not catch a
-        Stage A that never saw the fitted drive curve (hardening review 2026-09-15)."""
-        kw = dict(core_mm=9.0, tail_mm=30.0, tail_frac=0.4, kernel_pnorm=1.8, tmin=8e-4, stat_area0_px2=1000.0,
-                  aperture_px=55.0, est_kind="exp", est_scale_mm=16.0, est_phase_px=-22.0, est_phase_py=-10.0,
-                  est_aniso=0.9, drive_dim=0.12, chan_weights=(0.30, 0.60, 0.10))
+        Stage A that never saw the fitted drive curve (hardening review 2026-09-15).
+
+        The truth follows the panel's geometry like the fit's boxes do (:func:`fit_scale`; identity on the PA32): kernels
+        and the estimate scale in LED pitch, the aperture in mm, A0 in zone area, the sample phase in zones — a 16x9
+        TV's truth is the PA32's panel at its own scale, not a PA32 kernel squeezed into a 240-px zone."""
+        f = fit_scale(g.base_params())
+        kw = dict(core_mm=9.0 * f["mm"], tail_mm=30.0 * f["mm"], tail_frac=0.4, kernel_pnorm=1.8, tmin=8e-4,
+                  stat_area0_px2=1000.0 * f["area"], aperture_px=55.0 * f["ap"], est_kind="exp", est_scale_mm=16.0 * f["mm"],
+                  est_phase_px=-22.0 * f["cw"], est_phase_py=-10.0 * f["ch"], est_aniso=0.9, drive_dim=0.12,
+                  chan_weights=(0.30, 0.60, 0.10))
         if g.transfer == "gamma":
             kw["drive_curve"] = power_drive_curve(float(over.get("white_nits", g.white_nits)), SYNTH_SDR_DRIVE_K)
         kw.update(over)

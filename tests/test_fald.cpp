@@ -1,7 +1,8 @@
 // FALD panel-parameter loader + lattice check (src/fald.cpp). The file layout is the DLC exporter's
 // (DLC/src/dlc/fald/export.py docstring): 32-word header (FLD1), 40-word (FLD2, + pedestal colour) or
 // 48-word (FLD3, + signal transfer words 40/41 for SDR/ACM gamma fits) or 104-word (FLD4, + the black-frame LED boost
-// block, words 48-103), curve[curve_n], k_true, k_est. No D3D here (but the opt-in WARP case at the end) —
+// block, words 48-103; FLD5 = FLD4 + the P10 zone statistic, words 42-46), curve[curve_n], k_true, k_est. No D3D here
+// (but the P10 ctxpow WARP case and the opt-in WARP cases at the end) —
 // the GPU passes are checked against the Python reference by DLC's fald_compare_dump on a live dump.
 #include "doctest.h"
 #include <cstring>
@@ -11,7 +12,11 @@
 #include "../src/globals.h"
 #include "../src/actions/actions.h"
 #include "../shared/fald_core_governor.h"   // g_faldCoreHoldOverride (the temporal WARP case)
+#include "../shared/fald_shader.h"          // FaldZoneSlices (the P10 ctxpow WARP case)
 #include <d3dcompiler.h>
+#include <DirectXPackedVector.h>
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -366,13 +371,14 @@ TEST_CASE("FALD conv table layout: every weight lands where the pass reads it, r
     CHECK(FaldConvGroups(1, 8) == 1);
 }
 
-TEST_CASE("FALD constant buffer is 80 words") {
-    // FillCB writes words up to index 79 (temporal drive state 44-47; boost activation rule 48-51; starfield balancing
+TEST_CASE("FALD constant buffer is 88 words") {
+    // FillCB writes words up to index 87 (temporal drive state 44-47; boost activation rule 48-51; starfield balancing
     // 52-65; panel clock 66-71; the boost's zone rule 72-74 (C12b); 75 unused — the glow fill's switch until its removal
-    // 2026-10-07; 76/77 the zone lattice's extent (fractional pitch, 2026-10-19), 78/79 pads; word 31 = transfer, 34 =
-    // boost step count, 35 = starfield on, 43 = sdrGamma); the HLSL cbuffer FaldCB declares 20 float4 rows. Words 0-75 are
-    // the 304-byte buffer of the pre-fractional-pitch shader (tests/fald_shader_legacy.h reads exactly those).
-    CHECK(FALD_CB_BYTES == 320u);
+    // 2026-10-07; 76/77 the zone lattice's extent (fractional pitch, 2026-10-19), 78 pad, 79 the run mode; 80-84 the zone
+    // statistic of an FLD5 file (P10, 2026-12-15), 85-87 pads; word 31 = transfer, 34 = boost step count, 35 = starfield
+    // on, 43 = sdrGamma); the HLSL cbuffer FaldCB declares 22 float4 rows. Words 0-75 are the 304-byte buffer of the
+    // pre-fractional-pitch shader (tests/fald_shader_legacy.h reads exactly those), 0-79 the 320-byte one before FLD5.
+    CHECK(FALD_CB_BYTES == 352u);
     CHECK(FALD_CB_BYTES % 16 == 0);
 }
 
@@ -714,9 +720,11 @@ TEST_CASE("FALD panel clock: per-run bookkeeping - seeding, k = 0, long pause, r
     CHECK(r.clkFactor[0] == doctest::Approx(0.9216f)); CHECK(r.clkFactor[1] == doctest::Approx(0.72f));   // clock 0: 2, 4 | 2
     CHECK(r.clkFactor[2] == doctest::Approx(0.72f)); CHECK(r.clkFactor[3] == doctest::Approx(0.72f));     // clock 1: 3 | 3
     CHECK(r.clkTimeMs == doctest::Approx(66.0));
-    // a long static pause is NOT a reset: k > 64, factors exactly 1, the index keeps counting from the same origin
+    // a long static pause is NOT a reset: k > 64, factors exactly 1, the index keeps counting from the same origin,
+    // and lock acquisition restarts immediately on the pause run itself (gain == 1, clkLockRuns == 0).
     CHECK_FALSE(FaldPanelClockStep(&r, at(66.0 + 5000.0), freq, 0.72f, -1, P));
     CHECK(r.clkElapsed == 300ull); CHECK(r.clkIndex == 304ull); CHECK(r.stateValid);
+    CHECK(r.clkGain == doctest::Approx(1.0)); CHECK(r.clkLockRuns == 0u);
     CHECK(r.clkFactor[0] == 1.0f); CHECK(r.clkFactor[1] == 1.0f); CHECK(r.clkFactor[2] == 1.0f); CHECK(r.clkFactor[3] == 1.0f);
     // resets = a new origin and index 0: closure, parity, refresh period, a layer-idle period
     CHECK(FaldPanelClockStep(&r, at(6000.0), freq, 0.60f, -1, P));
@@ -1343,6 +1351,407 @@ TEST_CASE("FALD panel file peeks understand FLD4") {
     CHECK_FALSE(FaldPanelFileHasBoost(L"test_fald_peek_fld4_missing.bin"));
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// FLD5 (work guide P10, the CONTEXT zone statistic "ctxpow"): the FLD4 layout + words 42-46 (42 = statKind 1, 43 m0,
+// 44 g_lit, 45 floor, 46 eps; 47 reserved zero). DLC export.stat_ctx_words / panelfile.read_panel_file are the twins.
+// ---------------------------------------------------------------------------------------------------------------------
+static Image Fld5Image(const std::vector<std::pair<float, float>>& steps, uint32_t transfer = 0u, float gamma = 0.0f,
+                       float m0 = 1.9645f, float gLit = 0.0556f, float floorFrac = 0.1539f, float eps = 0.05f) {
+    Image im = Fld4Image(steps, transfer, gamma);
+    im.header[0] = 0x464C4435u;                                  // 'FLD5'
+    im.header[42] = 1u;                                          // FALD_STAT_CTXPOW
+    im.SetF(43, m0); im.SetF(44, gLit); im.SetF(45, floorFrac); im.SetF(46, eps);
+    im.header[47] = 0u;
+    return im;
+}
+
+TEST_CASE("FALD loader: FLD5 carries the P10 context statistic (PQ / gamma, with and without a boost LUT)") {
+    CHECK(FALD_MAGIC5 == 0x464C4435u);
+    CHECK(FALD_STAT_AREA == 0u); CHECK(FALD_STAT_CTXPOW == 1u);
+    {   // the defaults: every older file is the area law
+        FaldPanelParams d;
+        CHECK(d.statKind == FALD_STAT_AREA); CHECK(d.ctxEps == 0.05f);
+    }
+    struct V { uint32_t transfer; float gamma; bool boost; const char* what; };
+    const V vs[] = { { 0u, 0.0f, false, "PQ, no boost" }, { 0u, 0.0f, true, "PQ + boost" },
+                     { 1u, 2.2f, false, "gamma, no boost" }, { 1u, 2.2f, true, "gamma + boost" } };
+    for (const V& v : vs) {
+        CAPTURE(v.what);
+        FaldTempFile tf(L"test_fald_fld5_valid.bin");
+        WriteBytes(tf.path, Fld5Image(v.boost ? kBoostSteps : std::vector<std::pair<float, float>>{}, v.transfer, v.gamma,
+                                      2.5f, 0.1f, 0.2f, 0.04f).Bytes());
+        FaldPanelParams p; std::string err;
+        REQUIRE_MESSAGE(LoadFaldPanelParams(tf.path, p, err), err);
+        CHECK(p.statKind == FALD_STAT_CTXPOW);
+        CHECK(p.ctxM0 == 2.5f); CHECK(p.ctxGLit == 0.1f); CHECK(p.ctxFloor == 0.2f); CHECK(p.ctxEps == 0.04f);
+        CHECK(p.hasTransfer); CHECK(p.transfer == v.transfer);
+        if (v.transfer == 1u) CHECK(p.sdrGamma == 2.2f);
+        CHECK(p.hasBoost == v.boost);
+        CHECK(p.boostN == (v.boost ? (uint32_t)kBoostSteps.size() : 0u));
+        CHECK(p.curve.size() == 16); CHECK(p.kTrue.size() == 36); CHECK(p.kEst.size() == 36);
+        // the cheap header peeks
+        uint32_t t = 99;
+        CHECK(FaldPanelFileTransfer(tf.path, t)); CHECK(t == v.transfer);
+        CHECK(FaldPanelFileHasBoost(tf.path) == v.boost);
+        CHECK_FALSE(FaldPanelFileHasPedColour(tf.path));
+    }
+    {   // the parse from memory (the hook's live delivery) gives the same params
+        const std::vector<char> b = Fld5Image(kBoostSteps).Bytes();
+        FaldPanelParams p; std::string err;
+        REQUIRE_MESSAGE(ParseFaldPanelParams(b.data(), b.size(), p, err), err);
+        CHECK(p.statKind == FALD_STAT_CTXPOW); CHECK(p.ctxM0 == 1.9645f); CHECK(p.ctxEps == 0.05f);
+    }
+    {   // an FLD4 file never reads words 42-47 (reserved there): garbage in them is the area law
+        Image im = Fld4Image(kBoostSteps);
+        im.header[42] = 1u; im.SetF(43, 7.0f); im.SetF(46, 1e-9f); im.header[47] = 5u;
+        FaldTempFile tf(L"test_fald_fld4_w42.bin");
+        WriteBytes(tf.path, im.Bytes());
+        FaldPanelParams p; std::string err;
+        REQUIRE_MESSAGE(LoadFaldPanelParams(tf.path, p, err), err);
+        CHECK(p.statKind == FALD_STAT_AREA); CHECK(p.ctxM0 == 0.0f); CHECK(p.ctxEps == 0.05f);
+    }
+    {   // reset on load: an FLD5 file followed by an FLD4 one leaves no context statistic behind
+        FaldTempFile t5(L"test_fald_fld5_reset5.bin"), t4(L"test_fald_fld5_reset4.bin");
+        WriteBytes(t5.path, Fld5Image({}).Bytes());
+        WriteBytes(t4.path, Fld4Image({}).Bytes());
+        FaldPanelParams p; std::string err;
+        REQUIRE(LoadFaldPanelParams(t5.path, p, err)); CHECK(p.statKind == FALD_STAT_CTXPOW);
+        REQUIRE(LoadFaldPanelParams(t4.path, p, err)); CHECK(p.statKind == FALD_STAT_AREA); CHECK(p.ctxFloor == 0.0f);
+    }
+    {   // the bounds themselves load (eps exactly 1e-4 and 10, g_lit / floor exactly 0 and 1)
+        for (const auto& w : { std::array<float, 4>{ 1e-3f, 0.0f, 0.0f, 1e-4f }, std::array<float, 4>{ 1e4f, 1.0f, 1.0f, 10.0f } }) {
+            FaldTempFile tf(L"test_fald_fld5_bounds.bin");
+            WriteBytes(tf.path, Fld5Image({}, 0u, 0.0f, w[0], w[1], w[2], w[3]).Bytes());
+            FaldPanelParams p; std::string err;
+            CHECK_MESSAGE(LoadFaldPanelParams(tf.path, p, err), err);
+        }
+    }
+}
+
+TEST_CASE("FALD loader: implausible FLD5 zone-statistic words are refused, not defaulted") {
+    const float nan = std::nanf(""), inf = INFINITY;
+    struct Bad { int word; bool isUint; uint32_t u; float f; const char* why; };
+    const Bad bads[] = {
+        { 42, true, 0u, 0.0f, "unknown zone statistic" },            // FLD5 exists only for the context statistic
+        { 42, true, 2u, 0.0f, "unknown zone statistic" },
+        { 43, false, 0, 0.0f, "implausible context-statistic words" },   // m0 > 0
+        { 43, false, 0, -1.0f, "implausible context-statistic words" },
+        { 43, false, 0, nan, "implausible context-statistic words" },
+        { 43, false, 0, inf, "implausible context-statistic words" },
+        { 44, false, 0, -0.01f, "implausible context-statistic words" },   // g_lit in 0..1
+        { 44, false, 0, 1.5f, "implausible context-statistic words" },
+        { 44, false, 0, nan, "implausible context-statistic words" },
+        { 45, false, 0, -0.1f, "implausible context-statistic words" },    // floor in 0..1
+        { 45, false, 0, 1.01f, "implausible context-statistic words" },
+        { 45, false, 0, nan, "implausible context-statistic words" },
+        { 46, false, 0, 5e-5f, "implausible context-statistic words" },    // eps in [1e-4, 10] (a denormal: ln 0 on a GPU)
+        { 46, false, 0, 0.0f, "implausible context-statistic words" },
+        { 46, false, 0, 10.5f, "implausible context-statistic words" },
+        { 46, false, 0, nan, "implausible context-statistic words" },
+        { 47, true, 1u, 0.0f, "implausible context-statistic words" },     // reserved zero
+    };
+    for (const Bad& b : bads) {
+        CAPTURE(b.word); CAPTURE(b.u); CAPTURE(b.f);
+        for (bool boost : { false, true }) {
+            Image im = Fld5Image(boost ? kBoostSteps : std::vector<std::pair<float, float>>{});
+            if (b.isUint) im.header[b.word] = b.u; else im.SetF(b.word, b.f);
+            FaldTempFile tf(L"test_fald_fld5_bad.bin");
+            WriteBytes(tf.path, im.Bytes());
+            FaldPanelParams p; std::string err;
+            CHECK_FALSE(LoadFaldPanelParams(tf.path, p, err));
+            CHECK(err.find(b.why) == 0);
+            CHECK(p.statKind == FALD_STAT_AREA);                     // nothing of a refused file survives
+        }
+    }
+    {   // FLD5 keeps every FLD4 refusal: a bad boost block or transfer word is refused as before
+        Image im = Fld5Image(kBoostSteps);
+        im.header[48] = 25u;
+        FaldTempFile tf(L"test_fald_fld5_badboost.bin");
+        WriteBytes(tf.path, im.Bytes());
+        FaldPanelParams p; std::string err;
+        CHECK_FALSE(LoadFaldPanelParams(tf.path, p, err));
+        CHECK(err == "implausible boost step count");
+        Image im2 = Fld5Image({}, 2u);
+        WriteBytes(tf.path, im2.Bytes());
+        CHECK_FALSE(LoadFaldPanelParams(tf.path, p, err));
+        CHECK(err.find("unknown transfer") == 0);
+    }
+    {   // truncated to the FLD3 header: too short for FLD5's 416 bytes
+        std::vector<char> b = Fld5Image({}).Bytes();
+        b.resize(200);
+        FaldTempFile tf(L"test_fald_fld5_short.bin");
+        WriteBytes(tf.path, b);
+        FaldPanelParams p; std::string err;
+        CHECK_FALSE(LoadFaldPanelParams(tf.path, p, err));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// WARP: the P10 statistic in the statistic pass (FaldCtxDrive), one-slice and two-slice zones, against a CPU reference
+// of DLC gpuemu Emu._zone_drive_from_sums. The layer's correction is made the identity (gain clamp 1..1, tmin 0) so the
+// round-1 drives the layer leaves in driveTex are the source frame's zone drives. Compiled from the current source (not
+// the shipped bytecode). The same file as FLD4 (words 42-47 zero) must give the area law: the statKind gate.
+// ---------------------------------------------------------------------------------------------------------------------
+namespace {
+
+struct CtxPanel {
+    uint32_t cols, rows, cellW, cellH;
+    bool fld5 = true;
+};
+const float kCtxWhite = 1000.0f, kCtxFloorNits = 0.5f, kCtxArea0 = 1150.0f;
+const float kCtxM0 = 1.9645f, kCtxGLit = 0.0556f, kCtxFloorFrac = 0.1539f, kCtxEps = 0.05f;
+const uint32_t kCtxCurveN = 256;
+
+float CtxCurveValue(uint32_t i) {
+    const float lnMin = std::log(1e-2f), lnMax = std::log(10000.0f);
+    const float ln = lnMin + (lnMax - lnMin) * (float)i / (float)(kCtxCurveN - 1);
+    float d = (ln - std::log(0.3f)) / (std::log(kCtxWhite) - std::log(0.3f));
+    d = d < 0.0f ? 0.0f : (d > 1.0f ? 1.0f : d);
+    return std::pow(d, 1.3f);
+}
+
+std::vector<char> MakeCtxPanel(const CtxPanel& s) {
+    const uint32_t sub = 2, reach = 1, W = 2 * reach + 1;
+    std::vector<uint32_t> h(104, 0);
+    auto U = [&](size_t i, uint32_t v) { h[i] = v; };
+    auto F = [&](size_t i, float v) { std::memcpy(&h[i], &v, 4); };
+    U(0, s.fld5 ? 0x464C4435u : 0x464C4434u);
+    U(1, s.cols); U(2, s.rows); U(3, sub); U(4, s.cellW); U(5, s.cellH);
+    U(8, reach); U(9, reach); U(10, reach); U(11, reach); U(12, kCtxCurveN);
+    F(13, kCtxWhite); F(14, 0.0f); F(15, kCtxArea0);                    // tmin 0: no pedestal term
+    F(16, 0.2627f); F(17, 0.678f); F(18, 0.0593f);
+    F(19, 1.0f); F(20, 1.0f); F(21, kCtxFloorNits);                     // gain clamp 1..1: the correction is the identity
+    F(22, std::log(1e-2f)); F(23, std::log(10000.0f));
+    U(40, 0u);                                                          // PQ
+    if (s.fld5) { U(42, 1u); F(43, kCtxM0); F(44, kCtxGLit); F(45, kCtxFloorFrac); F(46, kCtxEps); }
+    std::vector<float> t;
+    for (uint32_t i = 0; i < kCtxCurveN; i++) t.push_back(CtxCurveValue(i));
+    for (int k = 0; k < 2; k++) {                                       // k_true, k_est: a normalised bump
+        std::vector<float> kk;
+        double sum = 0.0;
+        for (uint32_t so = 0; so < sub * sub; so++)
+            for (uint32_t j = 0; j < W; j++)
+                for (uint32_t i = 0; i < W; i++) {
+                    const float v = (i == reach && j == reach) ? 1.0f : 0.25f;
+                    kk.push_back(v); sum += v;
+                }
+        for (float v : kk) t.push_back((float)(v / (sum / (sub * sub))));
+    }
+    std::vector<char> b(h.size() * 4 + t.size() * 4);
+    std::memcpy(b.data(), h.data(), h.size() * 4);
+    std::memcpy(b.data() + h.size() * 4, t.data(), t.size() * 4);
+    return b;
+}
+
+// HLSL PanelNits for transfer 0, the brightest channel, capped at white: s of the statistic pass
+double CtxS(float scrgb) {
+    static const float M[3][3] = { { 0.6274040f, 0.3292820f, 0.0433136f }, { 0.0690970f, 0.9195400f, 0.0113612f },
+                                   { 0.0163916f, 0.0880132f, 0.8955950f } };
+    float mc = 0.0f;
+    for (int c = 0; c < 3; c++) {
+        const float n = std::max(M[c][0] * scrgb + M[c][1] * scrgb + M[c][2] * scrgb, 0.0f) * 80.0f;
+        mc = std::max(mc, n);
+    }
+    return (double)std::min(mc, kCtxWhite);
+}
+
+double CtxDriveOf(double stat) {                                        // HLSL DriveOf on the panel's curve
+    if (stat < (double)kCtxFloorNits) return 0.0;
+    const double lnMin = std::log(1e-2f), lnMax = std::log(10000.0f);
+    double u = (std::log(std::max(stat, 1e-3)) - lnMin) / (lnMax - lnMin);
+    u = u < 0.0 ? 0.0 : (u > 1.0 ? 1.0 : u);
+    const double x = u * (kCtxCurveN - 1);
+    const uint32_t i0 = std::min((uint32_t)std::floor(x), kCtxCurveN - 1), i1 = std::min(i0 + 1, kCtxCurveN - 1);
+    const double fr = x - (double)i0;
+    return CtxCurveValue(i0) * (1.0 - fr) + CtxCurveValue(i1) * fr;
+}
+
+// one zone's drive: kind 0 = DriveOf(min(peak, total / A0)), kind 1 = gpuemu Emu._zone_drive_from_sums (ctxpow)
+double CtxZoneDrive(const std::vector<double>& s, bool ctx) {
+    double peak = 0.0, total = 0.0, lnSum = 0.0;
+    for (double v : s) {
+        if (v > kCtxFloorNits) { peak = std::max(peak, v); total += v; }
+        lnSum += std::log(std::max(v, (double)kCtxEps));
+    }
+    if (!ctx) return CtxDriveOf(std::min(peak, total / kCtxArea0));
+    const double m = std::exp(lnSum / (double)s.size());
+    const double w = m / (kCtxM0 + m);
+    const double gam = kCtxGLit + (1.0 - kCtxGLit) * (1.0 - w);
+    const double frac = std::min(1.0, total / std::max((double)kCtxArea0 * peak, 1e-9));
+    const double stat = peak > 0.0 ? peak * std::pow(frac, gam) : 0.0;
+    const double fl = peak > 0.0 ? kCtxFloorFrac * (1.0 - w) * CtxDriveOf(peak) : 0.0;
+    return std::max(CtxDriveOf(stat), fl);
+}
+
+bool RunCtxLayer(const std::wstring& panel, int width, int height, const std::vector<uint16_t>& frame,
+                 std::vector<float>& drive, std::string& error) {
+    MonitorContext ctx;
+    ctx.width = width; ctx.height = height;
+    ctx.isHDREnabled = true; ctx.isFP16SDR = false;
+    ctx.swapchainFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    FaldSettings& fs = ctx.hdrColorCorrection.fald;
+    fs.enabled = true; fs.paramsPath = panel;
+    fs.coreMode = FALD_CORE_MODE_C;                                    // the always-on core off
+    if (!FaldEnsureResources(&ctx, fs)) {
+        error = ctx.fald ? ctx.fald->lastError : std::string("no resources");
+        FaldReleaseResources(&ctx);
+        return false;
+    }
+    static const char* vsSrc = "struct O { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };"
+                               "O main(uint id : SV_VertexID) { O o; o.uv = float2((id << 1) & 2, id & 2);"
+                               "o.pos = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1); return o; }";
+    ID3DBlob* vsBlob = nullptr;
+    ID3D11VertexShader* vs = nullptr;
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = (UINT)width; td.Height = (UINT)height; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ID3D11Texture2D* target = nullptr; ID3D11RenderTargetView* rtv = nullptr;
+    bool ok = SUCCEEDED(D3DCompile(vsSrc, strlen(vsSrc), "vs", nullptr, nullptr, "main", "vs_5_0", 0, 0, &vsBlob, nullptr)) &&
+              SUCCEEDED(g_device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs)) &&
+              SUCCEEDED(g_device->CreateTexture2D(&td, nullptr, &target)) &&
+              SUCCEEDED(g_device->CreateRenderTargetView(target, nullptr, &rtv));
+    if (vsBlob) vsBlob->Release();
+    if (ok) {
+        D3D11_VIEWPORT vp = { 0, 0, (float)width, (float)height, 0, 1 };
+        g_context->RSSetViewports(1, &vp);
+        g_context->VSSetShader(vs, nullptr, 0);
+        g_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        g_context->UpdateSubresource(ctx.fald->inter, 0, nullptr, frame.data(), (UINT)width * 8u, 0);
+        FaldRunPasses(&ctx, rtv, true);
+        g_context->Flush();
+        D3D11_TEXTURE2D_DESC dd;
+        ctx.fald->driveTex->GetDesc(&dd);
+        dd.Usage = D3D11_USAGE_STAGING; dd.BindFlags = 0; dd.CPUAccessFlags = D3D11_CPU_ACCESS_READ; dd.MiscFlags = 0;
+        ID3D11Texture2D* st = nullptr;
+        ok = SUCCEEDED(g_device->CreateTexture2D(&dd, nullptr, &st));
+        if (ok) {
+            g_context->CopyResource(st, ctx.fald->driveTex);
+            D3D11_MAPPED_SUBRESOURCE m;
+            ok = SUCCEEDED(g_context->Map(st, 0, D3D11_MAP_READ, 0, &m));
+            if (ok) {
+                drive.assign((size_t)dd.Width * dd.Height, 0.0f);
+                for (UINT y = 0; y < dd.Height; y++)
+                    std::memcpy(&drive[(size_t)y * dd.Width], (const uint8_t*)m.pData + (size_t)y * m.RowPitch, (size_t)dd.Width * 4);
+                g_context->Unmap(st, 0);
+            }
+            st->Release();
+        }
+        if (!ok) error = "drive read-back";
+    } else {
+        error = "vertex shader / target";
+    }
+    if (rtv) rtv->Release();
+    if (target) target->Release();
+    if (vs) vs->Release();
+    FaldReleaseResources(&ctx);
+    return ok;
+}
+
+}  // namespace
+
+TEST_CASE("FALD P10 ctxpow on WARP: the statistic pass gives the CPU reference's zone drives (one and two sweep slices)") {
+    struct CtxWarpGuard {
+        ID3D11Device* dev = nullptr;
+        ID3D11DeviceContext* ic = nullptr;
+        ID3D11Device* prevDev = g_device;
+        ID3D11DeviceContext* prevIc = g_context;
+        int savedHold = g_faldCoreHoldOverride;
+        int savedPartial = g_faldPartialOverride;
+        ~CtxWarpGuard() {
+            ReleaseFaldShaders();
+            g_faldCoreHoldOverride = savedHold;
+            g_faldPartialOverride = savedPartial;
+            g_context = prevIc;
+            g_device = prevDev;
+            if (ic) { ic->ClearState(); ic->Flush(); ic->Release(); }
+            if (dev) dev->Release();
+        }
+    } guard;
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    REQUIRE(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &fl, 1, D3D11_SDK_VERSION, &guard.dev, nullptr, &guard.ic)));
+    g_device = guard.dev; g_context = guard.ic;
+    g_faldCoreHoldOverride = 0;                                        // every run a full one (WARP is far over the GPU budget)
+    g_faldPartialOverride = 0;
+    REQUIRE(InitFaldShadersFrom(FaldDefaultShaderSources()));          // the current source, not the shipped bytecode
+
+    // scRGB values exact in half: 0, 5, 20, 100, 500, 1000 nits (x 1/80)
+    const float kBlack = 0.0f, kField = 0.25f, kSpeck = 12.5f;
+    const float palette[] = { 0.0f, 0.0625f, 0.25f, 1.25f, 6.25f };
+    struct Lattice { CtxPanel s; const char* what; };
+    const Lattice lattices[] = { { { 4, 3, 40, 30 }, "4x3 zones of 40x30 px (one sweep slice)" },
+                                 { { 2, 2, 80, 64 }, "2x2 zones of 80x64 px (two sweep slices)" } };
+    for (const Lattice& L : lattices) {
+        CAPTURE(L.what);
+        const int width = (int)(L.s.cols * L.s.cellW), height = (int)(L.s.rows * L.s.cellH);
+        const UINT slices = FaldZoneSlices(L.s.cellW, L.s.cellH);
+        CHECK(slices == (L.s.cellW * L.s.cellH > 4096u ? 2u : 1u));
+        std::vector<float> img((size_t)width * height, 0.0f);          // grey scRGB per pixel
+        uint32_t lcg = 777u;
+        for (uint32_t cy = 0; cy < L.s.rows; cy++)
+            for (uint32_t cx = 0; cx < L.s.cols; cx++) {
+                const uint32_t z = cy * L.s.cols + cx;
+                for (uint32_t ly = 0; ly < L.s.cellH; ly++)
+                    for (uint32_t lx = 0; lx < L.s.cellW; lx++) {
+                        float v;
+                        if (z == 0) v = kBlack;                          // zone 0: black field ...
+                        else if (z == 1 || z == 2) v = kField;           // zones 1, 2: a 20-nit field
+                        else { lcg = lcg * 1664525u + 1013904223u; v = palette[(lcg >> 16) % 5u]; }   // the rest: mixed
+                        img[(size_t)(cy * L.s.cellH + ly) * width + cx * L.s.cellW + lx] = v;
+                    }
+            }
+        // ... a ONE-pixel 1000-nit speck on the black zone 0 and on the lit zone 1, in the zone's last rows (in the second
+        // sweep slice when the zone has two: k = ly * zw + lx > 4096)
+        const uint32_t sy = L.s.cellH - 3, sx = 5;
+        img[(size_t)sy * width + sx] = kSpeck;
+        img[(size_t)sy * width + L.s.cellW + sx] = kSpeck;
+        std::vector<uint16_t> frame((size_t)width * height * 4);
+        for (size_t i = 0; i < img.size(); i++) {
+            const uint16_t hv = DirectX::PackedVector::XMConvertFloatToHalf(img[i]);
+            frame[4 * i] = frame[4 * i + 1] = frame[4 * i + 2] = hv;
+            frame[4 * i + 3] = 0x3C00;
+        }
+        // the CPU reference per zone, both statistics
+        const size_t zones = (size_t)L.s.cols * L.s.rows;
+        std::vector<double> refCtx(zones), refArea(zones);
+        for (uint32_t cy = 0; cy < L.s.rows; cy++)
+            for (uint32_t cx = 0; cx < L.s.cols; cx++) {
+                std::vector<double> s;
+                for (uint32_t ly = 0; ly < L.s.cellH; ly++)
+                    for (uint32_t lx = 0; lx < L.s.cellW; lx++)
+                        s.push_back(CtxS(img[(size_t)(cy * L.s.cellH + ly) * width + cx * L.s.cellW + lx]));
+                refCtx[cy * L.s.cols + cx] = CtxZoneDrive(s, true);
+                refArea[cy * L.s.cols + cx] = CtxZoneDrive(s, false);
+            }
+        // what P10 changes, on the reference itself: the black-field speck is FLOORED (floor (1 - w) DriveOf(peak) binds,
+        // far above the area law's DriveOf(1000 / A0)); the lit-field speck UNLOCKS the zone toward its peak level; a
+        // speck-free zone of a flat field is the same zone under both laws (frac = 1 at the field's own level)
+        const double floorDrive = kCtxFloorFrac * CtxDriveOf(CtxS(kSpeck));
+        CHECK(refCtx[0] > refArea[0] + 0.05);
+        CHECK(refCtx[0] > 0.9 * floorDrive);
+        CHECK(refCtx[1] > refArea[1] + 0.2);
+        CHECK(refCtx[2] == doctest::Approx(refArea[2]).epsilon(1e-9));
+
+        for (bool fld5 : { true, false }) {
+            CAPTURE(fld5);
+            CtxPanel spec = L.s; spec.fld5 = fld5;
+            FaldTempFile tf(fld5 ? L"test_fald_ctx_warp5.bin" : L"test_fald_ctx_warp4.bin");
+            WriteBytes(tf.path, MakeCtxPanel(spec));
+            FaldPanelParams pp; std::string err;
+            REQUIRE_MESSAGE(LoadFaldPanelParams(tf.path, pp, err), err);
+            CHECK(pp.statKind == (fld5 ? FALD_STAT_CTXPOW : FALD_STAT_AREA));
+            std::vector<float> drive;
+            REQUIRE_MESSAGE(RunCtxLayer(tf.path, width, height, frame, drive, err), err);
+            REQUIRE(drive.size() == zones);
+            const std::vector<double>& ref = fld5 ? refCtx : refArea;
+            for (size_t z = 0; z < zones; z++) {
+                CAPTURE(z); CAPTURE(drive[z]); CAPTURE(ref[z]);
+                CHECK(std::fabs((double)drive[z] - ref[z]) < 5e-4);
+            }
+        }
+    }
+}
+
 // Cross-language check on a REAL export (no file in the repo: panel files are local data). Set FALD_TEST_PANEL_FILE
 // to a file written by `python -m dlc.fald.export` and the C++ loader must accept it; FALD_TEST_PANEL_BOOST_STEPS
 // (optional) = the boost step count it must carry. Without the variable the case checks nothing.
@@ -1772,6 +2181,10 @@ TEST_CASE("FALD rows: starfield fields clamp to their ranges, views out of range
 
 // The diagnostic trace next to the exe must not grow without bound on a machine that runs for months.
 TEST_CASE("FALD trace: the log rolls over to fald_trace.old.log past 1 MB") {
+    struct TraceGuard {
+        TraceGuard() { g_faldTraceOverride = 1; }
+        ~TraceGuard() { g_faldTraceOverride = -1; }
+    } traceGuard;
     wchar_t exe[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring dir(exe);

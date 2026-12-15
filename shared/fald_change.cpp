@@ -10,10 +10,26 @@ static unsigned int ZoneOf(unsigned int local, unsigned int count, unsigned int 
 }
 
 bool FaldTouchedZones(const FaldChangeRect* rects, int numRects, unsigned int originX, unsigned int originY, unsigned int latW,
-                      unsigned int latH, unsigned int cols, unsigned int rows, unsigned int maxZones, std::vector<uint32_t>& out) {
+                      unsigned int latH, unsigned int cols, unsigned int rows, unsigned int maxZones, std::vector<uint32_t>& out,
+                      std::vector<uint8_t>* scratch) {
     out.clear();
     if (cols == 0 || rows == 0 || latW == 0 || latH == 0) return false;
-    std::vector<uint8_t> seen((size_t)cols * rows, (uint8_t)0);
+    // The per-zone seen marks: no heap in the steady state (this runs in DWM's present). A lattice up to
+    // FALD_TOUCHED_STACK_ZONES zones uses the stack; a larger one the caller's scratch (assign keeps its capacity), and
+    // only without one a vector of its own.
+    const size_t zones = (size_t)cols * rows;
+    uint8_t stackSeen[FALD_TOUCHED_STACK_ZONES];
+    std::vector<uint8_t> ownSeen;
+    uint8_t* seen = stackSeen;
+    if (zones <= FALD_TOUCHED_STACK_ZONES) {
+        std::fill(stackSeen, stackSeen + zones, (uint8_t)0);
+    } else if (scratch) {
+        scratch->assign(zones, (uint8_t)0);
+        seen = scratch->data();
+    } else {
+        ownSeen.assign(zones, (uint8_t)0);
+        seen = ownSeen.data();
+    }
     unsigned int n = 0;
     for (int i = 0; i < numRects; i++) {
         // clip to the lattice (half-open), in lattice-local pixels
@@ -33,7 +49,7 @@ bool FaldTouchedZones(const FaldChangeRect* rects, int numRects, unsigned int or
             }
     }
     out.reserve(n);
-    for (size_t k = 0; k < seen.size(); k++)
+    for (size_t k = 0; k < zones; k++)
         if (seen[k]) out.push_back((uint32_t)k);
     return true;
 }

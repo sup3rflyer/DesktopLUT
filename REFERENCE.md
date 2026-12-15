@@ -637,8 +637,16 @@ and for the same input frame the hook's output must equal the overlay's (the fie
   starfield) travel in `DwmHookSharedConfig::faldFlags`, and the starfield and LED-lag parameters in its
   tuning tail (`DwmHookFaldTuning`), over the seqlock, so changing them does not re-inject either — a re-injection
   re-rolls twin-panel routing.
-- **Dirty rects are given up while the layer is on.** One zone's content changes the correction of pixels far
-  outside any changed rectangle, so that context copies and redraws the whole frame every present.
+- **Dirty rects say what changed, never how far the correction reaches.** One zone's content changes the correction
+  of pixels far outside any changed rectangle, so a rect never limits the correction by itself. The hook copies only
+  the rects DWM re-composed into the layer's clean copy of the frame (`FaldUpdateClean`; until every pixel has been
+  refreshed once the layer does not run and asks the host for one full recompose). A full run then recomputes every
+  zone and draws the whole frame. The change-driven path (above) re-sweeps only the zones the rects touch; when the
+  GPU finds that something moved it redraws the whole frame, otherwise it draws only the rects (the back buffer holds
+  the previous output everywhere else). A run held by the rate cap (below) draws only this present's rects with the
+  standing fields, and the next run that is not held re-sweeps the zones those rects touched (more than 64 held rects
+  make that run a full one). The overlay feeds Desktop Duplication's dirty and move rects into the same zone decision
+  (`CollectFaldChangeRects`, `src/render.cpp`; no metadata = a full run), but always draws the whole frame.
 - **It refuses a coin-toss routing.** A context whose monitor position came from first-present order among
   indistinguishable twins (`CTXPOS_ORDER`), or from a provisional replacement guess, does not get the layer:
   a fit applied to the wrong panel pre-distorts for the other panel's LEDs. The `.cube` path still tolerates

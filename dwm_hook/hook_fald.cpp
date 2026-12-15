@@ -11,6 +11,7 @@
 #include "hook_log.h"
 #include "fald_shader.h"
 #include "fald_shader_set.h"   // the layer's shaders as one list + their shipped bytecode
+#include "fald_d3d.h"          // the resource factories, the CB packer + upload, the settings key (both hosts; no throw)
 #include "fald_temporal.h"
 #include "fald_clock_rest.h"     // the clock at rest: its buffers and their readback
 #include "fald_panel_live.h"
@@ -63,8 +64,10 @@ static void FaldUnbindAll();          // with FaldRun
 #include "../shared/fald_core2.h"
 #include "../shared/fald_conv_tune.h"     // the conv pass's variant auto-tune (FaldMonitor::convTune)
 static void CoverReset(FaldMonitor* m);   // with FaldUpdateClean
-static void SelectConvVariant(FaldMonitor* m, unsigned int v);   // the conv pass's variant in use (with the passes)
+static bool SelectConvVariant(FaldMonitor* m, unsigned int v);   // the conv pass's variant in use (with the passes)
+static bool EnsureConvVariantBuffers(FaldMonitor* m, unsigned int v);   // a variant's tables, on demand (with the passes)
 static void StartConvTune(FaldMonitor* m);                       // the auto-tune at build: the cache, or tuning
+static void ReleaseConvTuneScratch(FaldMonitor* m);              // the auto-tune's scratch + the variants not in use
 
 static const unsigned int HOOK_FALD_COVER_TILE = 32u;       // priming coverage granularity (px)
 static const unsigned int HOOK_FALD_RELEASE_AFTER = 600u;   // presents off before an entry frees its GPU memory
@@ -103,6 +106,8 @@ enum : unsigned int { FALD_HP_CLEAN_COPY, FALD_HP_PREDECIDE, FALD_HP_STAR_S0, FA
                       FALD_HP_GAIN0, FALD_HP_CORE_CAP0, FALD_HP_STAT1, FALD_HP_STAT1_FULL, FALD_HP_DECIDE1, FALD_HP_CONV1,
                       FALD_HP_GAIN1, FALD_HP_CORE_CAP1, FALD_HP_COMMIT, FALD_HP_PIXEL_FULL, FALD_HP_PIXEL_RECTS, FALD_HP_TUNE };
 #endif
+
+int g_faldHeldRectsOverride = -1;   // (hook_fald.h: the held runs' rects test seam)
 
 static void LogF(const char* fmt, ...) {
     char msg[512];
@@ -233,15 +238,14 @@ bool FaldInitShadersStep(ID3D11Device* dev, ID3D11DeviceContext* ctx, double bud
 
 bool FaldInitShaders(ID3D11Device* dev, ID3D11DeviceContext* ctx) { return FaldInitShadersStep(dev, ctx, -1.0); }
 
-template <typename T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
 static void ReleaseFeatureShaders() {
-    SafeRelease(g_clockCS); SafeRelease(g_clockWatchCS);
+    FaldSafeRelease(g_clockCS); FaldSafeRelease(g_clockWatchCS);
     AcquireSRWLockExclusive(&g_primeEvtLock);
     if (g_primeEvent) { CloseHandle(g_primeEvent); g_primeEvent = NULL; }
     ReleaseSRWLockExclusive(&g_primeEvtLock);
-    SafeRelease(g_starStatCombineCS);
-    SafeRelease(g_starPlanCS); SafeRelease(g_starWeightCS); SafeRelease(g_starStatCS);
+    FaldSafeRelease(g_starStatCombineCS);
+    FaldSafeRelease(g_starPlanCS); FaldSafeRelease(g_starWeightCS); FaldSafeRelease(g_starStatCS);
 }
 
 // The governors' status section the host reads (dwm_hook_config.h DwmHookFaldStatus: host-created; opened from the
@@ -306,23 +310,194 @@ static bool WriteCoreStatus(int left, int top, bool isHdr, const FaldCoreGoverno
     return true;
 }
 
+// Only bits 24-31 of a core entry's `extra` (the refusal + the twin-drop count; DwmHookFaldCoreExtra): the governor's
+// fields stay as its own writes left them. An entry that does not exist yet is made for a refusal (state off, numbers 0,
+// generation 0 — no governor event); a NONE with no drops for an entry that does not exist is nothing to say (true).
+// Under a refusal the entry's state reads off (the layer does not run); the generation is left alone. Same seqlock and
+// try-lock rules as WriteCoreStatus: false = busy or no section yet, a later call writes it.
+static bool WriteCoreRefusal(int left, int top, bool isHdr, uint32_t refusal, uint32_t twinDrops) {
+    const uint32_t bits = DwmHookFaldCoreExtra(0u, 0u, 0u, 0, refusal, twinDrops);   // bits 24-31 only
+    if (!TryAcquireSRWLockExclusive(&g_faldStatusLock)) return false;
+    struct UnlockStatus { ~UnlockStatus() { ReleaseSRWLockExclusive(&g_faldStatusLock); } } unlockStatus;
+    if (!g_faldStatusView) {
+        if ((g_faldStatusOpenTick++ % 240u) != 0u) return false;
+        g_faldStatusMap = OpenFaldStatusMap();
+        if (!g_faldStatusMap) return false;
+        g_faldStatusView = (DwmHookFaldStatus*)MapViewOfFile(g_faldStatusMap, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
+                                                            sizeof(DwmHookFaldStatus));
+        if (!g_faldStatusView) { CloseHandle(g_faldStatusMap); g_faldStatusMap = NULL; return false; }
+    }
+    DwmHookFaldStatus* b = g_faldStatusView;
+    const LONG v = (LONG)b->version;
+    if (v & 1) return false;
+    if (InterlockedCompareExchange((volatile LONG*)&b->version, v + 1, v) != v) return false;
+    int slot = -1;
+    for (int i = 0; i < DWM_HOOK_FALD_STATUS_SLOTS && slot < 0; i++) {
+        const DwmHookFaldCoreStatusEntry& e = b->core[i];
+        if (e.used && e.left == left && e.top == top && e.isHdr == (isHdr ? 1u : 0u)) slot = i;
+    }
+    const bool nothing = refusal == DWM_HOOK_FALD_REFUSAL_NONE && twinDrops == 0u;
+    if (slot < 0 && !nothing) {
+        for (int i = 0; i < DWM_HOOK_FALD_STATUS_SLOTS && slot < 0; i++)
+            if (!b->core[i].used) slot = i;
+        if (slot >= 0) {
+            DwmHookFaldCoreStatusEntry& e = b->core[slot];
+            e = DwmHookFaldCoreStatusEntry{};
+            e.left = left; e.top = top; e.isHdr = isHdr ? 1u : 0u;
+            e.used = 1u;
+        }
+    }
+    if (slot >= 0) {
+        DwmHookFaldCoreStatusEntry& e = b->core[slot];
+        e.extra = (e.extra & 0x00FFFFFFu) | bits;
+        if (refusal != DWM_HOOK_FALD_REFUSAL_NONE) {
+            e.state = 0u;                         // FaldCoreGovState off: nothing runs
+            e.extra &= ~(1u << 20);               // the core does not run either
+        }
+        b->magic = DWM_HOOK_FALD_STATUS_MAGIC;
+        b->dwmPid = GetCurrentProcessId();
+    }
+    InterlockedExchange((volatile LONG*)&b->version, v + 2);
+    return true;
+}
+
+// The refusal report per (position, mode) (hook_fald.h FaldReportRefusal). Fixed-size, never allocated; guarded by a
+// try-lock only (a busy table = this call's news waits for a later call: refusals repeat every present, and the
+// twin-drop count is a saturating diagnostic). Never held while the status section's lock is taken.
+struct FaldRefusalSlot {
+    int left, top;
+    bool isHdr, used;
+    bool badFile;                 // the last staged / delivered file for it failed to parse or had the wrong transfer
+    uint32_t refusal;             // DwmHookFaldRefusal now
+    uint32_t twinDrops;           // twin presents that found the entry in use since its last build (saturates at 7)
+    uint32_t pubRefusal, pubTwinDrops;   // what the status section holds
+    bool published;               // pub* are valid (false = nothing written yet)
+    ULONGLONG lastRunTick;        // GetTickCount64 of the last successful run (suppresses stray provisional twin refusals)
+};
+static const int FALD_REFUSAL_SLOTS = DWM_HOOK_FALD_STATUS_SLOTS;
+static FaldRefusalSlot g_refusals[FALD_REFUSAL_SLOTS] = {};
+static SRWLOCK g_refusalLock = SRWLOCK_INIT;
+static const uint32_t FALD_REFUSAL_KEEP = 0xFFFFFFFFu;   // FaldRefusalUpdate: leave the refusal as it is
+
+static FaldRefusalSlot* RefusalSlotLocked(int left, int top, bool isHdr, bool create) {   // g_refusalLock held
+    FaldRefusalSlot* freeSlot = nullptr;
+    for (int i = 0; i < FALD_REFUSAL_SLOTS; i++) {
+        FaldRefusalSlot& s = g_refusals[i];
+        if (s.used && s.left == left && s.top == top && s.isHdr == isHdr) return &s;
+        if (!s.used && !freeSlot) freeSlot = &s;
+    }
+    if (!create || !freeSlot) return nullptr;
+    *freeSlot = FaldRefusalSlot{};
+    freeSlot->left = left; freeSlot->top = top; freeSlot->isHdr = isHdr; freeSlot->used = true;
+    return freeSlot;
+}
+
+// Update the slot (refusal unless KEEP; twin drops: +1 when addDrop, reset when resetDrops; badFile as given unless < 0)
+// and publish it when the section does not hold it yet. Never waits.
+static void FaldRefusalUpdate(int left, int top, bool isHdr, uint32_t refusal, bool addDrop = false, bool resetDrops = false,
+                              int badFile = -1) {
+    uint32_t r = 0, d = 0;
+    bool publish = false;
+    {
+        if (!TryAcquireSRWLockExclusive(&g_refusalLock)) return;
+        const bool create = (refusal != DWM_HOOK_FALD_REFUSAL_NONE && refusal != FALD_REFUSAL_KEEP) || addDrop || badFile >= 0;
+        FaldRefusalSlot* s = RefusalSlotLocked(left, top, isHdr, create);
+        if (s) {
+            // A stray provisional twin context must not flicker TWIN_ROUTING over a position whose trusted context is
+            // actively running (last run within 1 s).
+            if (refusal == DWM_HOOK_FALD_REFUSAL_TWIN_ROUTING && s->lastRunTick != 0 &&
+                GetTickCount64() - s->lastRunTick < 1000ull) {
+                ReleaseSRWLockExclusive(&g_refusalLock);
+                return;
+            }
+            if (refusal != FALD_REFUSAL_KEEP) s->refusal = refusal;
+            if (resetDrops) s->twinDrops = 0;
+            if (addDrop && s->twinDrops < 7u) s->twinDrops++;
+            if (badFile >= 0) s->badFile = badFile != 0;
+            r = s->refusal; d = s->twinDrops;
+            publish = !s->published ? (r != DWM_HOOK_FALD_REFUSAL_NONE || d != 0u)
+                                    : (s->pubRefusal != r || s->pubTwinDrops != d);
+        }
+        ReleaseSRWLockExclusive(&g_refusalLock);
+    }
+    if (!publish) return;
+    if (!WriteCoreRefusal(left, top, isHdr, r, d)) return;
+    if (!TryAcquireSRWLockExclusive(&g_refusalLock)) return;   // (the next call publishes again: harmless)
+    if (FaldRefusalSlot* s = RefusalSlotLocked(left, top, isHdr, false)) {
+        s->pubRefusal = r; s->pubTwinDrops = d; s->published = true;
+    }
+    ReleaseSRWLockExclusive(&g_refusalLock);
+}
+
+void FaldReportRefusal(int left, int top, bool isHdr, uint32_t refusal) { FaldRefusalUpdate(left, top, isHdr, refusal); }
+
+// FaldAcquire with no file in the slot: NO_FILE, or BAD_FILE when the last file seen for it was refused.
+static uint32_t NoFileRefusal(int left, int top, bool isHdr) {
+    uint32_t r = DWM_HOOK_FALD_REFUSAL_NO_FILE;
+    if (TryAcquireSRWLockShared(&g_refusalLock)) {
+        for (int i = 0; i < FALD_REFUSAL_SLOTS; i++) {
+            const FaldRefusalSlot& s = g_refusals[i];
+            if (s.used && s.left == left && s.top == top && s.isHdr == isHdr && s.badFile) { r = DWM_HOOK_FALD_REFUSAL_BAD_FILE; break; }
+        }
+        ReleaseSRWLockShared(&g_refusalLock);
+    }
+    return r;
+}
+
+// The run's side (WriteGovernorStatus): the refusal is NONE from here; returns the twin-drop count to publish and
+// whether the section still holds something else (the governor write must then go out now). *known = false: the table
+// was busy (nothing read; the caller writes on a later present).
+static bool RefusalForRun(int left, int top, bool isHdr, uint32_t* twinDrops, bool* known) {
+    *twinDrops = 0;
+    *known = false;
+    bool stale = false;
+    if (!TryAcquireSRWLockExclusive(&g_refusalLock)) return false;
+    *known = true;
+    if (FaldRefusalSlot* s = RefusalSlotLocked(left, top, isHdr, true)) {
+        s->refusal = DWM_HOOK_FALD_REFUSAL_NONE;
+        s->lastRunTick = GetTickCount64();
+        *twinDrops = s->twinDrops;
+        stale = s->published ? (s->pubRefusal != DWM_HOOK_FALD_REFUSAL_NONE || s->pubTwinDrops != s->twinDrops)
+                             : s->twinDrops != 0u;
+    }
+    ReleaseSRWLockExclusive(&g_refusalLock);
+    return stale;
+}
+
+static void RefusalPublishedByRun(int left, int top, bool isHdr, uint32_t twinDrops) {
+    if (!TryAcquireSRWLockExclusive(&g_refusalLock)) return;
+    if (FaldRefusalSlot* s = RefusalSlotLocked(left, top, isHdr, false)) {
+        s->pubRefusal = DWM_HOOK_FALD_REFUSAL_NONE; s->pubTwinDrops = twinDrops; s->published = true;
+    }
+    ReleaseSRWLockExclusive(&g_refusalLock);
+}
+
+// Attach / release: a new injection says nothing until it has something to say. Try-locked (FaldReleaseAll may run
+// under the loader lock): a present thread inside the table keeps it as it is (bounded, harmless: stale reasons are
+// rewritten by the next report or run).
+static void ResetRefusals() {
+    if (!TryAcquireSRWLockExclusive(&g_refusalLock)) return;
+    for (int i = 0; i < FALD_REFUSAL_SLOTS; i++) g_refusals[i] = FaldRefusalSlot{};
+    ReleaseSRWLockExclusive(&g_refusalLock);
+}
+
 static void ReleaseShadersLocked() {
     g_initStep = 0;
     g_initDone.store(false, std::memory_order_release);
     g_initFailed.store(false, std::memory_order_release);   // (a later attach starts over)
     FaldCore2ReleaseShaders();
     ReleaseFeatureShaders();
-    SafeRelease(g_exemptRS);
-    SafeRelease(g_faldSampler);
-    SafeRelease(g_faldVS);
-    SafeRelease(g_faldPS);
-    SafeRelease(g_statCombineCS);
-    SafeRelease(g_decideCS);
-    SafeRelease(g_gainBlurCS);
-    SafeRelease(g_blurCS);
-    SafeRelease(g_gainCS);
-    for (unsigned int v = 0; v < FALD_CONV_SO_VARIANTS; v++) SafeRelease(g_convCS[v]);
-    SafeRelease(g_statCS);
+    FaldSafeRelease(g_exemptRS);
+    FaldSafeRelease(g_faldSampler);
+    FaldSafeRelease(g_faldVS);
+    FaldSafeRelease(g_faldPS);
+    FaldSafeRelease(g_statCombineCS);
+    FaldSafeRelease(g_decideCS);
+    FaldSafeRelease(g_gainBlurCS);
+    FaldSafeRelease(g_blurCS);
+    FaldSafeRelease(g_gainCS);
+    for (unsigned int v = 0; v < FALD_CONV_SO_VARIANTS; v++) FaldSafeRelease(g_convCS[v]);
+    FaldSafeRelease(g_statCS);
 }
 
 void FaldReleaseShaders() {
@@ -354,6 +529,7 @@ int FaldLoadPanelFiles(const char* lutFolder) {
     FaldPanelLockGuard lock(g_panelsLock, true);   // attach: no present runs yet
     g_panels.Clear();
     g_anyPanelPresent.store(false);
+    ResetRefusals();
     if (!lutFolder) return 0;
 
     char dirA[MAX_PATH];
@@ -381,6 +557,7 @@ int FaldLoadPanelFiles(const char* lutFolder) {
         std::string err;
         if (!LoadFaldPanelParams(fullW, params, err)) {
             LogF("FALD: skipping unparseable panel file %s: %s", fd.cFileName, err.c_str());
+            FaldRefusalUpdate(left, top, isHdr, FALD_REFUSAL_KEEP, false, false, 1);   // reported as BAD_FILE
             continue;
         }
         // The fit's code domain is the panel's: a PQ (HDR) file cannot serve an ACM SDR desktop and
@@ -390,13 +567,17 @@ int FaldLoadPanelFiles(const char* lutFolder) {
             LogF("FALD: panel file %s is a %s fit but is staged for %s — ignored", fd.cFileName,
                  params.transfer == FALD_TRANSFER_GAMMA ? "gamma (SDR)" : "PQ (HDR)",
                  isHdr ? "HDR" : "SDR (ACM)");
+            FaldRefusalUpdate(left, top, isHdr, FALD_REFUSAL_KEEP, false, false, 1);   // reported as BAD_FILE
             continue;
         }
         LogF("FALD: panel file %s loaded: pos(%d,%d) %s, %ux%u cells on a %ux%u-px lattice, sub %u, white %.1f nits, boost %s",
              fd.cFileName, left, top, isHdr ? "HDR" : "SDR(ACM)",
              params.cols, params.rows, params.latW, params.latH, params.sub,
              params.white, params.hasBoost ? "yes" : "none");
-        if (g_panels.AddStaged(left, top, isHdr, std::move(params))) loaded++;
+        if (g_panels.AddStaged(left, top, isHdr, std::move(params))) {
+            loaded++;
+            FaldRefusalUpdate(left, top, isHdr, FALD_REFUSAL_KEEP, false, false, 0);
+        }
     } while (FindNextFileA(h, &fd) != 0);
     FindClose(h);
     RefreshAnyPanelPresent();
@@ -522,6 +703,9 @@ static void IngestDelivery(int left, int top, bool isHdr, uint32_t gen, uint32_t
     }
     if (ack != DWM_HOOK_FALD_PANEL_ACK_INGESTED) g_panels.MarkSeen(left, top, isHdr, gen, ack);   // (Deliver marked it too)
     else NoteSlotChanged(left, top, isHdr);   // its entry owes a swap (asked for if it cannot be done this present)
+    // The refusal report (FaldReportRefusal): a refused file is BAD_FILE while the slot has no file to run instead.
+    if (ack == DWM_HOOK_FALD_PANEL_ACK_INGESTED) FaldRefusalUpdate(left, top, isHdr, FALD_REFUSAL_KEEP, false, false, 0);
+    else if (ack == DWM_HOOK_FALD_PANEL_ACK_REFUSED) FaldRefusalUpdate(left, top, isHdr, FALD_REFUSAL_KEEP, false, false, 1);
     RefreshAnyPanelPresent();
 
     // An accepted delivery's section is kept for its later verdicts (applied / build failed) and replaces the slot's
@@ -568,7 +752,42 @@ void FaldSyncPanelDeliveries(int left, int top, unsigned int hostPid, const unsi
 // ---------------------------------------------------------------------------------------------
 // Per-monitor resources
 // ---------------------------------------------------------------------------------------------
-static const size_t FALD_MONITOR_AUDITED_BYTES = 5840;   // sizeof(FaldMonitor) the live-swap audit below covers (x64)
+// The runtime fast paths' per-entry state (2026-12-15, all bit-exact: the output of every present is the one the code
+// before them produced). One block at the END of FaldMonitor, so its size adds exactly to the audited size below.
+//   heldRects / heldFullRequired: a held run on a complete state draws only this present's rects (FaldRun); the rects
+//     of such runs are kept here (fixed capacity, reserved at build) and the next run that is not held re-sweeps the
+//     zones they touch (FaldUpdateCleanImpl); more of them than the capacity = that run goes full.
+//   cbShadow / cbShadowValid: the constant buffer's contents as last written (FillCB skips an identical Map).
+//   convHint: the host's cached conv variant + 1 (faldFlags bits 20-23; 0 = none), a live setting.
+//   convVariantFailed: the conv variants whose tables could not be built on demand (bit v; never retried for this build).
+//   interFailed: the intermediate could not be created on demand (latched until the frame part is rebuilt).
+//   srcIsClean: this run reads the clean copy as its source (no LUT / tone map / preview pass: the intermediate would
+//     be a copy of it).
+//   tuneScratchFailed: the auto-tune's scratch could not be created on demand (the tuner then settles on the policy).
+static const unsigned int FALD_HELD_RECTS_MAX = 64;
+struct FaldMonitorFast {
+    std::vector<FaldChangeRect> heldRects;
+    uint32_t cbShadow[FALD_CB_BYTES / 4u] = {};
+    uint32_t convHint = 0;
+    uint32_t convVariantFailed = 0;
+    bool cbShadowValid = false;
+    bool interFailed = false;
+    bool srcIsClean = false;
+    bool heldFullRequired = false;
+    bool tuneScratchFailed = false;
+};
+static_assert(FALD_CB_BYTES % 4u == 0u, "the CB shadow is in words");
+// 24 (the vector, x64 release) + 352 + 4 + 4 + 5 bools, padded to 8 (2026-12-15: the CB grew 320 -> 352, FLD5)
+static_assert(sizeof(FaldMonitorFast) == 392, "FaldMonitorFast changed: classify the new field in the live-swap audit below, then update both sizes");
+
+static const size_t FALD_MONITOR_AUDITED_BYTES = 3000 + 392 + sizeof(FaldCoreGovernor) + 2 * sizeof(FaldCoreTiming) + sizeof(FaldConvTuner);   // sizeof(FaldMonitor) the live-swap audit below covers (x64)
+                                                         // (2026-12-15: + `fast`, FaldMonitorFast above, 392 bytes at the
+                                                         // end of the struct (originally 360 bytes; grew to 392 with FLD5's
+                                                         // 320 -> 352 byte CB shadow; no padding before it);
+                                                         // (2026-12-15, FLD5: FaldPanelParams 472 -> 496 bytes (statKind + the
+                                                         // four ctx words) in params and spareParams: 2952 -> 3000 — panel-file
+                                                         // state, BUILT FRESH / KEPT as before; `fast` 360 -> 392: the CB
+                                                         // shadow grew with FALD_CB_BYTES 320 -> 352);
                                                          // (2026-10-19: + FaldPanelParams::latW / latH in params and
                                                          // spareParams — panel-file state, BUILT FRESH / KEPT as before;
                                                          // 2026-10-20: + the fade stack's five fields; 2026-10-22: + the
@@ -584,7 +803,9 @@ static const size_t FALD_MONITOR_AUDITED_BYTES = 5840;   // sizeof(FaldMonitor) 
                                                          // clock textures — and the base's eight rest words;
                                                          // 2026-12-05: + per-monitor coreTiming (MOVED with frame part)
                                                          // and tuneTiming (BUILT FRESH with panel part) to eliminate
-                                                         // cross-monitor races and freed-monitor owner UAF)
+                                                         // cross-monitor races and freed-monitor owner UAF;
+                                                         // 2026-12-15: + changeRects / touchedSeen, the change-driven
+                                                         // path's per-present scratch, BUILT FRESH with the panel part)
 struct FaldMonitor : FaldTemporalState {   // LED-lag bookkeeping: shared/fald_temporal.h (the overlay's FaldResources too)
     int left = 0, top = 0;
     bool isHdr = false;
@@ -689,6 +910,9 @@ struct FaldMonitor : FaldTemporalState {   // LED-lag bookkeeping: shared/fald_t
     std::vector<uint32_t> touched;         // this present's touched zones (FaldUpdateClean)
     bool touchedOk = false;                // ... within the cap
     std::vector<RECT> rects;               // this present's rects, clipped to the frame (the pixel pass over them)
+    std::vector<FaldChangeRect> changeRects;   // the same rects as FaldTouchedZones takes them; like `rects` and `touched`
+                                           // reserved at build and only cleared per present (no heap in the steady state)
+    std::vector<uint8_t> touchedSeen;      // FaldTouchedZones' per-zone marks for a lattice larger than its stack buffer
     unsigned long long partialRuns = 0;    // runs that took the partial path (the cost log)
     // zone sweeps (work guide C14; fald_shader.h above ZoneSlices): slices per zone, and for a lattice of more than one
     // the slice partials the statistic / S0 passes write and their combine variants fold (u2); null for one slice
@@ -748,12 +972,17 @@ struct FaldMonitor : FaldTemporalState {   // LED-lag bookkeeping: shared/fald_t
     // so an A/B allocates nothing in DWM's present after the first switches. Per entry, never shared: two monitors may
     // swap on two present threads. Freed with the entry's panel part (ReleaseMonitor).
     FaldPanelParams spareParams;
+
+    // The runtime fast paths (FaldMonitorFast above): LAST, so the audited size is the old one plus its own.
+    FaldMonitorFast fast;
 };
 
 // Live-swap audit (SwapPanel / MoveFramePart). Every field of FaldMonitor is exactly one of:
 //   COPIED into the scratch entry before the build (identity + live settings): left, top, isHdr, width, height, format,
-//     debugMode, pedMode, starWanted, tuning, tempSettings, refreshMs, exemptMonW, exemptMonH, coreModeWanted;
-//   MOVED with the frame part (MoveFramePart): interTex / interRTV / interSRV, cleanTex / cleanSRV, primed, cover,
+//     debugMode, pedMode, starWanted, tuning, tempSettings, refreshMs, exemptMonW, exemptMonH, coreModeWanted,
+//     fast.convHint;
+//   MOVED with the frame part (MoveFramePart): interTex / interRTV / interSRV (created on demand: may be null) and
+//     fast.interFailed, cleanTex / cleanSRV, primed, cover,
 //     coverCols, coverRows, coverLeft, offPresents, settleEvt, contentEvt, evtOpenTick, framesRun, lastRunUs, gpuSumUs,
 //     gpuStarSumUs, gpuMaxUs, gpuCoreSumUs, gpuSamples, coreGov, coreGovWrittenGen, coreGovWriteRuns, coreGovLoggedGen,
 //     heldRuns;
@@ -764,12 +993,16 @@ struct FaldMonitor : FaldTemporalState {   // LED-lag bookkeeping: shared/fald_t
 //     convTuneKey / convTuneStored — a swap re-keys the tuner: the cache if it knows the lattice, else tuning again —,
 //     gainFused, the boost counters and the change-driven path's maps / list / flags / arguments and its
 //     runMode, stateComplete, planPartial, lastPartial, lastRunKind, lastSettingsKey, lastLutPassKey, planSettingsKey, lastTrueMap,
-//     lastEstMap, touched, touchedOk, rects among the panel tables), zoneSlices, cb, starOn,
+//     lastEstMap, touched, touchedOk, rects, changeRects, touchedSeen among the panel tables), zoneSlices, cb, starOn,
 //     starFailed, the five starfield textures, clockFailed, the LED-lag and panel-clock textures, clkRest, core2 / core2On /
 //     core2Flags (the core's textures, released with the old panel part by ReleaseMonitor, rebuilt by ResolveFeatures),
-//     coreForce, fieldsStand, and the whole FaldTemporalState base (the LED-lag bookkeeping).
+//     coreForce, fieldsStand, the whole FaldTemporalState base (the LED-lag bookkeeping), and of `fast`: heldRects /
+//     heldFullRequired (they go with stateComplete), cbShadow / cbShadowValid (with cb), convVariantFailed,
+//     tuneScratchFailed (with the tables and the scratch), srcIsClean (per run).
 // A field added to FaldMonitor changes its size and stops this assert: put it in one of the lists above (and in
 // MoveFramePart / SwapPanel unless it is panel-file state the swap must rebuild), then update the number.
+// Ownership rule of the swap (TransferEntry): the scratch entry is left default-constructed — owning no COM object, no
+// handle, no core — before it is deleted, so no destructor FaldMonitor or a member may ever get can release twice.
 static_assert(sizeof(FaldMonitor) == FALD_MONITOR_AUDITED_BYTES,
               "FaldMonitor changed: classify the new field in the live-swap audit above, then update the size");
 
@@ -785,32 +1018,23 @@ static DwmHookFaldTuning DefaultTuning() {
 }
 
 // Shared memory is the host's word, but the integers here size shader loops: bound them whatever
-// arrives (the host already clamped with src FaldStarfieldClamp), and replace NaNs.
+// arrives (the host already clamped with src FaldStarfieldClamp), and replace NaNs — with the SAME clamp the overlay
+// runs (shared/fald_panel.h FaldSanitizeStarfieldFields: its defaults are DefaultTuning's, its reach limits
+// FALD_STAR_*_MAX), so the two paths can never bound one setting two ways.
 static DwmHookFaldTuning SanitizeTuning(const DwmHookFaldTuning& in) {
-    const DwmHookFaldTuning d = DefaultTuning();
     DwmHookFaldTuning t = in;
-    auto fix = [](float v, float lo, float hi, float dflt) { return (v != v) ? dflt : (v < lo ? lo : (v > hi ? hi : v)); };
-    t.starEven = fix(t.starEven, 0.0f, 1.0f, d.starEven);
-    t.starTargetGain = fix(t.starTargetGain, 0.05f, 2.0f, d.starTargetGain);
-    t.starTargetSigma = fix(t.starTargetSigma, 0.0f, 4.0f, d.starTargetSigma);
-    t.starKeepNits = fix(t.starKeepNits, 0.0f, 10000.0f, d.starKeepNits);
-    t.starCapNits = fix(t.starCapNits, 0.0f, 10000.0f, d.starCapNits);
-    t.starStrength = fix(t.starStrength, 0.0f, 1.0f, d.starStrength);
-    t.starAreaLo = fix(t.starAreaLo, 0.0f, 1.0e6f, d.starAreaLo);
-    t.starAreaHi = fix(t.starAreaHi, t.starAreaLo, 1.0e6f, d.starAreaHi);
-    t.starPeakHi = fix(t.starPeakHi, 0.0f, 10000.0f, d.starPeakHi);
-    t.starNbLo = fix(t.starNbLo, 0.0f, 1.0f, d.starNbLo);
-    t.starNbHi = fix(t.starNbHi, t.starNbLo, 1.0f, d.starNbHi);
-    if (t.starReach > 4u) t.starReach = 4u;              // FALD_STAR_REACH_MAX
-    if (t.starEvenReach > 12u) t.starEvenReach = 12u;    // FALD_STAR_EVEN_REACH_MAX
+    unsigned int reach = t.starReach, evenReach = t.starEvenReach;
+    FaldSanitizeStarfieldFields(t.starEven, t.starTargetGain, t.starTargetSigma, t.starKeepNits, t.starCapNits, t.starStrength,
+                                t.starAreaLo, t.starAreaHi, t.starPeakHi, t.starNbLo, t.starNbHi, reach, evenReach);
+    t.starReach = reach; t.starEvenReach = evenReach;
     return t;
 }
 
 static void ReleaseClock(FaldMonitor* m) {
     m->stateComplete = false; m->fieldsStand = false;              // (the change-driven path: the next run is a full one)
-    for (unsigned int i = 0; i < 2; i++) { SafeRelease(m->clkStateSRV[i]); SafeRelease(m->clkStateUAV[i]); SafeRelease(m->clkStateTex[i]); }
-    SafeRelease(m->clkPrevSRV); SafeRelease(m->clkPrevUAV); SafeRelease(m->clkPrevTex);
-    SafeRelease(m->clkEstSRV); SafeRelease(m->clkEstUAV); SafeRelease(m->clkEstTex);
+    for (unsigned int i = 0; i < 2; i++) { FaldSafeRelease(m->clkStateSRV[i]); FaldSafeRelease(m->clkStateUAV[i]); FaldSafeRelease(m->clkStateTex[i]); }
+    FaldSafeRelease(m->clkPrevSRV); FaldSafeRelease(m->clkPrevUAV); FaldSafeRelease(m->clkPrevTex);
+    FaldSafeRelease(m->clkEstSRV); FaldSafeRelease(m->clkEstUAV); FaldSafeRelease(m->clkEstTex);
     FaldClockRestRelease(&m->clkRest);
     m->clkElapsed = 0; m->clkIndex = 0; m->clkSeeded = false;   // as src/fald.cpp ReleaseClock
     m->clkLevelsValid = false; m->clkRestKnown = false;         // (the watch pass's levels went with the buffers)
@@ -818,18 +1042,18 @@ static void ReleaseClock(FaldMonitor* m) {
 
 static void ReleaseTemporal(FaldMonitor* m) {
     ReleaseClock(m);
-    SafeRelease(m->driveFiltSRV); SafeRelease(m->driveFiltUAV); SafeRelease(m->driveFiltTex);
+    FaldSafeRelease(m->driveFiltSRV); FaldSafeRelease(m->driveFiltUAV); FaldSafeRelease(m->driveFiltTex);
     // the textures are gone: so is the state (src/fald.cpp ReleaseResources does the same on a rebuild)
     m->stateValid = false; m->settleLeft = 0; m->temporalMode = FALD_TEMPORAL_OFF;
 }
 
 static void ReleaseStar(FaldMonitor* m) {
     m->stateComplete = false; m->fieldsStand = false;              // (the change-driven path: the next run is a full one)
-    SafeRelease(m->starPlan2SRV); SafeRelease(m->starPlan2UAV); SafeRelease(m->starPlan2Tex);
-    SafeRelease(m->starBgSRV);    SafeRelease(m->starBgUAV);    SafeRelease(m->starBgTex);
-    SafeRelease(m->starPlanSRV);  SafeRelease(m->starPlanUAV);  SafeRelease(m->starPlanTex);
-    SafeRelease(m->starWSRV);     SafeRelease(m->starWUAV);     SafeRelease(m->starWTex);
-    SafeRelease(m->starStatSRV);  SafeRelease(m->starStatUAV);  SafeRelease(m->starStatTex);
+    FaldSafeRelease(m->starPlan2SRV); FaldSafeRelease(m->starPlan2UAV); FaldSafeRelease(m->starPlan2Tex);
+    FaldSafeRelease(m->starBgSRV);    FaldSafeRelease(m->starBgUAV);    FaldSafeRelease(m->starBgTex);
+    FaldSafeRelease(m->starPlanSRV);  FaldSafeRelease(m->starPlanUAV);  FaldSafeRelease(m->starPlanTex);
+    FaldSafeRelease(m->starWSRV);     FaldSafeRelease(m->starWUAV);     FaldSafeRelease(m->starWTex);
+    FaldSafeRelease(m->starStatSRV);  FaldSafeRelease(m->starStatUAV);  FaldSafeRelease(m->starStatTex);
     m->starOn = false;
 }
 
@@ -868,49 +1092,54 @@ static void RequestDeferredSwap(int i) {
 }
 
 static void ReleaseMonitor(FaldMonitor* m) {
-    SafeRelease(m->cb);
-    SafeRelease(m->boostLutSRV); SafeRelease(m->boostLutBuf);
-    SafeRelease(m->boostCountUAV); SafeRelease(m->boostCountBuf);
-    SafeRelease(m->drive0SRV); SafeRelease(m->drive0UAV); SafeRelease(m->drive0Tex);
-    SafeRelease(m->bTrue0SRV); SafeRelease(m->bTrue0UAV); SafeRelease(m->bTrue0Tex);
-    SafeRelease(m->bEst0SRV); SafeRelease(m->bEst0UAV); SafeRelease(m->bEst0Tex);
-    SafeRelease(m->fields0SRV); SafeRelease(m->fields0UAV); SafeRelease(m->fields0Tex);
-    SafeRelease(m->gain0SRV); SafeRelease(m->gain0UAV); SafeRelease(m->gain0Tex);
-    SafeRelease(m->zoneListSRV); SafeRelease(m->zoneListBuf);
-    SafeRelease(m->changeFlagsUAV); SafeRelease(m->changeFlagsBuf);
-    SafeRelease(m->argsUAV); SafeRelease(m->argsBuf);
-    SafeRelease(m->argsLateUAV); SafeRelease(m->argsLateBuf);
+    FaldSafeRelease(m->cb);
+    FaldSafeRelease(m->boostLutSRV); FaldSafeRelease(m->boostLutBuf);
+    FaldSafeRelease(m->boostCountUAV); FaldSafeRelease(m->boostCountBuf);
+    FaldSafeRelease(m->drive0SRV); FaldSafeRelease(m->drive0UAV); FaldSafeRelease(m->drive0Tex);
+    FaldSafeRelease(m->bTrue0SRV); FaldSafeRelease(m->bTrue0UAV); FaldSafeRelease(m->bTrue0Tex);
+    FaldSafeRelease(m->bEst0SRV); FaldSafeRelease(m->bEst0UAV); FaldSafeRelease(m->bEst0Tex);
+    FaldSafeRelease(m->fields0SRV); FaldSafeRelease(m->fields0UAV); FaldSafeRelease(m->fields0Tex);
+    FaldSafeRelease(m->gain0SRV); FaldSafeRelease(m->gain0UAV); FaldSafeRelease(m->gain0Tex);
+    FaldSafeRelease(m->zoneListSRV); FaldSafeRelease(m->zoneListBuf);
+    FaldSafeRelease(m->changeFlagsUAV); FaldSafeRelease(m->changeFlagsBuf);
+    FaldSafeRelease(m->argsUAV); FaldSafeRelease(m->argsBuf);
+    FaldSafeRelease(m->argsLateUAV); FaldSafeRelease(m->argsLateBuf);
     m->stateComplete = false; m->fieldsStand = false; m->planPartial = false; m->lastPartial = false; m->runMode = 0;
-    m->lastSettingsKey = 0; m->lastLutPassKey = 0; m->planSettingsKey = 0; m->touched.clear(); m->touchedOk = false; m->rects.clear();
+    m->lastSettingsKey = 0; m->lastLutPassKey = 0; m->planSettingsKey = 0; m->touched.clear(); m->touchedOk = false; m->rects.clear(); m->changeRects.clear();
     m->lastTrueMap = 0xFFFFFFFFu; m->lastEstMap = 0xFFFFFFFFu;
-    SafeRelease(m->zonePartUAV); SafeRelease(m->zonePartBuf); m->zoneSlices = 1;
+    FaldSafeRelease(m->zonePartUAV); FaldSafeRelease(m->zonePartBuf); m->zoneSlices = 1;
     for (int i = 0; i < 2; i++) {
-        SafeRelease(m->boostSRV[i]); SafeRelease(m->boostUAV[i]); SafeRelease(m->boostTex[i]);
-        SafeRelease(m->activeSRV[i]); SafeRelease(m->activeUAV[i]); SafeRelease(m->activeTex[i]);
+        FaldSafeRelease(m->boostSRV[i]); FaldSafeRelease(m->boostUAV[i]); FaldSafeRelease(m->boostTex[i]);
+        FaldSafeRelease(m->activeSRV[i]); FaldSafeRelease(m->activeUAV[i]); FaldSafeRelease(m->activeTex[i]);
     }
-    SafeRelease(m->flatEstSRV); SafeRelease(m->flatEstUAV); SafeRelease(m->flatEstTex);
-    SafeRelease(m->flatTrueSRV); SafeRelease(m->flatTrueUAV); SafeRelease(m->flatTrueTex);
-    SafeRelease(m->gainBSRV); SafeRelease(m->gainBUAV); SafeRelease(m->gainBTex);
-    SafeRelease(m->gainASRV); SafeRelease(m->gainAUAV); SafeRelease(m->gainATex);
-    SafeRelease(m->fieldsSRV); SafeRelease(m->fieldsUAV); SafeRelease(m->fieldsTex);
-    SafeRelease(m->bEstSRV); SafeRelease(m->bEstUAV); SafeRelease(m->bEstTex);
-    SafeRelease(m->bTrueSRV); SafeRelease(m->bTrueUAV); SafeRelease(m->bTrueTex);
-    SafeRelease(m->driveSRV); SafeRelease(m->driveUAV); SafeRelease(m->driveTex);
+    FaldSafeRelease(m->flatEstSRV); FaldSafeRelease(m->flatEstUAV); FaldSafeRelease(m->flatEstTex);
+    FaldSafeRelease(m->flatTrueSRV); FaldSafeRelease(m->flatTrueUAV); FaldSafeRelease(m->flatTrueTex);
+    FaldSafeRelease(m->gainBSRV); FaldSafeRelease(m->gainBUAV); FaldSafeRelease(m->gainBTex);
+    FaldSafeRelease(m->gainASRV); FaldSafeRelease(m->gainAUAV); FaldSafeRelease(m->gainATex);
+    FaldSafeRelease(m->fieldsSRV); FaldSafeRelease(m->fieldsUAV); FaldSafeRelease(m->fieldsTex);
+    FaldSafeRelease(m->bEstSRV); FaldSafeRelease(m->bEstUAV); FaldSafeRelease(m->bEstTex);
+    FaldSafeRelease(m->bTrueSRV); FaldSafeRelease(m->bTrueUAV); FaldSafeRelease(m->bTrueTex);
+    FaldSafeRelease(m->driveSRV); FaldSafeRelease(m->driveUAV); FaldSafeRelease(m->driveTex);
     m->kEst4SRV = nullptr; m->kEstSRV = nullptr; m->kEstBuf = nullptr;       // aliases of the variant in use (the arrays own them)
     m->kTrue4SRV = nullptr; m->kTrueSRV = nullptr; m->kTrueBuf = nullptr;
     for (unsigned int v = 0; v < FALD_CONV_TUNE_VARIANTS; v++) {
-        SafeRelease(m->kEst4SRVV[v]); SafeRelease(m->kEstSRVV[v]); SafeRelease(m->kEstBufV[v]);
-        SafeRelease(m->kTrue4SRVV[v]); SafeRelease(m->kTrueSRVV[v]); SafeRelease(m->kTrueBufV[v]);
+        FaldSafeRelease(m->kEst4SRVV[v]); FaldSafeRelease(m->kEstSRVV[v]); FaldSafeRelease(m->kEstBufV[v]);
+        FaldSafeRelease(m->kTrue4SRVV[v]); FaldSafeRelease(m->kTrueSRVV[v]); FaldSafeRelease(m->kTrueBufV[v]);
     }
-    SafeRelease(m->tuneTrueSRV); SafeRelease(m->tuneTrueUAV); SafeRelease(m->tuneTrueTex);
-    SafeRelease(m->tuneEstSRV); SafeRelease(m->tuneEstUAV); SafeRelease(m->tuneEstTex);
-    SafeRelease(m->tuneFieldsSRV); SafeRelease(m->tuneFieldsUAV); SafeRelease(m->tuneFieldsTex);
+    FaldSafeRelease(m->tuneTrueSRV); FaldSafeRelease(m->tuneTrueUAV); FaldSafeRelease(m->tuneTrueTex);
+    FaldSafeRelease(m->tuneEstSRV); FaldSafeRelease(m->tuneEstUAV); FaldSafeRelease(m->tuneEstTex);
+    FaldSafeRelease(m->tuneFieldsSRV); FaldSafeRelease(m->tuneFieldsUAV); FaldSafeRelease(m->tuneFieldsTex);
     m->convTune = FaldConvTuner(); m->convTuneKey.clear(); m->convTuneStored = false;
     FaldCoreTimingRelease(&m->tuneTiming);
     FaldCoreTimingRelease(&m->coreTiming);
-    SafeRelease(m->curveSRV); SafeRelease(m->curveTex);
-    SafeRelease(m->interSRV); SafeRelease(m->interRTV); SafeRelease(m->interTex);
-    SafeRelease(m->cleanSRV); SafeRelease(m->cleanTex);
+    FaldSafeRelease(m->curveSRV); FaldSafeRelease(m->curveTex);
+    FaldSafeRelease(m->interSRV); FaldSafeRelease(m->interRTV); FaldSafeRelease(m->interTex);
+    FaldSafeRelease(m->cleanSRV); FaldSafeRelease(m->cleanTex);
+    m->fast.interFailed = false;           // (the frame part is gone: a rebuild may create the intermediate again)
+    m->fast.heldRects.clear(); m->fast.heldFullRequired = false;
+    m->fast.cbShadowValid = false;         // (the CB went with it)
+    m->fast.convVariantFailed = 0; m->fast.tuneScratchFailed = false; m->fast.srcIsClean = false;
+    m->fast.convHint = 0u;
     ReleaseTemporal(m);
     ReleaseStar(m);
     FaldCore2Destroy(m->core2); m->core2 = nullptr; m->core2On = false;
@@ -969,117 +1198,8 @@ void FaldReleaseAll() {
     // The governors' status section: unmapped only when no entry is still in use (a present inside FaldRun may be
     // writing it); otherwise left mapped, like a leaked entry.
     if (locked && leaked == 0) CloseFaldStatus();
+    ResetRefusals();
     g_faldReleasing.store(false);
-}
-
-static bool MakeRWTexture(UINT w, UINT h, ID3D11Texture2D** tex, ID3D11UnorderedAccessView** uav,
-                          ID3D11ShaderResourceView** srv, DXGI_FORMAT format = DXGI_FORMAT_R32_FLOAT) {
-    D3D11_TEXTURE2D_DESC d = {};
-    d.Width = w; d.Height = h; d.MipLevels = 1; d.ArraySize = 1; d.Format = format;
-    d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT;
-    d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-    if (FAILED(g_dev->CreateTexture2D(&d, nullptr, tex))) return false;
-    if (FAILED(g_dev->CreateUnorderedAccessView(*tex, nullptr, uav))) return false;
-    if (FAILED(g_dev->CreateShaderResourceView(*tex, nullptr, srv))) return false;
-    return true;
-}
-
-// The zone sweeps' slice partials (fald_shader.h ZonePart): cols * rows * slices records, UAV only.
-static bool MakeZonePartBuffer(UINT count, ID3D11Buffer** buf, ID3D11UnorderedAccessView** uav) {
-    const UINT stride = FALD_ZONE_PART_BYTES;
-    D3D11_BUFFER_DESC bd = {};
-    bd.ByteWidth = count * stride;
-    bd.Usage = D3D11_USAGE_DEFAULT;
-    bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
-    bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-    bd.StructureByteStride = stride;
-    if (FAILED(g_dev->CreateBuffer(&bd, nullptr, buf))) return false;
-    D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
-    ud.Format = DXGI_FORMAT_UNKNOWN;
-    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-    ud.Buffer.NumElements = count;
-    return SUCCEEDED(g_dev->CreateUnorderedAccessView(*buf, &ud, uav));
-}
-
-static bool MakeFloatBuffer(const std::vector<float>& data, ID3D11Buffer** buf, ID3D11ShaderResourceView** srv) {
-    D3D11_BUFFER_DESC bd = {};
-    bd.ByteWidth = (UINT)(data.size() * sizeof(float));
-    bd.Usage = D3D11_USAGE_IMMUTABLE;
-    bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    D3D11_SUBRESOURCE_DATA init = {};
-    init.pSysMem = data.data();
-    if (FAILED(g_dev->CreateBuffer(&bd, &init, buf))) return false;
-    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
-    sd.Format = DXGI_FORMAT_R32_FLOAT;
-    sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-    sd.Buffer.FirstElement = 0;
-    sd.Buffer.NumElements = (UINT)data.size();
-    return SUCCEEDED(g_dev->CreateShaderResourceView(*buf, &sd, srv));
-}
-
-// The statistic pass's counters (fald_shader.h boostCount): `count` uints, zeroed at creation, UAV only.
-static bool MakeCounterBuffer(UINT count, ID3D11Buffer** buf, ID3D11UnorderedAccessView** uav) {
-    std::vector<uint32_t> zero(count, 0u);
-    D3D11_BUFFER_DESC bd = {};
-    bd.ByteWidth = count * 4u;
-    bd.Usage = D3D11_USAGE_DEFAULT;
-    bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
-    bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-    bd.StructureByteStride = 4u;
-    D3D11_SUBRESOURCE_DATA init = {};
-    init.pSysMem = zero.data();
-    if (FAILED(g_dev->CreateBuffer(&bd, &init, buf))) return false;
-    D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
-    ud.Format = DXGI_FORMAT_UNKNOWN;
-    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-    ud.Buffer.NumElements = count;
-    return SUCCEEDED(g_dev->CreateUnorderedAccessView(*buf, &ud, uav));
-}
-
-// The touched-zone list (fald_shader.h zoneList, t38): a dynamic buffer of `count` uints the host maps per present.
-static bool MakeZoneList(UINT count, ID3D11Buffer** buf, ID3D11ShaderResourceView** srv) {
-    D3D11_BUFFER_DESC bd = {};
-    bd.ByteWidth = count * 4u;
-    bd.Usage = D3D11_USAGE_DYNAMIC;
-    bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    if (FAILED(g_dev->CreateBuffer(&bd, nullptr, buf))) return false;
-    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
-    sd.Format = DXGI_FORMAT_R32_UINT;
-    sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-    sd.Buffer.FirstElement = 0;
-    sd.Buffer.NumElements = count;
-    return SUCCEEDED(g_dev->CreateShaderResourceView(*buf, &sd, srv));
-}
-
-// The decide pass's indirect arguments (fald_change.h FALD_ARGS_*): a raw buffer the GPU writes and DispatchIndirect /
-// DrawInstancedIndirect read.
-static bool MakeArgsBuffer(ID3D11Buffer** buf, ID3D11UnorderedAccessView** uav) {
-    std::vector<uint32_t> zero(FALD_ARGS_BYTES / 4u, 0u);
-    D3D11_BUFFER_DESC bd = {};
-    bd.ByteWidth = FALD_ARGS_BYTES;
-    bd.Usage = D3D11_USAGE_DEFAULT;
-    bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
-    bd.MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS | D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
-    D3D11_SUBRESOURCE_DATA init = {};
-    init.pSysMem = zero.data();
-    if (FAILED(g_dev->CreateBuffer(&bd, &init, buf))) return false;
-    D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
-    ud.Format = DXGI_FORMAT_R32_TYPELESS;
-    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-    ud.Buffer.NumElements = FALD_ARGS_BYTES / 4u;
-    ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
-    return SUCCEEDED(g_dev->CreateUnorderedAccessView(*buf, &ud, uav));
-}
-
-// A float4 view of a float buffer whose size is a multiple of 4 floats (the conv pass's kernel reads, t36 / t37).
-static bool MakeFloat4View(ID3D11Buffer* buf, size_t floats, ID3D11ShaderResourceView** srv) {
-    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
-    sd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-    sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-    sd.Buffer.FirstElement = 0;
-    sd.Buffer.NumElements = (UINT)(floats / 4);
-    return SUCCEEDED(g_dev->CreateShaderResourceView(buf, &sd, srv));
 }
 
 // The five cols x rows RGBA32F starfield textures (src/fald.cpp EnsureStar). A failure is latched per
@@ -1095,11 +1215,11 @@ static bool EnsureStar(FaldMonitor* m) {
     ReleaseStar(m);
     const FaldPanelParams& p = m->params;
     const DXGI_FORMAT f = DXGI_FORMAT_R32G32B32A32_FLOAT;
-    if (MakeRWTexture(p.cols, p.rows, &m->starStatTex, &m->starStatUAV, &m->starStatSRV, f) &&
-        MakeRWTexture(p.cols, p.rows, &m->starWTex, &m->starWUAV, &m->starWSRV, f) &&
-        MakeRWTexture(p.cols, p.rows, &m->starPlanTex, &m->starPlanUAV, &m->starPlanSRV, f) &&
-        MakeRWTexture(p.cols, p.rows, &m->starBgTex, &m->starBgUAV, &m->starBgSRV, f) &&
-        MakeRWTexture(p.cols, p.rows, &m->starPlan2Tex, &m->starPlan2UAV, &m->starPlan2SRV, f))
+    if (FaldMakeRWTexture(g_dev, p.cols, p.rows, &m->starStatTex, &m->starStatUAV, &m->starStatSRV, f) &&
+        FaldMakeRWTexture(g_dev, p.cols, p.rows, &m->starWTex, &m->starWUAV, &m->starWSRV, f) &&
+        FaldMakeRWTexture(g_dev, p.cols, p.rows, &m->starPlanTex, &m->starPlanUAV, &m->starPlanSRV, f) &&
+        FaldMakeRWTexture(g_dev, p.cols, p.rows, &m->starBgTex, &m->starBgUAV, &m->starBgSRV, f) &&
+        FaldMakeRWTexture(g_dev, p.cols, p.rows, &m->starPlan2Tex, &m->starPlan2UAV, &m->starPlan2SRV, f))
         return true;
     ReleaseStar(m);
     m->starFailed = true;
@@ -1114,10 +1234,10 @@ static bool EnsureClock(FaldMonitor* m) {
     if (m->clockFailed || !g_clockCS) return false;
     ReleaseClock(m);
     const FaldPanelParams& p = m->params;
-    if (MakeRWTexture(p.cols, p.rows, &m->clkStateTex[0], &m->clkStateUAV[0], &m->clkStateSRV[0]) &&
-        MakeRWTexture(p.cols, p.rows, &m->clkStateTex[1], &m->clkStateUAV[1], &m->clkStateSRV[1]) &&
-        MakeRWTexture(p.cols, p.rows, &m->clkPrevTex, &m->clkPrevUAV, &m->clkPrevSRV) &&
-        MakeRWTexture(p.cols, p.rows, &m->clkEstTex, &m->clkEstUAV, &m->clkEstSRV)) {
+    if (FaldMakeRWTexture(g_dev, p.cols, p.rows, &m->clkStateTex[0], &m->clkStateUAV[0], &m->clkStateSRV[0]) &&
+        FaldMakeRWTexture(g_dev, p.cols, p.rows, &m->clkStateTex[1], &m->clkStateUAV[1], &m->clkStateSRV[1]) &&
+        FaldMakeRWTexture(g_dev, p.cols, p.rows, &m->clkPrevTex, &m->clkPrevUAV, &m->clkPrevSRV) &&
+        FaldMakeRWTexture(g_dev, p.cols, p.rows, &m->clkEstTex, &m->clkEstUAV, &m->clkEstSRV)) {
         // the clock at rest: its two buffers (a failure only means the clock never rests: the layer as it was)
         m->clkLevelsValid = false;
         if (!FaldClockRestCreate(&m->clkRest, g_dev, p.cols * p.rows))
@@ -1175,17 +1295,12 @@ static bool PanelFits(FaldMonitor* m) {
 // the panel file — the full-size intermediate, the clean source with its priming coverage. A live panel-file swap keeps
 // it (MoveFramePart), so the layer switches files without a re-prime and without a gap.
 static bool BuildFrame(FaldMonitor* m) {
-    // intermediate (back-buffer format, so the LUT/tonemap pass writes it unchanged)
+    // The intermediate is NOT made here: only a present with a LUT / tone map / preview pass before the layer needs it
+    // (EnsureIntermediate, on demand); without one the layer reads the clean source directly (FaldRun useCleanAsSource).
     {
         D3D11_TEXTURE2D_DESC d = {};
         d.Width = m->width; d.Height = m->height; d.MipLevels = 1; d.ArraySize = 1;
         d.Format = m->format; d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT;
-        d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        if (FAILED(g_dev->CreateTexture2D(&d, nullptr, &m->interTex)) ||
-            FAILED(g_dev->CreateRenderTargetView(m->interTex, nullptr, &m->interRTV)) ||
-            FAILED(g_dev->CreateShaderResourceView(m->interTex, nullptr, &m->interSRV))) {
-            log_to_file("FALD: intermediate render target creation failed"); return false;
-        }
         // clean source: same format + size as the back buffer, the copy target of its dirty rects
         d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         if (FAILED(g_dev->CreateTexture2D(&d, nullptr, &m->cleanTex)) ||
@@ -1205,51 +1320,38 @@ static bool BuildFrame(FaldMonitor* m) {
 static bool BuildTables(FaldMonitor* m) {
     const FaldPanelParams& p = m->params;
     // curve LUT (curveN x 1, R32F)
-    {
-        D3D11_TEXTURE2D_DESC c = {};
-        c.Width = p.curveN; c.Height = 1; c.MipLevels = 1; c.ArraySize = 1; c.Format = DXGI_FORMAT_R32_FLOAT;
-        c.SampleDesc.Count = 1; c.Usage = D3D11_USAGE_IMMUTABLE; c.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        D3D11_SUBRESOURCE_DATA init = {};
-        init.pSysMem = p.curve.data(); init.SysMemPitch = p.curveN * sizeof(float);
-        if (FAILED(g_dev->CreateTexture2D(&c, &init, &m->curveTex)) ||
-            FAILED(g_dev->CreateShaderResourceView(m->curveTex, nullptr, &m->curveSRV))) {
-            log_to_file("FALD: curve texture creation failed"); return false;
-        }
+    if (!FaldMakeCurveTexture(g_dev, p.curve.data(), p.curveN, &m->curveTex, &m->curveSRV)) {
+        log_to_file("FALD: curve texture creation failed"); return false;
     }
-    // the conv pass's kernel tables, laid out for EVERY variant (shared/fald_panel.h FaldConvTableLayout; the auto-tune,
-    // shared/fald_conv_tune.h, times them all and switches exactly): the one in use is aliased by SelectConvVariant
-    for (unsigned int v = 0; v < FALD_CONV_TUNE_VARIANTS; v++) {
-        const unsigned int S = FaldConvSoOf(v);
-        const std::vector<float> kT = FaldConvTableLayout(p.kTrue, p.sub, 2 * p.reachTrueC + 1, 2 * p.reachTrueR + 1, S);
-        const std::vector<float> kE = FaldConvTableLayout(p.kEst, p.sub, 2 * p.reachEstC + 1, 2 * p.reachEstR + 1, S);
-        if (!MakeFloatBuffer(kT, &m->kTrueBufV[v], &m->kTrueSRVV[v]) || !MakeFloat4View(m->kTrueBufV[v], kT.size(), &m->kTrue4SRVV[v])) { log_to_file("FALD: kTrue buffer failed"); return false; }
-        if (!MakeFloatBuffer(kE, &m->kEstBufV[v], &m->kEstSRVV[v]) || !MakeFloat4View(m->kEstBufV[v], kE.size(), &m->kEst4SRVV[v])) { log_to_file("FALD: kEst buffer failed"); return false; }
-    }
-    SelectConvVariant(m, FaldConvVariant(p.cols, p.rows, p.sub));   // the measured policy (or the test override) until the tuner decides
-    if (!MakeRWTexture(p.cols * p.sub, p.rows * p.sub, &m->tuneTrueTex, &m->tuneTrueUAV, &m->tuneTrueSRV)) { log_to_file("FALD: tune scratch failed"); return false; }
-    if (!MakeRWTexture(p.cols * p.sub, p.rows * p.sub, &m->tuneEstTex, &m->tuneEstUAV, &m->tuneEstSRV)) { log_to_file("FALD: tune scratch failed"); return false; }
-    if (!MakeRWTexture(p.cols * p.sub, p.rows * p.sub, &m->tuneFieldsTex, &m->tuneFieldsUAV, &m->tuneFieldsSRV, DXGI_FORMAT_R32G32B32A32_FLOAT)) { log_to_file("FALD: tune scratch failed"); return false; }
+    // the conv pass's kernel tables (shared/fald_panel.h FaldConvTableLayout), built for the variant in use only: the
+    // others — the auto-tune times them all and switches exactly (shared/fald_conv_tune.h) — on demand
+    // (EnsureConvVariantBuffers); the one in use is aliased by SelectConvVariant. The variants' outputs are
+    // byte-identical, so which tables exist changes nothing on screen.
+    m->convVariant = FaldConvVariant(p.cols, p.rows, p.sub);   // the measured policy (or the test override) until the tuner decides
+    m->convVariant = m->convVariant < FALD_CONV_TUNE_VARIANTS ? m->convVariant : 0u;
     FaldCoreTimingCreate(&m->tuneTiming, g_dev);   // optional: per-monitor conv auto-tune timestamp queries
-    StartConvTune(m);
-    if (!MakeRWTexture(p.cols, p.rows, &m->driveTex, &m->driveUAV, &m->driveSRV)) { log_to_file("FALD: drive texture failed"); return false; }
+    StartConvTune(m);                              // the host's hint, the cache, tuning or the policy (selects the variant)
+    if (!m->kTrueSRV && !SelectConvVariant(m, m->convVariant)) { log_to_file("FALD: conv kernel tables failed"); return false; }
+    // the auto-tune's scratch outputs: made by the first timed dispatch (TuneConvDispatch), released once it decided
+    if (!FaldMakeRWTexture(g_dev, p.cols, p.rows, &m->driveTex, &m->driveUAV, &m->driveSRV)) { log_to_file("FALD: drive texture failed"); return false; }
     // round 0's own maps (the change-driven path compares them run to run; round 1's are the textures named as before)
-    if (!MakeRWTexture(p.cols, p.rows, &m->drive0Tex, &m->drive0UAV, &m->drive0SRV)) { log_to_file("FALD: drive texture (round 0) failed"); return false; }
+    if (!FaldMakeRWTexture(g_dev, p.cols, p.rows, &m->drive0Tex, &m->drive0UAV, &m->drive0SRV)) { log_to_file("FALD: drive texture (round 0) failed"); return false; }
     // LED lag's panel clock: its B_true map (as src/fald.cpp Build)
-    if (!MakeRWTexture(p.cols, p.rows, &m->driveFiltTex, &m->driveFiltUAV, &m->driveFiltSRV)) { log_to_file("FALD: panel clock map texture failed"); return false; }
+    if (!FaldMakeRWTexture(g_dev, p.cols, p.rows, &m->driveFiltTex, &m->driveFiltUAV, &m->driveFiltSRV)) { log_to_file("FALD: panel clock map texture failed"); return false; }
     m->clockFailed = false;
     const UINT fw = p.cols * p.sub, fh = p.rows * p.sub;
-    if (!MakeRWTexture(fw, fh, &m->bTrue0Tex, &m->bTrue0UAV, &m->bTrue0SRV)) { log_to_file("FALD: B_true texture (round 0) failed"); return false; }
-    if (!MakeRWTexture(fw, fh, &m->bEst0Tex, &m->bEst0UAV, &m->bEst0SRV)) { log_to_file("FALD: B_est texture (round 0) failed"); return false; }
-    if (!MakeRWTexture(fw, fh, &m->fields0Tex, &m->fields0UAV, &m->fields0SRV, DXGI_FORMAT_R32G32B32A32_FLOAT)) { log_to_file("FALD: packed fields texture (round 0) failed"); return false; }
-    if (!MakeRWTexture(fw, fh, &m->gain0Tex, &m->gain0UAV, &m->gain0SRV, DXGI_FORMAT_R32G32_FLOAT)) { log_to_file("FALD: gain texture (round 0) failed"); return false; }
-    if (!MakeRWTexture(fw, fh, &m->bTrueTex, &m->bTrueUAV, &m->bTrueSRV)) { log_to_file("FALD: B_true texture failed"); return false; }
-    if (!MakeRWTexture(fw, fh, &m->bEstTex, &m->bEstUAV, &m->bEstSRV)) { log_to_file("FALD: B_est texture failed"); return false; }
-    if (!MakeRWTexture(fw, fh, &m->fieldsTex, &m->fieldsUAV, &m->fieldsSRV, DXGI_FORMAT_R32G32B32A32_FLOAT)) { log_to_file("FALD: packed fields texture failed"); return false; }
+    if (!FaldMakeRWTexture(g_dev, fw, fh, &m->bTrue0Tex, &m->bTrue0UAV, &m->bTrue0SRV)) { log_to_file("FALD: B_true texture (round 0) failed"); return false; }
+    if (!FaldMakeRWTexture(g_dev, fw, fh, &m->bEst0Tex, &m->bEst0UAV, &m->bEst0SRV)) { log_to_file("FALD: B_est texture (round 0) failed"); return false; }
+    if (!FaldMakeRWTexture(g_dev, fw, fh, &m->fields0Tex, &m->fields0UAV, &m->fields0SRV, DXGI_FORMAT_R32G32B32A32_FLOAT)) { log_to_file("FALD: packed fields texture (round 0) failed"); return false; }
+    if (!FaldMakeRWTexture(g_dev, fw, fh, &m->gain0Tex, &m->gain0UAV, &m->gain0SRV, DXGI_FORMAT_R32G32_FLOAT)) { log_to_file("FALD: gain texture (round 0) failed"); return false; }
+    if (!FaldMakeRWTexture(g_dev, fw, fh, &m->bTrueTex, &m->bTrueUAV, &m->bTrueSRV)) { log_to_file("FALD: B_true texture failed"); return false; }
+    if (!FaldMakeRWTexture(g_dev, fw, fh, &m->bEstTex, &m->bEstUAV, &m->bEstSRV)) { log_to_file("FALD: B_est texture failed"); return false; }
+    if (!FaldMakeRWTexture(g_dev, fw, fh, &m->fieldsTex, &m->fieldsUAV, &m->fieldsSRV, DXGI_FORMAT_R32G32B32A32_FLOAT)) { log_to_file("FALD: packed fields texture failed"); return false; }
     // R32G32F: (gain, the flat-normalised B_est of the soft knee's ceiling), low-passed together (C15)
-    if (!MakeRWTexture(fw, fh, &m->gainATex, &m->gainAUAV, &m->gainASRV, DXGI_FORMAT_R32G32_FLOAT)) { log_to_file("FALD: gain texture A failed"); return false; }
-    if (!MakeRWTexture(fw, fh, &m->gainBTex, &m->gainBUAV, &m->gainBSRV, DXGI_FORMAT_R32G32_FLOAT)) { log_to_file("FALD: gain texture B failed"); return false; }
-    if (!MakeRWTexture(fw, fh, &m->flatTrueTex, &m->flatTrueUAV, &m->flatTrueSRV)) { log_to_file("FALD: flat B_true texture failed"); return false; }
-    if (!MakeRWTexture(fw, fh, &m->flatEstTex, &m->flatEstUAV, &m->flatEstSRV)) { log_to_file("FALD: flat B_est texture failed"); return false; }
+    if (!FaldMakeRWTexture(g_dev, fw, fh, &m->gainATex, &m->gainAUAV, &m->gainASRV, DXGI_FORMAT_R32G32_FLOAT)) { log_to_file("FALD: gain texture A failed"); return false; }
+    if (!FaldMakeRWTexture(g_dev, fw, fh, &m->gainBTex, &m->gainBUAV, &m->gainBSRV, DXGI_FORMAT_R32G32_FLOAT)) { log_to_file("FALD: gain texture B failed"); return false; }
+    if (!FaldMakeRWTexture(g_dev, fw, fh, &m->flatTrueTex, &m->flatTrueUAV, &m->flatTrueSRV)) { log_to_file("FALD: flat B_true texture failed"); return false; }
+    if (!FaldMakeRWTexture(g_dev, fw, fh, &m->flatEstTex, &m->flatEstUAV, &m->flatEstSRV)) { log_to_file("FALD: flat B_est texture failed"); return false; }
     m->gainFused = FaldGainBlurFused(p.gainSmoothCells, p.sub) && g_faldGainFusedOverride != 0;   // passes 2b + 2c in one dispatch
     m->zoneSlices = FaldZoneSlices(p.cellW, p.cellH);            // zones larger than one slice: the sweeps' partials
     if (m->zoneSlices > FALD_ZONE_SLICES_MAX) {
@@ -1257,50 +1359,67 @@ static bool BuildTables(FaldMonitor* m) {
         return false;
     }
     if (m->zoneSlices > 1 && !g_statCombineCS) { log_to_file("FALD: zone combine shader unavailable - layer off for this lattice"); return false; }
-    if (m->zoneSlices > 1 && !MakeZonePartBuffer(p.cols * p.rows * m->zoneSlices, &m->zonePartBuf, &m->zonePartUAV)) {
+    if (m->zoneSlices > 1 && !FaldMakeZonePartBuffer(g_dev, FaldZonePartRecords(p.cols * p.rows, m->zoneSlices, p.statKind == FALD_STAT_CTXPOW),
+                                                 &m->zonePartBuf, &m->zonePartUAV)) {
         log_to_file("FALD: zone partials buffer failed"); return false;
     }
     if (p.hasBoost) {
         for (unsigned int i = 0; i < 2; i++) {
-            if (!MakeRWTexture(p.cols, p.rows, &m->activeTex[i], &m->activeUAV[i], &m->activeSRV[i])) { log_to_file("FALD: active-zone texture failed"); return false; }
-            if (!MakeRWTexture(2, 1, &m->boostTex[i], &m->boostUAV[i], &m->boostSRV[i])) { log_to_file("FALD: boost texture failed"); return false; }
+            if (!FaldMakeRWTexture(g_dev, p.cols, p.rows, &m->activeTex[i], &m->activeUAV[i], &m->activeSRV[i])) { log_to_file("FALD: active-zone texture failed"); return false; }
+            if (!FaldMakeRWTexture(g_dev, 2, 1, &m->boostTex[i], &m->boostUAV[i], &m->boostSRV[i])) { log_to_file("FALD: boost texture failed"); return false; }
         }
         std::vector<float> lut;
         for (uint32_t i = 0; i < p.boostN; i++) {
             lut.push_back((float)FaldBoostZoneThreshold(p.boostLo[i], p.cols * p.rows));
             lut.push_back(p.boostVal[i]);
         }
-        if (!MakeFloatBuffer(lut, &m->boostLutBuf, &m->boostLutSRV)) { log_to_file("FALD: boost LUT buffer failed"); return false; }
-        if (!MakeCounterBuffer(2, &m->boostCountBuf, &m->boostCountUAV)) { log_to_file("FALD: boost counters failed"); return false; }
+        if (!FaldMakeFloatBuffer(g_dev, lut, &m->boostLutBuf, &m->boostLutSRV)) { log_to_file("FALD: boost LUT buffer failed"); return false; }
+        if (!FaldMakeCounterBuffer(g_dev, 2, &m->boostCountBuf, &m->boostCountUAV)) { log_to_file("FALD: boost counters failed"); return false; }
         const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };   // the flag maps start all zero: the counters follow them by deltas
         g_ctx->ClearUnorderedAccessViewFloat(m->activeUAV[0], zero);
         g_ctx->ClearUnorderedAccessViewFloat(m->activeUAV[1], zero);
     }
     // the change-driven path: the touched-zone list, the change flags, the decide pass's indirect arguments
-    if (!MakeZoneList(p.cols * p.rows, &m->zoneListBuf, &m->zoneListSRV)) { log_to_file("FALD: zone list failed"); return false; }
-    if (!MakeCounterBuffer(FALD_CHANGE_FLAGS, &m->changeFlagsBuf, &m->changeFlagsUAV)) { log_to_file("FALD: change flags failed"); return false; }
-    if (!MakeArgsBuffer(&m->argsBuf, &m->argsUAV)) { log_to_file("FALD: indirect arguments failed"); return false; }
-    if (!MakeArgsBuffer(&m->argsLateBuf, &m->argsLateUAV)) { log_to_file("FALD: late indirect arguments failed"); return false; }
+    if (!FaldMakeZoneList(g_dev, p.cols * p.rows, &m->zoneListBuf, &m->zoneListSRV)) { log_to_file("FALD: zone list failed"); return false; }
+    // the per-present lists' memory, once (FaldUpdateClean only clears them; a present with more rects than this grows
+    // them once and the capacity stays)
+    m->touched.reserve((size_t)FaldChangeMaxZones(p.cols * p.rows) + 1u);
+    m->rects.reserve(64); m->changeRects.reserve(64 + FALD_HELD_RECTS_MAX);   // (+ the held runs' rects, FaldUpdateCleanImpl)
+    m->fast.heldRects.reserve(FALD_HELD_RECTS_MAX);                           // (never grown past it: FaldRun)
+    if ((size_t)p.cols * p.rows > (size_t)FALD_TOUCHED_STACK_ZONES) m->touchedSeen.reserve((size_t)p.cols * p.rows);
+    if (!FaldMakeCounterBuffer(g_dev, FALD_CHANGE_FLAGS, &m->changeFlagsBuf, &m->changeFlagsUAV)) { log_to_file("FALD: change flags failed"); return false; }
+    if (!FaldMakeArgsBuffer(g_dev, &m->argsBuf, &m->argsUAV)) { log_to_file("FALD: indirect arguments failed"); return false; }
+    if (!FaldMakeArgsBuffer(g_dev, &m->argsLateBuf, &m->argsLateUAV)) { log_to_file("FALD: late indirect arguments failed"); return false; }
     D3D11_BUFFER_DESC cbd = {};
     cbd.ByteWidth = FALD_CB_BYTES;
     cbd.Usage = D3D11_USAGE_DYNAMIC; cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     if (FAILED(g_dev->CreateBuffer(&cbd, nullptr, &m->cb))) { log_to_file("FALD: constant buffer failed"); return false; }
+    m->fast.cbShadowValid = false;   // a new buffer: its first FillCB writes it whatever the shadow holds
 
     m->valid = true;
     ComputeFlatResponse(m);
     FaldUnbindAll();   // the flat pass bound CS b0 / s0; a build can end the present without FaldRun (unprimed)
-    LogF("FALD: monitor pos(%d,%d) %s ready: %ux%u cells on a %ux%u-px lattice%s, sub %u, white %.1f nits, transfer %s, boost %s",
+    LogF("FALD: monitor pos(%d,%d) %s ready: %ux%u cells on a %ux%u-px lattice%s, sub %u, white %.1f nits, transfer %s, boost %s%s",
          m->left, m->top, m->isHdr ? "HDR" : "SDR(ACM)", p.cols, p.rows, p.latW, p.latH,
          FaldLatticeFractional(p) ? " (fractional pitch)" : "", p.sub, p.white,
-         p.transfer == FALD_TRANSFER_GAMMA ? "gamma" : "PQ", p.hasBoost ? "yes" : "none");
+         p.transfer == FALD_TRANSFER_GAMMA ? "gamma" : "PQ", p.hasBoost ? "yes" : "none",
+         p.statKind == FALD_STAT_CTXPOW ? ", stat=ctxpow" : "");
     return true;
 }
 
-static bool BuildMonitor(FaldMonitor* m, const FaldPanelParams& params) {
+// `refusal` (optional): why it did not build (DwmHookFaldRefusal: LATTICE when the lattice does not fit the frame or
+// needs more sweep slices than the shaders have, BUILD_FAILED for a resource), NONE when it did.
+static bool BuildMonitor(FaldMonitor* m, const FaldPanelParams& params, uint32_t* refusal = nullptr) {
     ReleaseMonitor(m);
     m->params = params;
     m->starFailed = false;
-    return PanelFits(m) && BuildFrame(m) && BuildTables(m);
+    if (refusal) *refusal = DWM_HOOK_FALD_REFUSAL_LATTICE;
+    if (!PanelFits(m)) return false;
+    const unsigned int slices = FaldZoneSlices(m->params.cellW, m->params.cellH);
+    if (refusal) *refusal = slices > FALD_ZONE_SLICES_MAX ? DWM_HOOK_FALD_REFUSAL_LATTICE : DWM_HOOK_FALD_REFUSAL_BUILD_FAILED;
+    if (!(BuildFrame(m) && BuildTables(m))) return false;
+    if (refusal) *refusal = DWM_HOOK_FALD_REFUSAL_NONE;
+    return true;
 }
 
 // Hand the frame part (BuildFrame) and what belongs to the monitor rather than to a panel file — its settle / content
@@ -1311,6 +1430,7 @@ static void MoveFramePart(FaldMonitor* to, FaldMonitor* from) {
     to->cleanTex = from->cleanTex; to->cleanSRV = from->cleanSRV;
     from->interTex = nullptr; from->interRTV = nullptr; from->interSRV = nullptr;
     from->cleanTex = nullptr; from->cleanSRV = nullptr;
+    to->fast.interFailed = from->fast.interFailed; from->fast.interFailed = false;   // (the intermediate's latch goes with it)
     to->primed = from->primed;
     to->cover = std::move(from->cover); from->cover.clear();
     to->coverCols = from->coverCols; to->coverRows = from->coverRows; to->coverLeft = from->coverLeft;
@@ -1339,6 +1459,15 @@ static void MoveFramePart(FaldMonitor* to, FaldMonitor* from) {
 // drive, as a first run after a build does), the starfield textures (rebuilt on demand for the new lattice). What it
 // keeps: the clean source and its priming (they hold the composed frame, which no panel file touches), the events,
 // the live settings, the cost counters.
+// The scratch entry's contents become `to`'s, and `from` is left an EMPTY entry: default-constructed, so it owns no COM
+// object, no event handle, no core, no memory — deleting it can release nothing `to` now owns, whatever destructor
+// FaldMonitor or one of its members may ever be given (a plain `*to = std::move(*from)` leaves `from` holding copies of
+// every raw pointer). `to` must own nothing when called (ReleaseMonitor'd, its frame part moved out).
+static void TransferEntry(FaldMonitor* to, FaldMonitor* from) {
+    *to = std::move(*from);
+    *from = FaldMonitor();   // every raw pointer and handle back to null, every container empty
+}
+
 static bool SwapPanel(FaldMonitor* m, const FaldPanelParams& params, uint32_t seq) {
     FaldMonitor* n = new (std::nothrow) FaldMonitor();
     if (!n) return false;
@@ -1348,6 +1477,10 @@ static bool SwapPanel(FaldMonitor* m, const FaldPanelParams& params, uint32_t se
     n->tuning = m->tuning; n->tempSettings = m->tempSettings; n->refreshMs = m->refreshMs;
     n->coreModeWanted = m->coreModeWanted;
     n->exemptMonW = m->exemptMonW; n->exemptMonH = m->exemptMonH;
+    const bool sameConvGeom = params.cols == m->params.cols && params.rows == m->params.rows && params.sub == m->params.sub
+                           && params.reachTrueC == m->params.reachTrueC && params.reachTrueR == m->params.reachTrueR
+                           && params.reachEstC == m->params.reachEstC && params.reachEstR == m->params.reachEstR;
+    n->fast.convHint = sameConvGeom ? m->fast.convHint : 0u;   // keep host hint only if the conv geometry matches
     bool built = false, moved = false;
     try {
         n->params = std::move(m->spareParams);      // this entry's spare memory ...
@@ -1364,15 +1497,17 @@ static bool SwapPanel(FaldMonitor* m, const FaldPanelParams& params, uint32_t se
         if (moved) MoveFramePart(m, n);
         ReleaseMonitor(n);     // the half-built panel part (no frame part, no events)
         m->spareParams = std::move(n->params);
+        *n = FaldMonitor();    // (owns nothing now; emptied all the same, as TransferEntry leaves its source)
         delete n;
         return false;
     }
     n->panelSeq = seq;
     FaldPanelParams old = std::move(m->params);
     ReleaseMonitor(m);         // the old panel part (m holds no frame part now)
-    *m = std::move(*n);        // m: the new panel part + its own frame part, events and counters back
-    delete n;                  // a moved-from shell: its COM pointers are m's now (FaldMonitor releases nothing itself)
+    TransferEntry(m, n);       // m: the new panel part + its own frame part, events and counters back; n: empty
+    delete n;
     m->spareParams = std::move(old);
+    FaldRefusalUpdate(m->left, m->top, m->isHdr, FALD_REFUSAL_KEEP, false, true);   // fresh build: reset twinDrops
     return true;
 }
 
@@ -1401,8 +1536,14 @@ static FaldMonitor* BorrowEntry(int i, FaldMonitor* e) {
     if (i < 0 || !e || !g_entryGate[i].TryBorrow()) return nullptr;
     if (MonitorAt(i) != e) { g_entryGate[i].Return(); return nullptr; }   // released between the lookup and the borrow
     if (g_entryInUse[i].exchange(true, std::memory_order_acq_rel)) {
+        // Copy key fields BEFORE Return(): once the borrow is returned, FaldReleaseAll could reclaim `e`.
+        const int eLeft = e->left, eTop = e->top;
+        const bool eHdr = e->isHdr;
         g_entryGate[i].Return();
-        return nullptr;   // another present thread is currently using this FaldMonitor (mutable per-frame vectors)
+        // another present thread is currently using this FaldMonitor (mutable per-frame vectors): a twin context's
+        // present on the same position, dropped for this present — counted for the host (FaldReportRefusal)
+        FaldRefusalUpdate(eLeft, eTop, eHdr, FALD_REFUSAL_KEEP, true);
+        return nullptr;
     }
     return e;
 }
@@ -1473,7 +1614,12 @@ FaldMonitor* FaldAcquire(int left, int top, bool isHdr, unsigned int width, unsi
     case FaldLayerAction::Run:
         g_entryNeedsSwap[mIndex].store(false);   // built from the slot's file (or a failed swap of it: not retried)
         return BorrowEntry(mIndex, m);
-    case FaldLayerAction::Off: return nullptr;
+    case FaldLayerAction::Off:
+        // No file for it (none staged / delivered, or the last one was refused: BAD_FILE), or a latched failure on the
+        // slot's file (its reason was reported when it failed; KEEP republishes it if the section was busy then).
+        if (!pf || !pf->present) FaldRefusalUpdate(left, top, isHdr, NoFileRefusal(left, top, isHdr));
+        else FaldRefusalUpdate(left, top, isHdr, FALD_REFUSAL_KEEP);
+        return nullptr;
     case FaldLayerAction::Build: break;   // below
     case FaldLayerAction::Swap: {
             // A file delivered live since this entry was built (dwm_hook_config.h DwmHookFaldPanelBlob): swap its panel
@@ -1555,7 +1701,9 @@ FaldMonitor* FaldAcquire(int left, int top, bool isHdr, unsigned int width, unsi
         m->width = width; m->height = height; m->format = format;
         m->failed = false;
         m->refusedSeq = 0;
-        if (!BuildMonitor(m, pf->params)) {
+        uint32_t buildRefusal = DWM_HOOK_FALD_REFUSAL_BUILD_FAILED;
+        if (!BuildMonitor(m, pf->params, &buildRefusal)) {
+            FaldRefusalUpdate(left, top, isHdr, buildRefusal);
             ReleaseMonitor(m);
             m->failed = true;     // logged once inside BuildMonitor; no per-frame retry inside DWM
             m->failedSeq = pf->seq;
@@ -1571,12 +1719,41 @@ FaldMonitor* FaldAcquire(int left, int top, bool isHdr, unsigned int width, unsi
         AckSlot(slot, DWM_HOOK_FALD_PANEL_ACK_APPLIED);
         g_panels.Commit(left, top, isHdr);
         g_entryNeedsSwap[mIndex].store(false);
+        // built: no refusal from here (published by the first run's governor write), the twin-drop count restarts
+        FaldRefusalUpdate(left, top, isHdr, DWM_HOOK_FALD_REFUSAL_NONE, false, true, 0);
     }
     return BorrowEntry(mIndex, m);
 }
 
-ID3D11RenderTargetView* FaldIntermediateRTV(FaldMonitor* m) { return m ? m->interRTV : nullptr; }
-ID3D11Texture2D* FaldIntermediateTexture(FaldMonitor* m) { return m ? m->interTex : nullptr; }
+// The full-size intermediate, made on the first present that has a pass before the layer (a LUT / tone map / preview):
+// without one the layer reads the clean source and the intermediate is never made (one full-size target per monitor
+// less). A failure is logged once and latched until the frame part is rebuilt (no per-present retry inside DWM).
+static bool EnsureIntermediate(FaldMonitor* m) {
+    if (m->interTex && m->interRTV && m->interSRV) return true;
+    if (m->fast.interFailed || !m->valid || !g_dev || m->width == 0 || m->height == 0) return false;
+    FaldSafeRelease(m->interSRV); FaldSafeRelease(m->interRTV); FaldSafeRelease(m->interTex);
+    D3D11_TEXTURE2D_DESC d = {};
+    d.Width = m->width; d.Height = m->height; d.MipLevels = 1; d.ArraySize = 1;
+    d.Format = m->format; d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT;   // back-buffer format: the pass writes it unchanged
+    d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(g_dev->CreateTexture2D(&d, nullptr, &m->interTex)) ||
+        FAILED(g_dev->CreateRenderTargetView(m->interTex, nullptr, &m->interRTV)) ||
+        FAILED(g_dev->CreateShaderResourceView(m->interTex, nullptr, &m->interSRV))) {
+        FaldSafeRelease(m->interSRV); FaldSafeRelease(m->interRTV); FaldSafeRelease(m->interTex);
+        m->fast.interFailed = true;
+        LogF("FALD: pos(%d,%d) %s intermediate render target creation failed - the layer is off while a LUT / tone map runs",
+             m->left, m->top, m->isHdr ? "HDR" : "SDR(ACM)");
+        return false;
+    }
+    // (a new intermediate holds no frame: the next run must not take the partial path over it. In the hook that run's
+    // LUT pass key differs from the last run's anyway — the clean-source runs carry the no-pass key — so this changes
+    // no decision there; fieldsStand is left alone: a held run reads the intermediate the pass just drew in full.)
+    m->stateComplete = false;
+    return true;
+}
+
+ID3D11RenderTargetView* FaldIntermediateRTV(FaldMonitor* m) { return (m && EnsureIntermediate(m)) ? m->interRTV : nullptr; }
+ID3D11Texture2D* FaldIntermediateTexture(FaldMonitor* m) { return (m && EnsureIntermediate(m)) ? m->interTex : nullptr; }
 ID3D11Texture2D* FaldCleanTexture(FaldMonitor* m) { return m ? m->cleanTex : nullptr; }
 ID3D11ShaderResourceView* FaldCleanSRV(FaldMonitor* m) { return m ? m->cleanSRV : nullptr; }
 
@@ -1584,6 +1761,7 @@ ID3D11ShaderResourceView* FaldCleanSRV(FaldMonitor* m) { return m ? m->cleanSRV 
 static void CoverReset(FaldMonitor* m) {
     m->primed = false;
     m->stateComplete = false; m->fieldsStand = false;   // (the change-driven path: the intermediate / the maps stand for no frame the next run sees)
+    m->fast.heldRects.clear(); m->fast.heldFullRequired = false;   // (they mean something only while stateComplete holds)
     if (!m->cover.empty()) std::fill(m->cover.begin(), m->cover.end(), (uint8_t)0);
     m->coverLeft = m->coverCols * m->coverRows;
 }
@@ -1612,6 +1790,7 @@ static bool FaldUpdateCleanImpl(FaldMonitor* m, ID3D11Texture2D* backBuffer, con
     const LONG w = (LONG)m->width, h = (LONG)m->height;
     const LONG T = (LONG)HOOK_FALD_COVER_TILE;
     m->rects.clear();
+    m->changeRects.clear();
     m->planPartial = false;
     PassScope cleanScope(FALD_HP_CLEAN_COPY);
     for (int i = 0; i < numRects; i++) {
@@ -1621,6 +1800,7 @@ static bool FaldUpdateCleanImpl(FaldMonitor* m, ID3D11Texture2D* backBuffer, con
         const LONG b = rects[i].bottom < h ? rects[i].bottom : h;
         if (r <= l || b <= t) continue;
         { RECT c = { l, t, r, b }; m->rects.push_back(c); }   // (the change-driven path: the zones + the pixel pass over them)
+        { FaldChangeRect x = { (int)l, (int)t, (int)r, (int)b }; m->changeRects.push_back(x); }
         D3D11_BOX box = { (UINT)l, (UINT)t, 0, (UINT)r, (UINT)b, 1 };
         g_ctx->CopySubresourceRegion(m->cleanTex, 0, (UINT)l, (UINT)t, 0, backBuffer, 0, &box);
         if (m->primed || m->coverLeft == 0) continue;
@@ -1641,12 +1821,17 @@ static bool FaldUpdateCleanImpl(FaldMonitor* m, ID3D11Texture2D* backBuffer, con
     }
     // the zones this present's rects touch (shared/fald_change.h; a long list = the full path)
     {
+        // (no heap per present: the rect list, the zone list and the marks keep their capacity — shared/fald_change.h)
         const FaldPanelParams& p = m->params;
-        std::vector<FaldChangeRect> cr;
-        cr.reserve(m->rects.size());
-        for (const RECT& rc : m->rects) { FaldChangeRect x = { (int)rc.left, (int)rc.top, (int)rc.right, (int)rc.bottom }; cr.push_back(x); }
-        m->touchedOk = FaldTouchedZones(cr.data(), (int)cr.size(), p.originX, p.originY, p.latW, p.latH, p.cols, p.rows,
-                                        FaldChangeMaxZones(p.cols * p.rows), m->touched);
+        // + the rects of the held runs since the last run that was not held (FaldRun: they drew those rects with the
+        // standing fields, which were made from the frame before them): the zones they touched are re-swept too. Appended
+        // to this present's list for the call and taken off after (the capacity covers both: BuildTables).
+        const size_t own = m->changeRects.size();
+        for (const FaldChangeRect& r : m->fast.heldRects) m->changeRects.push_back(r);
+        m->touchedOk = FaldTouchedZones(m->changeRects.data(), (int)m->changeRects.size(), p.originX, p.originY, p.latW, p.latH,
+                                        p.cols, p.rows, FaldChangeMaxZones(p.cols * p.rows), m->touched, &m->touchedSeen);
+        m->changeRects.resize(own);
+        if (m->fast.heldFullRequired) m->touchedOk = false;   // more held rects than kept: the next run that is not held is full
     }
     if (!m->primed) {
         FaldTemporalIdle(m);   // the layer does not run this present (src FaldLayerIdle)
@@ -1720,8 +1905,28 @@ void FaldMarkAllStale() {
 
 void FaldSetLiveSettings(FaldMonitor* m, unsigned int debugMode, int pedMode, bool star,
                          const DwmHookFaldTuning* tuning, unsigned int monW, unsigned int monH, bool coreForce,
-                         unsigned int coreMode) {
+                         unsigned int coreMode, unsigned int convHint) {
     if (!m) return;
+    // The host's cached conv variant for this display (faldFlags bits 20-23: variant + 1, 0 = none): a tuner still timing
+    // the variants takes it instead (the variants' outputs are byte-identical: only the speed differs). Read by
+    // StartConvTune at a (re)build; here it ends a tuning that started before the hint arrived. The test seams decide
+    // first, as for the cache (0 = the policy only, 1 = tune even when cached).
+    const unsigned int prevHint = m->fast.convHint;
+    m->fast.convHint = (convHint >= 1u && convHint <= FALD_CONV_TUNE_VARIANTS) ? convHint : 0u;
+    const bool fromHostCache = m->convTune.GetState() == FaldConvTuner::State::Cached && m->convTuneStored && m->fast.convHint != prevHint;
+    if (m->fast.convHint != 0u && g_faldConvTuneOverride < 0 && m->valid && (m->convTune.Active() || fromHostCache)) {
+        const unsigned int v = m->fast.convHint - 1u;
+        if (SelectConvVariant(m, v)) {
+            FaldConvTuneRecord rec;
+            rec.variant = v;                   // (the key is not read by UseCached: left empty, no heap in the present)
+            for (unsigned int k = 0; k < FALD_CONV_TUNE_VARIANTS; k++) rec.us[k] = 0.0;
+            m->convTune.UseCached(rec);
+            m->convTuneStored = true;          // (the host's record: nothing to store)
+            ReleaseConvTuneScratch(m);
+            LogF("FALD: pos(%d,%d) %s conv variant S=%u from the host's cache (%s)", m->left, m->top,
+                 m->isHdr ? "HDR" : "SDR(ACM)", FaldConvSoOf(v), fromHostCache ? "hint updated" : "auto-tune ended");
+        }
+    }
     m->debugMode = debugMode;
     m->exemptMonW = monW;
     m->exemptMonH = monH;
@@ -1749,60 +1954,45 @@ double FaldLastRunMicros(const FaldMonitor* m) { return m ? m->lastRunUs : 0.0; 
 // ---------------------------------------------------------------------------------------------
 // boostOn = false: the flat-lattice normalisation pass (a boost-free conv whatever the file says). view >= 0 replaces
 // the debug view (word 24): the exempt draws (DrawExempt) write 0 there.
+static_assert(FALD_CB_BYTES / 4u >= 88u, "FillCB writes words 0..87");
 static void FillCB(FaldMonitor* m, uint32_t roundIdx, uint32_t blurDir = 0, bool boostOn = true, int view = -1) {
-    const FaldPanelParams& p = m->params;
-    D3D11_MAPPED_SUBRESOURCE map;
-    if (FAILED(g_ctx->Map(m->cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &map))) return;
-    uint32_t* u = (uint32_t*)map.pData; float* f = (float*)map.pData;
-    memset(map.pData, 0, FALD_CB_BYTES);
-    u[0] = m->width; u[1] = m->height; u[2] = p.cols; u[3] = p.rows;
-    u[4] = p.sub; u[5] = p.cellW; u[6] = p.cellH; u[7] = roundIdx;
-    u[8] = p.reachTrueC; u[9] = p.reachTrueR; u[10] = p.reachEstC; u[11] = p.reachEstR;
-    u[12] = p.curveN; f[13] = p.white; f[14] = p.tmin; f[15] = p.area0;
-    f[16] = p.w[0]; f[17] = p.w[1]; f[18] = p.w[2]; f[19] = p.gainMin;
-    f[20] = p.gainMax; f[21] = p.driveFloor; f[22] = p.curveLogMin; f[23] = p.curveLogMax;
-    u[24] = view < 0 ? m->debugMode : (uint32_t)view; u[25] = p.originX; u[26] = p.originY; u[27] = blurDir;
-    f[28] = p.fadeLo; f[29] = p.fadeHi; f[30] = p.gainSmoothCells * (float)p.sub;   // sigma in fine samples
-    u[31] = p.transfer;                                                             // 0 = PQ (HDR), 1 = gamma (ACM SDR)
-    f[32] = p.lumFadeLo; f[33] = p.lumFadeHi;                                       // pixel-luminance fade (nits)
-    u[34] = (boostOn && p.hasBoost) ? p.boostN : 0u;                                // black-frame LED boost steps (0 = no term)
-    u[35] = m->starOn ? 1u : 0u;                                                    // starfield balancing (fields in t15 / t18)
-    const bool perChannel = (m->pedMode == 1) && p.hasPedColour;
-    f[36] = p.tmin * p.pedRGB[0]; f[37] = p.tmin * p.pedRGB[1]; f[38] = p.tmin * p.pedRGB[2];
-    u[39] = perChannel ? 1u : 0u;
-    f[40] = p.chromaGain;
-    f[41] = (p.chromaLo < 0.0f) ? p.lumFadeLo : p.chromaLo;
-    f[42] = (p.chromaHi < 0.0f) ? p.lumFadeHi : p.chromaHi;
-    f[43] = p.sdrGamma;                                                             // panel EOTF exponent (transfer 1)
-    u[44] = m->clkRunSeq; u[45] = m->clkRestFlags;                                  // the panel clock's run number and rest flags
-    u[46] = 0u; u[47] = 0u;                                                         // (passes 1c-0 / 1c only); 46 / 47 retired
-    // black-frame LED boost: the zone activation rule (words 48-51; read only when word 34 != 0)
-    f[48] = p.boostLitNits; f[49] = p.boostLitFrac; f[50] = p.boostDimNits; f[51] = p.boostDimFrac;
-    // Starfield words 52-65: the clamped settings, written even while the feature is off (the shader
-    // reads them only when word 35 is set) — as the overlay does, so the two paths' CBs match.
+    // The words come from the one packer both hosts use (shared/fald_d3d.h FaldFillCBWords, on the stack) and are
+    // compared with what the buffer holds (fast.cbShadow): an identical CB — most FillCBs of a run repeat the one
+    // before — costs no Map. The GPU reads the same bytes either way.
+    FaldCBParams in;
+    in.params = &m->params;
+    in.width = m->width; in.height = m->height;
+    in.roundIdx = roundIdx; in.blurDir = blurDir; in.boostOn = boostOn; in.view = view;
+    in.debugMode = m->debugMode; in.pedMode = m->pedMode; in.starOn = m->starOn;
+    // Starfield words 52-65: the clamped settings, written even while the feature is off (the shader reads them only
+    // when word 35 is set) — as the overlay does, so the two paths' CBs match.
     const DwmHookFaldTuning& t = m->tuning;
-    f[52] = t.starEven; f[53] = 0.0f; f[54] = t.starTargetGain; f[55] = t.starCapNits;
-    f[56] = t.starStrength; f[57] = t.starAreaLo; f[58] = t.starAreaHi; f[59] = t.starPeakHi;
-    f[60] = t.starNbLo; f[61] = t.starNbHi; u[62] = t.starReach; u[63] = t.starEvenReach;
-    f[64] = t.starTargetSigma; f[65] = t.starKeepNits;
-    // panel clock (LED lag mode 3; read by pass 1c only): the clocks' weights, then per clock the blends (words 66-71)
-    f[66] = m->clkW[0]; f[67] = m->clkW[1];
-    f[68] = m->clkFactor[0]; f[69] = m->clkFactor[1]; f[70] = m->clkFactor[2]; f[71] = m->clkFactor[3];
-    // black-frame LED boost: the zone rule (words 72-74; read only when word 34 != 0)
-    u[72] = p.boostRule; f[73] = p.boostMeanGamma; f[74] = p.boostMeanThresh;
-    u[75] = 0u;                                                                     // retired (the flank fade's flags)
-    // the zone lattice's extent (words 76/77; cols * cellW / rows * cellH for an integer pitch): the zones' own spans
-    u[76] = p.latW; u[77] = p.latH; u[78] = 0u; u[79] = m->runMode;                 // (docs/fald-fractional-pitch.md; word 79:
-                                                                                    // the run's path, fald_change.h FaldRunModeWord)
-    g_ctx->Unmap(m->cb, 0);
+    in.star.even = t.starEven; in.star.targetGain = t.starTargetGain; in.star.capNits = t.starCapNits;
+    in.star.strength = t.starStrength; in.star.areaLo = t.starAreaLo; in.star.areaHi = t.starAreaHi; in.star.peakHi = t.starPeakHi;
+    in.star.nbLo = t.starNbLo; in.star.nbHi = t.starNbHi; in.star.reach = t.starReach; in.star.evenReach = t.starEvenReach;
+    in.star.targetSigma = t.starTargetSigma; in.star.keepNits = t.starKeepNits;
+    in.clkRunSeq = m->clkRunSeq; in.clkRestFlags = m->clkRestFlags;
+    in.clkW[0] = m->clkW[0]; in.clkW[1] = m->clkW[1];
+    for (int k = 0; k < 4; k++) in.clkFactor[k] = m->clkFactor[k];
+    in.runMode = m->runMode;
+    uint32_t words[FALD_CB_BYTES / 4u];
+    FaldFillCBWords(in, words);
+    FaldUploadCBIfChanged(g_ctx, m->cb, words, m->fast.cbShadow, m->fast.cbShadowValid);
 }
 
-// t0 is the monitor's intermediate: the composed, LUT/tonemapped frame the caller left there.
-// Slots belonging to passes this path does not run stay null — binding the full range every time is
+// The run's source frame (t0): the intermediate — the composed frame through the caller's LUT / tone map / preview pass —
+// or, when no such pass runs, the clean copy itself (FaldRun useCleanAsSource; the intermediate would only be a copy of
+// it). Outside a run (the flat-response pass at a build, which reads no frame) whichever exists.
+static ID3D11ShaderResourceView* SrcSRV(const FaldMonitor* m) {
+    return (m->fast.srcIsClean || !m->interSRV) ? m->cleanSRV : m->interSRV;
+}
+
+// t0 is the run's source frame (SrcSRV): the composed, LUT/tonemapped frame the caller left in the intermediate, or the
+// clean copy. Slots belonging to passes this path does not run stay null — binding the full range every time is
 // what keeps a previous pass's view out.
 static void BindCommon(FaldMonitor* m, bool compute) {
     ID3D11ShaderResourceView* srvs[FALD_SRV_SLOTS] = {
-        m->interSRV, m->curveSRV, m->kTrueSRV, m->kEstSRV, nullptr, nullptr, nullptr,
+        SrcSRV(m), m->curveSRV, m->kTrueSRV, m->kEstSRV, nullptr, nullptr, nullptr,
         m->flatTrueSRV, m->flatEstSRV, nullptr, nullptr, nullptr,
         m->boostLutSRV, nullptr, nullptr,   // t12: null without a boost LUT
         m->starOn ? m->starPlanSRV : nullptr,          // t15: the starfield plan (Balance)
@@ -1835,6 +2025,8 @@ static void BindCommon(FaldMonitor* m, bool compute) {
     }
 }
 
+static bool g_csStale = false;   // a light unbind (UnbindComputeLight) left SRVs / the shader / b3 bound (EnsureCsClean)
+
 static void UnbindCompute() {
     ID3D11ShaderResourceView* nullSrv[FALD_SRV_SLOTS] = {};
     ID3D11UnorderedAccessView* nullUav[FALD_UAV_SLOTS] = {};
@@ -1844,7 +2036,22 @@ static void UnbindCompute() {
     ID3D11Buffer* nullCB = nullptr;
     g_ctx->CSSetConstantBuffers(3, 1, &nullCB);
     g_ctx->CSSetShader(nullptr, nullptr, 0);
+    g_csStale = false;
 }
+
+// Between two passes that both start with BindCommon only the UAVs need to go: BindCommon rebinds b0 / b3 / s0, the
+// whole t0..t39 range, t38, t41 and t48, and every pass binds its own extra views inside that range and its shader —
+// so the next pass starts from exactly the bindings it would have had after a full UnbindCompute, minus a few hundred
+// null binds. The UAVs are cleared at once: a view the next pass reads must never still be bound for writing. Any
+// pass that does NOT start with BindCommon (the starfield, the panel clock, the core's kernels, the pixel pass, the
+// commit copies) first calls EnsureCsClean, which does the full unbind when a light one came before; FaldUnbindAll
+// ends every run, every early return and the catch path as before.
+static void UnbindComputeLight() {
+    ID3D11UnorderedAccessView* nullUav[FALD_UAV_SLOTS] = {};
+    g_ctx->CSSetUnorderedAccessViews(0, FALD_UAV_SLOTS, nullUav, nullptr);
+    g_csStale = true;
+}
+static void EnsureCsClean() { if (g_csStale) UnbindCompute(); }
 
 // How a statistic sweep is dispatched (the change-driven path, shared/fald_change.h; src/fald.cpp has the same): the
 // full lattice by the host, the touched zones by the host, or either by the decide pass's indirect arguments.
@@ -1884,7 +2091,7 @@ static void RunStat(FaldMonitor* m, uint32_t roundIdx, StatDispatch d = kStatFul
         else if (d.partial) g_ctx->Dispatch((UINT)m->touched.size(), 1, 1);
         else g_ctx->Dispatch(p.cols, p.rows, 1);
     }
-    UnbindCompute();
+    UnbindComputeLight();
 }
 
 // The decide pass (fald_shader.h g_faldDecideSource), mirror of src/fald.cpp RunDecide: after S0 (which = 2), after round
@@ -1904,7 +2111,7 @@ static void RunDecide(FaldMonitor* m, uint32_t which, bool partial) {
     g_ctx->CSSetUnorderedAccessViews(0, 8, uavs, nullptr);
     PassScope scope(which == 0 ? FALD_HP_DECIDE0 : which == 1 ? FALD_HP_DECIDE1 : which == 2 ? FALD_HP_DECIDE_STAR : FALD_HP_PREDECIDE);
     g_ctx->Dispatch(1, 1, 1);
-    UnbindCompute();
+    UnbindComputeLight();
 }
 
 // boost: this round's 2x1 boost texture (B_true only; null = none — no LUT in the file, or the
@@ -1931,16 +2138,76 @@ static void RunConv(FaldMonitor* m, ID3D11ShaderResourceView* trueDrive, ID3D11S
         if (indirect) g_ctx->DispatchIndirect(m->argsBuf, roundIdx ? FALD_ARGS_CONV1 : FALD_ARGS_CONV0);
         else g_ctx->Dispatch(FaldConvGroupsX(p.cols, p.rows), FaldConvGroups(p.sub, FaldConvSoOf(m->convVariant)), 1);
     }
-    UnbindCompute();
+    UnbindComputeLight();
 }
 
 // The conv pass's variant in use (shared/fald_conv_tune.h), mirror of src/fald.cpp SelectConvVariant: the aliases every
 // pass binds (non-owning) and convVariant (the settings key carries it: a switch takes the full path once).
-static void SelectConvVariant(FaldMonitor* m, unsigned int v) {
+// A variant's kernel tables (shared/fald_panel.h FaldConvTableLayout for its sub-offsets per thread), made when first
+// needed: the variant in use at a build, the others only while the auto-tune times them. A failure is remembered for
+// the build (convVariantFailed: never retried per present) and logged once.
+static bool EnsureConvVariantBuffers(FaldMonitor* m, unsigned int v) {
+    if (v >= FALD_CONV_TUNE_VARIANTS) return false;
+    if (m->kTrueBufV[v] && m->kTrueSRVV[v] && m->kTrue4SRVV[v] && m->kEstBufV[v] && m->kEstSRVV[v] && m->kEst4SRVV[v]) return true;
+    if (m->fast.convVariantFailed & (1u << v)) return false;
+    FaldSafeRelease(m->kEst4SRVV[v]); FaldSafeRelease(m->kEstSRVV[v]); FaldSafeRelease(m->kEstBufV[v]);
+    FaldSafeRelease(m->kTrue4SRVV[v]); FaldSafeRelease(m->kTrueSRVV[v]); FaldSafeRelease(m->kTrueBufV[v]);
+    const FaldPanelParams& p = m->params;
+    const unsigned int S = FaldConvSoOf(v);
+    // (FaldMakeConvVariantTables catches the layout's bad_alloc: the variant is unavailable, nothing escapes into DWM)
+    if (FaldMakeConvVariantTables(g_dev, p, S, &m->kTrueBufV[v], &m->kTrueSRVV[v], &m->kTrue4SRVV[v],
+                                  &m->kEstBufV[v], &m->kEstSRVV[v], &m->kEst4SRVV[v]))
+        return true;
+    FaldSafeRelease(m->kEst4SRVV[v]); FaldSafeRelease(m->kEstSRVV[v]); FaldSafeRelease(m->kEstBufV[v]);
+    FaldSafeRelease(m->kTrue4SRVV[v]); FaldSafeRelease(m->kTrueSRVV[v]); FaldSafeRelease(m->kTrueBufV[v]);
+    m->fast.convVariantFailed |= 1u << v;
+    LogF("FALD: pos(%d,%d) %s conv kernel tables for S=%u could not be built", m->left, m->top, m->isHdr ? "HDR" : "SDR(ACM)", S);
+    return false;
+}
+
+// false = the variant's tables could not be made: the variant in use stays as it was (aliases untouched).
+static bool SelectConvVariant(FaldMonitor* m, unsigned int v) {
     v = v < FALD_CONV_TUNE_VARIANTS ? v : 0u;
+    if (!EnsureConvVariantBuffers(m, v)) return false;
     m->convVariant = v;
     m->kTrueBuf = m->kTrueBufV[v]; m->kTrueSRV = m->kTrueSRVV[v]; m->kTrue4SRV = m->kTrue4SRVV[v];
     m->kEstBuf = m->kEstBufV[v]; m->kEstSRV = m->kEstSRVV[v]; m->kEst4SRV = m->kEst4SRVV[v];
+    return true;
+}
+
+// The tuner is not timing (any more): its scratch outputs and the tables of the variants not in use go (the variant in
+// use keeps its own: the aliases own nothing).
+static void ReleaseConvTuneScratch(FaldMonitor* m) {
+    FaldSafeRelease(m->tuneTrueSRV); FaldSafeRelease(m->tuneTrueUAV); FaldSafeRelease(m->tuneTrueTex);
+    FaldSafeRelease(m->tuneEstSRV); FaldSafeRelease(m->tuneEstUAV); FaldSafeRelease(m->tuneEstTex);
+    FaldSafeRelease(m->tuneFieldsSRV); FaldSafeRelease(m->tuneFieldsUAV); FaldSafeRelease(m->tuneFieldsTex);
+    if (!m->kTrueSRV) return;   // nothing selected (a build that failed before): leave the arrays to ReleaseMonitor
+    for (unsigned int v = 0; v < FALD_CONV_TUNE_VARIANTS; v++) {
+        if (v == m->convVariant) continue;
+        FaldSafeRelease(m->kEst4SRVV[v]); FaldSafeRelease(m->kEstSRVV[v]); FaldSafeRelease(m->kEstBufV[v]);
+        FaldSafeRelease(m->kTrue4SRVV[v]); FaldSafeRelease(m->kTrueSRVV[v]); FaldSafeRelease(m->kTrueBufV[v]);
+    }
+}
+
+// The auto-tune's scratch outputs (written by its timed dispatch, never read), made by the first one. A failure is
+// latched for the build; the tuner then settles on the variant in use (TuneConvDispatch).
+static bool EnsureConvTuneScratch(FaldMonitor* m) {
+    if (m->tuneTrueUAV && m->tuneEstUAV && m->tuneFieldsUAV) return true;
+    if (m->fast.tuneScratchFailed) return false;
+    const FaldPanelParams& p = m->params;
+    FaldSafeRelease(m->tuneTrueSRV); FaldSafeRelease(m->tuneTrueUAV); FaldSafeRelease(m->tuneTrueTex);
+    FaldSafeRelease(m->tuneEstSRV); FaldSafeRelease(m->tuneEstUAV); FaldSafeRelease(m->tuneEstTex);
+    FaldSafeRelease(m->tuneFieldsSRV); FaldSafeRelease(m->tuneFieldsUAV); FaldSafeRelease(m->tuneFieldsTex);
+    if (FaldMakeRWTexture(g_dev, p.cols * p.sub, p.rows * p.sub, &m->tuneTrueTex, &m->tuneTrueUAV, &m->tuneTrueSRV) &&
+        FaldMakeRWTexture(g_dev, p.cols * p.sub, p.rows * p.sub, &m->tuneEstTex, &m->tuneEstUAV, &m->tuneEstSRV) &&
+        FaldMakeRWTexture(g_dev, p.cols * p.sub, p.rows * p.sub, &m->tuneFieldsTex, &m->tuneFieldsUAV, &m->tuneFieldsSRV, DXGI_FORMAT_R32G32B32A32_FLOAT))
+        return true;
+    FaldSafeRelease(m->tuneTrueSRV); FaldSafeRelease(m->tuneTrueUAV); FaldSafeRelease(m->tuneTrueTex);
+    FaldSafeRelease(m->tuneEstSRV); FaldSafeRelease(m->tuneEstUAV); FaldSafeRelease(m->tuneEstTex);
+    FaldSafeRelease(m->tuneFieldsSRV); FaldSafeRelease(m->tuneFieldsUAV); FaldSafeRelease(m->tuneFieldsTex);
+    m->fast.tuneScratchFailed = true;
+    log_to_file("FALD: tune scratch failed - the conv variant stays the policy's");
+    return false;
 }
 
 // The auto-tune's cache file: the test seam's path ("-" = none), else hook\DesktopLUT_fald_conv_tune.txt in the hook folder (the
@@ -1966,11 +2233,24 @@ static void StartConvTune(FaldMonitor* m) {
     m->convTuneStored = false;
     const unsigned int policy = m->convVariant;
     FaldConvTuneRecord rec;
-    const std::string path = ConvTuneCachePath();
     if (g_faldConvTuneOverride == 0) { m->convTune.UsePolicy(policy); return; }
-    if (g_faldConvTuneOverride != 1 && !path.empty() && FaldConvTuneCacheLookup(path, m->convTuneKey, rec)) {
+    // The host's record for this display (FaldSetLiveSettings convHint: the overlay's cache file, read by the host with
+    // no file access here), then the hook's own cache (the test seam's file only: none inside dwm.exe).
+    if (g_faldConvTuneOverride != 1 && m->fast.convHint >= 1u && m->fast.convHint <= FALD_CONV_TUNE_VARIANTS) {
+        const unsigned int v = m->fast.convHint - 1u;
+        if (SelectConvVariant(m, v)) {
+            rec.variant = v;
+            for (unsigned int k = 0; k < FALD_CONV_TUNE_VARIANTS; k++) rec.us[k] = 0.0;
+            m->convTune.UseCached(rec);
+            m->convTuneStored = true;
+            LogF("FALD: pos(%d,%d) %s conv variant S=%u from the host's cache", m->left, m->top, m->isHdr ? "HDR" : "SDR(ACM)", FaldConvSoOf(v));
+            return;
+        }
+    }
+    const std::string path = ConvTuneCachePath();
+    if (g_faldConvTuneOverride != 1 && !path.empty() && FaldConvTuneCacheLookup(path, m->convTuneKey, rec) &&
+        SelectConvVariant(m, rec.variant)) {
         m->convTune.UseCached(rec);
-        SelectConvVariant(m, rec.variant);
         LogF("FALD: pos(%d,%d) %s conv variant S=%u from the auto-tune cache", m->left, m->top, m->isHdr ? "HDR" : "SDR(ACM)", FaldConvSoOf(rec.variant));
         return;
     }
@@ -1984,6 +2264,13 @@ static void StartConvTune(FaldMonitor* m) {
 static void TuneConvDispatch(FaldMonitor* m, ID3D11ShaderResourceView* trueDrive, ID3D11ShaderResourceView* estDrive) {
     const unsigned int v = m->convTune.NextVariant();
     if (v >= FALD_CONV_TUNE_VARIANTS || !g_convCS[v]) return;
+    // the scratch and the variant's tables, made on demand; either missing for good = the tuner settles on the variant
+    // in use (the policy's): it could never time them all
+    if (!EnsureConvTuneScratch(m) || !EnsureConvVariantBuffers(m, v)) {
+        m->convTune.UsePolicy(m->convVariant);
+        ReleaseConvTuneScratch(m);
+        return;
+    }
     const int slot = FaldCoreTimingBegin(&m->tuneTiming, g_ctx, (void*)(uintptr_t)v);
     if (slot < 0) return;                                            // the ring is full: not this present
     const FaldPanelParams& p = m->params;
@@ -2004,7 +2291,7 @@ static void TuneConvDispatch(FaldMonitor* m, ID3D11ShaderResourceView* trueDrive
     for (int k = 1; k <= 6; k++) FaldCoreTimingStamp(&m->tuneTiming, g_ctx, slot, k);
     { PassScope scope(FALD_HP_TUNE); g_ctx->Dispatch(FaldConvGroupsX(p.cols, p.rows), FaldConvGroups(p.sub, FaldConvSoOf(v)), 1); }
     FaldCoreTimingEnd(&m->tuneTiming, g_ctx, slot);
-    UnbindCompute();
+    UnbindComputeLight();
     m->runMode = savedRunMode;
 }
 
@@ -2022,7 +2309,9 @@ static void TuneCollect(FaldMonitor* m) {
         const double* med = m->convTune.Medians();
         LogF("FALD: pos(%d,%d) %s conv auto-tune: S=1 %.0f us, S=2 %.0f us, S=4 %.0f us, S=8 %.0f us -> S=%u%s", m->left, m->top,
              m->isHdr ? "HDR" : "SDR(ACM)", med[0], med[1], med[2], med[3], FaldConvSoOf(chosen), chosen == m->convVariant ? " (the policy's)" : "");
-        if (chosen != m->convVariant) SelectConvVariant(m, chosen);
+        if (chosen != m->convVariant && !SelectConvVariant(m, chosen))
+            m->convTune.UsePolicy(m->convVariant);   // (its tables went: never, they were timed — but keep the tuner truthful)
+        ReleaseConvTuneScratch(m);                   // not timing any more: the scratch and the other variants' tables go
         if (!m->convTuneStored) {
             FaldConvTuneRecord rec;
             rec.key = m->convTuneKey; rec.variant = chosen;
@@ -2050,7 +2339,7 @@ static void RunGain(FaldMonitor* m, uint32_t roundIdx, bool indirect = false) {
         g_ctx->CSSetUnorderedAccessViews(0, 1, &out, nullptr);
         if (indirect) g_ctx->DispatchIndirect(m->argsBuf, roundIdx ? FALD_ARGS_GAIN1 : FALD_ARGS_GAIN0);
         else g_ctx->Dispatch(gx, gy, 1);
-        UnbindCompute();
+        UnbindComputeLight();
         return;
     }
     g_ctx->CSSetShader(g_gainCS, nullptr, 0);   // (the three-pass path is never indirect: the partial path needs the fused one)
@@ -2059,7 +2348,7 @@ static void RunGain(FaldMonitor* m, uint32_t roundIdx, bool indirect = false) {
     g_ctx->CSSetShaderResources(FALD_FIELDS_SLOT, 1, &packed);
     g_ctx->CSSetUnorderedAccessViews(0, 1, &m->gainAUAV, nullptr);
     g_ctx->Dispatch(gx, gy, 1);
-    UnbindCompute();
+    UnbindComputeLight();
     // horizontal: A -> B
     FillCB(m, roundIdx, 0);
     g_ctx->CSSetShader(g_blurCS, nullptr, 0);
@@ -2067,7 +2356,7 @@ static void RunGain(FaldMonitor* m, uint32_t roundIdx, bool indirect = false) {
     g_ctx->CSSetShaderResources(9, 1, &m->gainASRV);
     g_ctx->CSSetUnorderedAccessViews(0, 1, &m->gainBUAV, nullptr);
     g_ctx->Dispatch(gx, gy, 1);
-    UnbindCompute();
+    UnbindComputeLight();
     // vertical: B -> A
     FillCB(m, roundIdx, 1);
     g_ctx->CSSetShader(g_blurCS, nullptr, 0);
@@ -2088,6 +2377,7 @@ static void RunPanelClock(FaldMonitor* m, bool partial) {
     m->runMode = (m->runMode & ~0xFFu) | (partial ? 1u : 0u);   // (the pass compares on the partial path: its own bit)
     // The clock at rest (shared/fald_temporal.h): the run's number and flags (CB words 44 / 45), the watch pass before
     // the clock pass — same CB, same bindings + u6 / u7 — and the words' snapshot for a later run's readback.
+    EnsureCsClean();   // (binds only what it reads: nothing of a light-unbound pass may be left)
     const bool watch = g_clockWatchCS && m->clkRest.wordsUAV && m->clkRest.levelsUAV;
     FaldClockRestBegin(m);
     if (!watch) m->clkRestFlags &= ~FALD_CLOCK_REST_ALLOWED;
@@ -2124,9 +2414,10 @@ static void RunPanelClock(FaldMonitor* m, bool partial) {
 static void RunStarS0(FaldMonitor* m, bool partial, bool indirectFull = false, bool indirectPart = false) {
     const FaldPanelParams& p = m->params;
     if (partial && !indirectFull && m->touched.empty()) return;   // no touched zone: nothing to sweep (no zero-group dispatch)
+    EnsureCsClean();   // (binds only what it reads)
     m->runMode = (m->runMode & ~0xFFu) | (partial ? 1u : (indirectFull ? 2u : 0u));
     FillCB(m, 0);
-    ID3D11ShaderResourceView* in2[2] = { m->interSRV, m->curveSRV };
+    ID3D11ShaderResourceView* in2[2] = { SrcSRV(m), m->curveSRV };
     g_ctx->CSSetConstantBuffers(0, 1, &m->cb);
     g_ctx->CSSetSamplers(0, 1, &g_faldSampler);
     g_ctx->CSSetShaderResources(38, 1, &m->zoneListSRV);
@@ -2154,6 +2445,7 @@ static void RunStarS0(FaldMonitor* m, bool partial, bool indirectFull = false, b
 // S1 + S2, the plan passes: by the host, or by the decide pass's arguments (the partial path: only when S0 moved).
 static void RunStarPlan(FaldMonitor* m, bool indirect) {
     const FaldPanelParams& p = m->params;
+    EnsureCsClean();   // (binds only what it reads: plan / plan2 must not still be bound as views while S1 / S2 write them)
     m->runMode = (m->runMode & ~0xFFu) | (indirect ? 1u : 0u);   // (indirect = the partial path: the passes compare their outputs)
     FillCB(m, 0);
     g_ctx->CSSetConstantBuffers(0, 1, &m->cb);
@@ -2214,22 +2506,36 @@ static SRWLOCK g_dumpLock = SRWLOCK_INIT;
 static std::wstring g_dumpDir;        // non-empty = the next run dumps, then clears it
 static bool g_dumpFilterPos = false;  // true when armed for a specific monitor (left, top)
 static int g_dumpLeft = 0, g_dumpTop = 0;
+static bool g_dumpHostArmed = false;  // the host's request (FaldArmHookDump): its directory is made when the dump runs
 
+// Only RECORDS the request (no I/O, no log line, no heap here); the run that takes it (FaldRun) makes the DLL's own
+// hook\fald_dump\ directory and logs, with no lock held (dllmain.cpp also calls this only after g_hookStateLock is
+// released).
 void FaldArmHookDump(int left, int top) {
-    char baseA[MAX_PATH] = {};
-    if (!DwmHookWritePathA("fald_dump", baseA, sizeof(baseA)) || baseA[0] == '\0') return;
-    CreateDirectoryA(baseA, nullptr);
-    wchar_t dirW[MAX_PATH] = {};
-    if (MultiByteToWideChar(CP_ACP, 0, baseA, -1, dirW, MAX_PATH) == 0) return;
-    std::wstring dir = dirW;
-    if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
     AcquireSRWLockExclusive(&g_dumpLock);
-    g_dumpDir = std::move(dir);
+    g_dumpDir.clear();                // a trigger-file dump armed before is replaced (clear keeps the buffer: no heap)
+    g_dumpHostArmed = true;
     g_dumpFilterPos = true;
     g_dumpLeft = left;
     g_dumpTop = top;
     ReleaseSRWLockExclusive(&g_dumpLock);
-    LogF("FALD: authenticated host dump armed for mon(%d,%d) -> %s", left, top, baseA);
+}
+
+// The host dump's directory (the DLL's own hook\fald_dump\, never an arbitrary path), created now: called by the run
+// that executes the dump, with no lock held. Empty = no usable directory (the dump is dropped).
+static std::wstring HostDumpDirectory(int left, int top) {
+    char baseA[MAX_PATH] = {};
+    if (!DwmHookWritePathA("fald_dump", baseA, sizeof(baseA)) || baseA[0] == '\0') {
+        LogF("FALD: host dump for mon(%d,%d) dropped - no dump directory", left, top);
+        return std::wstring();
+    }
+    CreateDirectoryA(baseA, nullptr);
+    wchar_t dirW[MAX_PATH] = {};
+    if (MultiByteToWideChar(CP_ACP, 0, baseA, -1, dirW, MAX_PATH) == 0) return std::wstring();
+    std::wstring dir = dirW;
+    if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
+    LogF("FALD: authenticated host dump running for mon(%d,%d) -> %s", left, top, baseA);
+    return dir;
 }
 
 #if defined(_DEBUG) || defined(DLUT_HOOK_TESTING)
@@ -2245,7 +2551,7 @@ void FaldPollDumpRequest() {
 #if defined(_DEBUG) || defined(DLUT_HOOK_TESTING)
     {
         AcquireSRWLockExclusive(&g_dumpLock);
-        const bool alreadyArmed = !g_dumpDir.empty();
+        const bool alreadyArmed = !g_dumpDir.empty() || g_dumpHostArmed;
         ReleaseSRWLockExclusive(&g_dumpLock);
         if (alreadyArmed) return;                   // one already armed
     }
@@ -2278,6 +2584,7 @@ void FaldPollDumpRequest() {
     AcquireSRWLockExclusive(&g_dumpLock);
     g_dumpDir = std::move(dir);
     g_dumpFilterPos = false;
+    g_dumpHostArmed = false;
     ReleaseSRWLockExclusive(&g_dumpLock);
     LogF("FALD: field dump armed for the next frame -> %s", line);
 #endif
@@ -2466,6 +2773,7 @@ static void FaldUnbindAll() {
     g_ctx->PSSetShader(nullptr, nullptr, 0);
     g_ctx->VSSetShader(nullptr, nullptr, 0);
     g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    g_csStale = false;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2526,6 +2834,7 @@ static void DrawExempt(FaldMonitor* m) {
 // flags and leaves the CB as it is (the passes read nothing of it that a full run varies).
 static void RunCoreZone(FaldMonitor* m, bool partial) {
     if (!m->core2On) return;
+    EnsureCsClean();   // (the core's kernels bind only what they read)
     if (partial) { m->runMode = (m->runMode & ~0xFFu) | 1u; FillCB(m, 0); }
     PassScope scope(FALD_HP_CORE_ZONE, partial ? (int)FALD_ARGS_CORE_LATTICE : -1);
     FaldCore2RunZone(m->core2, g_ctx, m->cb, partial ? m->argsBuf : nullptr, FALD_ARGS_CORE_LATTICE, partial ? m->changeFlagsUAV : nullptr,
@@ -2533,6 +2842,7 @@ static void RunCoreZone(FaldMonitor* m, bool partial) {
 }
 static void RunCoreCap(FaldMonitor* m, uint32_t round, bool partial) {
     if (!m->core2On) return;
+    EnsureCsClean();   // (the core's kernels bind only what they read)
     if (partial) { m->runMode = (m->runMode & ~0xFFu) | 1u; FillCB(m, round); }
     ID3D11ShaderResourceView* gain = (round == 0 && m->gainFused) ? m->gain0SRV : m->gainBSRV;   // the round's (gain, ceiling) map
     const unsigned int slot = round ? FALD_ARGS_CORE_FINE1 : FALD_ARGS_CORE_FINE0;
@@ -2543,29 +2853,31 @@ static void RunCoreCap(FaldMonitor* m, uint32_t round, bool partial) {
 // The settings a run's textures depend on besides the panel file and the frame (the change-driven path's settingsSame).
 // Hash only fields that affect this monitor's computed textures (excluding exempt rects and the other mode's panelGen).
 static unsigned long long SettingsKey(const FaldMonitor* m) {
-    unsigned long long h = 1469598103934665603ull;
-    auto mix = [&h](const void* p, size_t n) { const unsigned char* b = (const unsigned char*)p; for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; } };
-    const uint32_t words[7] = { m->debugMode, m->pedMode, m->starOn ? 1u : 0u, m->gainFused ? 1u : 0u, m->convVariant,
-                                m->core2On ? m->core2Flags : 0u,
-                                m->tuning.panelGen[m->isHdr ? 1 : 0] };
-    mix(words, sizeof(words));
+    // shared/fald_d3d.h FaldComputeSettingsKey: the hook's inputs — the live panel generation of this monitor's mode, the
+    // starfield's settings only while it runs (a live swap moves the generation without a rebuild).
+    FaldSettingsKeyIn in;
+    in.debugMode = m->debugMode; in.pedMode = m->pedMode; in.starOn = m->starOn ? 1u : 0u; in.gainFused = m->gainFused ? 1u : 0u;
+    in.convVariant = m->convVariant;
+    in.core2Mode = m->core2On ? m->core2Flags : 0u;
+    in.hasPanelGen = true; in.panelGen = m->tuning.panelGen[m->isHdr ? 1 : 0];
+    FaldSettingsKeyStarHook star;
     if (m->starOn) {
-        const float sf[11] = { m->tuning.starEven, m->tuning.starTargetGain, m->tuning.starTargetSigma,
-                               m->tuning.starKeepNits, m->tuning.starCapNits, m->tuning.starStrength,
-                               m->tuning.starAreaLo, m->tuning.starAreaHi, m->tuning.starPeakHi,
-                               m->tuning.starNbLo, m->tuning.starNbHi };
-        const uint32_t su[2] = { m->tuning.starReach, m->tuning.starEvenReach };
-        mix(sf, sizeof(sf));
-        mix(su, sizeof(su));
+        const DwmHookFaldTuning& t = m->tuning;
+        const float sf[11] = { t.starEven, t.starTargetGain, t.starTargetSigma, t.starKeepNits, t.starCapNits, t.starStrength,
+                               t.starAreaLo, t.starAreaHi, t.starPeakHi, t.starNbLo, t.starNbHi };
+        memcpy(star.f, sf, sizeof(sf));
+        star.u[0] = t.starReach; star.u[1] = t.starEvenReach;
+        in.star = &star; in.starBytes = sizeof(star);
     }
-    mix(&m->tempSettings, sizeof(m->tempSettings));
-    return h;
+    in.temporal = &m->tempSettings;
+    return FaldComputeSettingsKey(in);
 }
 
 // The pixel pass: the intermediate + the standing fields -> the back buffer (the fullscreen triangle, no vertex buffer).
 // filt = debug view 7's "filtered" map (t10); partial = the change-driven path's draws (the decide pass's arguments and
 // the rects) instead of the whole frame.
-static void PixelPass(FaldMonitor* m, ID3D11RenderTargetView* dstRTV, ID3D11ShaderResourceView* filt, bool partial) {
+static void PixelPassBind(FaldMonitor* m, ID3D11RenderTargetView* dstRTV, ID3D11ShaderResourceView* filt) {
+    EnsureCsClean();   // the full compute unbind before the draw: no compute view of the fields may stay bound
     FillCB(m, 1);
     const D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)m->width, (float)m->height, 0.0f, 1.0f };
     g_ctx->RSSetViewports(1, &vp);
@@ -2583,6 +2895,34 @@ static void PixelPass(FaldMonitor* m, ID3D11RenderTargetView* dstRTV, ID3D11Shad
     g_ctx->PSSetShaderResources(4, 1, &m->driveSRV);
     g_ctx->PSSetShaderResources(10, 1, &filt);
     g_ctx->PSSetShaderResources(13, 1, &m->activeSRV[1]);   // debug view 8 (null without a boost LUT)
+}
+
+// A held run on a complete state (FaldRun): the pixel pass over this present's rects only — the same triangle, CB and
+// bindings as the whole-frame draw, scissored, so every pixel drawn gets the bytes the whole-frame draw gives it.
+static void PixelPassRects(FaldMonitor* m, ID3D11RenderTargetView* dstRTV, ID3D11ShaderResourceView* filt) {
+    PixelPassBind(m, dstRTV, filt);
+    {
+        PassScope scope(FALD_HP_PIXEL_RECTS);
+        ID3D11RasterizerState* prevRS = nullptr;
+        g_ctx->RSGetState(&prevRS);
+        D3D11_RECT prevScissor[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+        UINT prevCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        g_ctx->RSGetScissorRects(&prevCount, prevScissor);
+        g_ctx->RSSetState(g_exemptRS);
+        for (const RECT& rc : m->rects) {
+            const D3D11_RECT sc = { rc.left, rc.top, rc.right, rc.bottom };
+            g_ctx->RSSetScissorRects(1, &sc);
+            g_ctx->Draw(3, 0);
+        }
+        g_ctx->RSSetState(prevRS);
+        if (prevRS) prevRS->Release();
+        g_ctx->RSSetScissorRects(prevCount, prevCount ? prevScissor : nullptr);
+    }
+    if (m->debugMode != 0) DrawExempt(m);   // (redraws DesktopLUT's windows whole: the same bytes as they hold outside the rects)
+}
+
+static void PixelPass(FaldMonitor* m, ID3D11RenderTargetView* dstRTV, ID3D11ShaderResourceView* filt, bool partial) {
+    PixelPassBind(m, dstRTV, filt);
     if (!partial) { PassScope scope(FALD_HP_PIXEL_FULL); g_ctx->Draw(3, 0); }
     else {
         // the whole frame only if anything moved (the decide pass's draw arguments), else the rects DWM re-composed (the
@@ -2620,9 +2960,18 @@ static void WriteGovernorStatus(FaldMonitor* m) {
             LogF("FALD: pos(%d,%d) %s core governor %s (p90 %.2f ms, budget %.2f ms, a full run every %.0f ms)", m->left, m->top,
                  m->isHdr ? "HDR" : "SDR(ACM)", FaldCoreGovStateName(cs.state), cs.p90Us / 1000.0, cs.budgetUs / 1000.0, cs.spacingMs);
         }
-        const bool due = cs.generation != m->coreGovWrittenGen || ++m->coreGovWriteRuns >= 240u;
-        const uint32_t extra = DwmHookFaldCoreExtra(FaldConvSoOf(m->convVariant), (uint32_t)m->convTune.GetState(), m->coreModeWanted, m->core2On ? 1 : 0);
-        if (due && WriteCoreStatus(m->left, m->top, m->isHdr, cs, extra)) { m->coreGovWrittenGen = cs.generation; m->coreGovWriteRuns = 0; }
+        // a run: no refusal (cleared here; a refusal the section still holds makes this write due now), the twin drops
+        uint32_t twinDrops = 0;
+        bool refusalKnown = true;
+        const bool refusalStale = RefusalForRun(m->left, m->top, m->isHdr, &twinDrops, &refusalKnown);
+        const bool due = refusalStale || cs.generation != m->coreGovWrittenGen || ++m->coreGovWriteRuns >= 240u;
+        const uint32_t extra = DwmHookFaldCoreExtra(FaldConvSoOf(m->convVariant), (uint32_t)m->convTune.GetState(), m->coreModeWanted,
+                                                    m->core2On ? 1 : 0, DWM_HOOK_FALD_REFUSAL_NONE, twinDrops);
+        // (refusal table busy: the drop count is unknown this present — the write waits for a later one, never sends 0)
+        if (due && refusalKnown && WriteCoreStatus(m->left, m->top, m->isHdr, cs, extra)) {
+            m->coreGovWrittenGen = cs.generation; m->coreGovWriteRuns = 0;
+            RefusalPublishedByRun(m->left, m->top, m->isHdr, twinDrops);
+        }
     }
 }
 
@@ -2643,9 +2992,11 @@ bool FaldPlanPartial(FaldMonitor* m, unsigned long long lutPassKey) {
 }
 
 bool FaldRun(FaldMonitor* m, ID3D11RenderTargetView* dstRTV, bool newContent, unsigned long long lutPassKey,
-             ID3D11Buffer* frameChanged, unsigned int frameChangedOffset) {
+             ID3D11Buffer* frameChanged, unsigned int frameChangedOffset, bool useCleanAsSource) {
     try {
-    if (!m || !m->valid || !m->interSRV || !dstRTV) return false;
+    if (!m || !m->valid || !dstRTV) return false;
+    if (useCleanAsSource ? !m->cleanSRV : !m->interSRV) return false;
+    m->fast.srcIsClean = useCleanAsSource;   // t0 of every pass of this run (SrcSRV)
 
     LARGE_INTEGER t0, t1, freq;
     QueryPerformanceFrequency(&freq);
@@ -2687,10 +3038,28 @@ bool FaldRun(FaldMonitor* m, ID3D11RenderTargetView* dstRTV, bool newContent, un
         // debug view 7's "filtered" map as the last full run bound it (mode 3 without seeded clock textures runs as off)
         const FaldDriveMap filtMap = (m->tempSettings.mode == FALD_TEMPORAL_PANEL && m->clkEstTex && !m->clkSeeded && m->stateValid)
             ? FALD_MAP_CLOCK_EST : FALD_MAP_DRIVE;
-        PixelPass(m, dstRTV, mapSrv(filtMap, 1), false);
+        // Only this present's rects, when the state is complete: the last run that was not held drew EVERY pixel with
+        // the standing fields (a full run, or a partial one whose undrawn pixels already were), and every held run since
+        // drew its rects with them too — so outside this present's rects the back buffer already holds the pixel pass of
+        // the standing fields over the source as it is now (the same LUT pass made it: equal keys; the dynamic peak's
+        // "changed everywhere" word, which may move every pixel, takes the whole frame). The rects are kept
+        // (fast.heldRects) for the next run that is not held: it re-sweeps the zones they touch. Otherwise the whole
+        // frame, and the next run plans full.
+        const bool heldRects = m->stateComplete && !m->rects.empty() && frameChanged == nullptr && lutPassKey != 0 &&
+                               lutPassKey == m->lastLutPassKey && g_exemptRS != nullptr && g_faldHeldRectsOverride != 0;
+        if (heldRects) {
+            PixelPassRects(m, dstRTV, mapSrv(filtMap, 1));
+            for (const RECT& rc : m->rects) {
+                if (m->fast.heldRects.size() >= FALD_HELD_RECTS_MAX) { m->fast.heldFullRequired = true; break; }
+                const FaldChangeRect x = { (int)rc.left, (int)rc.top, (int)rc.right, (int)rc.bottom };
+                m->fast.heldRects.push_back(x);   // (within the capacity reserved at build: no heap)
+            }
+        } else {
+            PixelPass(m, dstRTV, mapSrv(filtMap, 1), false);
+            m->stateComplete = false;         // the standing textures are not this frame's: the next present that is not held plans full
+        }
         m->framesRun++; m->heldRuns++;
         m->lastPartial = false; m->lastRunKind = 2;
-        m->stateComplete = false;             // the standing textures are not this frame's: the next present that is not held plans full
         FaldUnbindAll();
         // Ask the host to kick DWM once more so a static desktop whose last frame was held gets a deferred full run.
         if (m->settleEvt) SetEvent(m->settleEvt);
@@ -2703,13 +3072,18 @@ bool FaldRun(FaldMonitor* m, ID3D11RenderTargetView* dstRTV, bool newContent, un
     // Pop any armed dump request only after the held early-return so a held run never discards it.
     std::wstring dumpDir;
     {
+        bool hostDump = false;
         AcquireSRWLockExclusive(&g_dumpLock);
-        if (!g_dumpDir.empty() && (!g_dumpFilterPos || (m->left == g_dumpLeft && m->top == g_dumpTop))) {
-            dumpDir = std::move(g_dumpDir);
+        const bool armed = g_dumpHostArmed || !g_dumpDir.empty();
+        if (armed && (!g_dumpFilterPos || (m->left == g_dumpLeft && m->top == g_dumpTop))) {
+            hostDump = g_dumpHostArmed;
+            if (!hostDump) dumpDir = std::move(g_dumpDir);
             g_dumpDir.clear();
+            g_dumpHostArmed = false;
             g_dumpFilterPos = false;
         }
         ReleaseSRWLockExclusive(&g_dumpLock);
+        if (hostDump) dumpDir = HostDumpDirectory(m->left, m->top);   // the directory + its log line, no lock held
     }
 
     // LED lag (temporal drive state): the bookkeeping is shared/fald_temporal.cpp, the SAME code the overlay runs
@@ -2767,7 +3141,7 @@ bool FaldRun(FaldMonitor* m, ID3D11RenderTargetView* dstRTV, bool newContent, un
     GpuTimingStamp(m, ts, 1);                    // the starfield's share
     GpuTimingStamp(m, ts, 2);                    // (stamps 2 - 1, 4 - 3, 6 - 5: the flank fade's slots, now empty)
     // The always-on core (shared/fald_core2.h): stateless, its CB per run
-    if (m->core2On) FaldCore2BeginRun(m->core2, g_ctx, m->core2Flags);
+    if (m->core2On) { EnsureCsClean(); FaldCore2BeginRun(m->core2, g_ctx, m->core2Flags); }
     if (trun.clock.runPass) RunPanelClock(m, partial);   // mode 3: this frame's LED state comes from PAST frames only
 
     // Two inverse rounds. Round 0's output is what round 1's statistic and boost count see, so the
@@ -2795,9 +3169,10 @@ bool FaldRun(FaldMonitor* m, ID3D11RenderTargetView* dstRTV, bool newContent, un
     m->framesRun++;
     m->lastPartial = partial; m->lastRunKind = partial ? 1 : 0;
 
+    EnsureCsClean();                          // (the copies below write textures the passes read: nothing left bound)
     if (!dumpDir.empty()) {                   // before the commit: the state files are the maps the passes read
         DumpFields(m, dumpDir);
-        DumpFrame(m->interSRV, dumpDir + L"fald_frame.rgba16f", m->width, m->height);
+        DumpFrame(SrcSRV(m), dumpDir + L"fald_frame.rgba16f", m->width, m->height);
     }
 
     // LED lag commit (the copies; FaldTemporalEndRun below does the settle accounting)
@@ -2815,7 +3190,9 @@ bool FaldRun(FaldMonitor* m, ID3D11RenderTargetView* dstRTV, bool newContent, un
     PixelPass(m, dstRTV, mapSrv(trun.debugFiltMap, 1), partial);
     GpuTimingEnd(m, ts);
     if (!partial && m->convTune.Active()) TuneConvDispatch(m, mapSrv(trun.trueMap, 1), mapSrv(trun.estMap, 1));   // one timed dispatch on full runs
-    // what this run leaves behind for the next present's plan (shared/fald_change.h)
+    // what this run leaves behind for the next present's plan (shared/fald_change.h); the held runs' rects were re-swept
+    // (FaldUpdateCleanImpl put their zones in this run's list) or this run was full
+    m->fast.heldRects.clear(); m->fast.heldFullRequired = false;
     m->stateComplete = true;
     m->fieldsStand = true;
     m->lastSettingsKey = settingsKey;
@@ -2924,6 +3301,14 @@ unsigned int FaldTestClockRestSeq(const FaldMonitor* m) { return m ? m->clkRestS
 bool FaldTestClockRestKnown(const FaldMonitor* m) { return m && m->clkRestKnown; }
 unsigned int FaldTestClockRunSeq(const FaldMonitor* m) { return m ? m->clkRunSeq : 0u; }
 unsigned int FaldTestSettleLeft(const FaldMonitor* m) { return m ? m->settleLeft : 0u; }
+unsigned int FaldTestHeldRectCount(const FaldMonitor* m) { return m ? (unsigned int)m->fast.heldRects.size() : 0u; }
+bool FaldTestHasIntermediate(const FaldMonitor* m) { return m && m->interTex != nullptr; }
+unsigned int FaldTestConvVariantsBuilt(const FaldMonitor* m) {
+    unsigned int bits = 0;
+    if (m) for (unsigned int v = 0; v < FALD_CONV_TUNE_VARIANTS; v++) if (m->kTrueBufV[v] && m->kEstBufV[v]) bits |= 1u << v;
+    return bits;
+}
+bool FaldTestHasTuneScratch(const FaldMonitor* m) { return m && m->tuneTrueTex && m->tuneEstTex && m->tuneFieldsTex; }
 ID3D11Texture2D* FaldTestClockTex(FaldMonitor* m, unsigned int which) {
     if (!m) return nullptr;
     return which == 0u ? m->clkStateTex[0] : (which == 1u ? m->clkStateTex[1] : (which == 2u ? m->clkPrevTex : (which == 3u ? m->driveFiltTex : m->clkEstTex)));

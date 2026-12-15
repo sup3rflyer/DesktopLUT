@@ -835,6 +835,8 @@ void StackLayers(const Snapshot& snap, const DisplayRow& r, bool showHdr) {
     rt.running = snap.running;
     rt.hookMode = snap.hookMode;
     rt.hookActive = snap.hookActive;
+    rt.faldRefusal[0] = r.faldRefusal[0];
+    rt.faldRefusal[1] = r.faldRefusal[1];
     const std::vector<Stage> path = BuildPixelPath(r.settings, shown, r.mode, rt);
     auto onOff = [](Light l) -> std::pair<std::string, ImU32> {
         switch (l) {

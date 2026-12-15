@@ -192,19 +192,25 @@ def test_wait_overlay_old_build_fixed_wait():
 
 
 def test_mock_overlay_awake_follows_shader_layers_with_knobs(tmp_path):
+    import struct
     ctl = CalibrationController.mock()
     srv = ctl.client.transport.server
     assert ctl.state()["overlay"]["awake"] is False                  # nothing needs the overlay
-    ctl.set_layers(1, "SDR", fald=True)
-    assert ctl.state()["overlay"]["awake"] is False                  # a FALD flag without a panel file cannot run (C++)
-    panel = tmp_path / "panel.bin"
-    panel.write_bytes(b"\0" * 8)                                     # unclassifiable header: accepted, transfer "unknown"
-    ctl.call("runtime.set_fald_params", {"monitor": 1, "mode": "HDR", "params_path": str(panel)})
+    with pytest.raises(Exception, match="panel file"):
+        ctl.set_layers(1, "SDR", fald=True)                          # FALD without a panel file is refused (C++ parity)
+    bad = tmp_path / "bad.bin"
+    bad.write_bytes(b"\0" * 8)                                       # unclassifiable header: refused (C++ parity)
+    with pytest.raises(Exception, match="not a valid FALD panel file"):
+        ctl.call("runtime.set_fald_params", {"monitor": 1, "mode": "HDR", "params_path": str(bad)})
+    pq_panel = tmp_path / "hdr.bin"
+    pq_panel.write_bytes(struct.pack("<I", 0x464C4431) + bytes(31 * 4))
+    sdr_panel = tmp_path / "sdr.bin"
+    sdr_panel.write_bytes(struct.pack("<I", 0x464C4433) + bytes(39 * 4) + struct.pack("<If", 1, 2.27) + bytes(6 * 4))
+    ctl.call("runtime.set_fald_params", {"monitor": 1, "mode": "HDR", "params_path": str(pq_panel)})
     ctl.set_layers(1, "HDR", fald=True)
-    ctl.set_layers(1, "SDR", fald=False)
     assert ctl.state()["overlay"]["awake"] is False                  # the HDR row of a monitor that is live in SDR
     ctl.set_layers(1, "HDR", fald=False)
-    ctl.call("runtime.set_fald_params", {"monitor": 1, "mode": "SDR", "params_path": str(panel)})
+    ctl.call("runtime.set_fald_params", {"monitor": 1, "mode": "SDR", "params_path": str(sdr_panel)})
     ctl.set_layers(1, "SDR", fald=True)
     assert ctl.state()["overlay"]["awake"] is True
     ctl.set_layers(1, "SDR", fald=False)

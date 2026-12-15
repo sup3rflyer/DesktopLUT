@@ -115,7 +115,7 @@ def test_mock_serves_every_spec_method_with_spec_result_shape(tmp_path):
         ("runtime.clear_3dlut", mm),
         ("runtime.set_grayscale_tweak", {**mm, "grayscale_tweak": gs}),
         ("runtime.disable_grayscale_tweak", mm),
-        ("runtime.set_fald_params", {"monitor": 0, "mode": "HDR", "params_path": str(cube_3d)}),   # any existing file (unclassifiable: accepted)
+        ("runtime.set_fald_params", {"monitor": 0, "mode": "HDR", "params_path": str(_write_fald_panel(tmp_path / "hdr.bin", "pq"))}),
         ("runtime.fald_debug", {"monitor": 0, "mode": "HDR", "debug_mode": 1}),
         ("runtime.fald_dump", {"monitor": 0, "mode": "SDR", "dir": str(tmp_path)}),   # the live mode (set_hdr off above)
         ("runtime.set_fald_params", {"monitor": 0, "mode": "SDR", "params_path": str(_write_fald_panel(tmp_path / "sdr.bin", "gamma"))}),
@@ -468,6 +468,81 @@ def test_fald_layer_is_per_mode_with_transfer_check(tmp_path):
     assert mons[0]["color_space"] == "ACM_SDR" and mons[0]["hdr_active"] is False
     client.call("windows.set_hdr", {"monitor": 0, "enable": True})
     assert client.call("windows.query_monitors", {}).result["monitors"][0]["color_space"] == "HDR"
+
+
+_FALD_REFUSAL_CODES = ("none", "no_file", "bad_file", "lattice_mismatch", "twin_routing_unconfirmed",
+                       "build_failed", "legacy_sdr")
+
+
+def test_fald_panel_file_is_checked_before_the_layer_arms(tmp_path):
+    """2026-12-15: runtime.set_fald_params refuses what is not the mode's FALD panel file (an unclassifiable file is no
+    longer accepted), "" clears the file and switches the layer off, and layers.set cannot switch FALD ON without a
+    valid file for the mode — the same checks as the interface (act::SetFaldEnabled / SetFaldPanelFile). The C++ also
+    parses the whole file and checks its lattice against the display; the mock reads the header only."""
+    server = MockDesktopLutServer()
+    client = DesktopLutClient(transport=MockDesktopLutTransport(server))
+    junk = _write_3d_cube(tmp_path / "not_a_panel.cube")
+    bad = client.send(DesktopLutCommand("runtime.set_fald_params", {"monitor": 0, "mode": "HDR", "params_path": str(junk)}),
+                      raise_on_error=False)
+    assert bad.ok is False and bad.error == "params_path is not a valid FALD panel file"   # C++ text
+    assert client.call("state.get", {}).result["layers"]["0:HDR"]["fald_params_path"] == ""   # nothing stored
+    # no file for the mode: layers.set {fald: true} is refused and applies nothing of the call
+    bad = client.send(DesktopLutCommand("layers.set", {"monitor": 0, "mode": "HDR", "fald": True, "white_balance": True}),
+                      raise_on_error=False)
+    assert bad.ok is False and bad.error == "fald needs a panel file for this mode (runtime.set_fald_params first)"
+    st = client.call("state.get", {}).result["layers"]["0:HDR"]
+    assert st["fald"] is False and st["white_balance"] is False
+    pq = _write_fald_panel(tmp_path / "hdr_pq.bin", "pq")
+    assert client.call("runtime.set_fald_params", {"monitor": 0, "mode": "HDR", "params_path": str(pq)}).ok
+    st = client.call("state.get", {}).result["layers"]["0:HDR"]
+    assert st["fald_refusal"] == "none" and st["fald_twin_drops"] == 0                   # off: never a refusal
+    assert client.call("layers.set", {"monitor": 0, "mode": "HDR", "fald": True}).result["after"]["fald"] is True
+    st = client.call("state.get", {}).result["layers"]["0:HDR"]
+    assert st["fald_refusal"] == "none"
+    pq.unlink()                                                                           # the file went away
+    st = client.call("state.get", {}).result["layers"]["0:HDR"]
+    assert st["fald"] is True and st["fald_refusal"] == "no_file"
+    assert client.call("layers.set", {"monitor": 0, "mode": "HDR", "fald": True}).ok    # already on: left alone
+    # "" clears the file and switches the layer off
+    cl = client.call("runtime.set_fald_params", {"monitor": 0, "mode": "HDR", "params_path": ""})
+    assert cl.ok and cl.result["params_path"] == "" and cl.result["transfer"] == "none" and cl.result["cleared"] is True
+    st = client.call("state.get", {}).result["layers"]["0:HDR"]
+    assert st["fald"] is False and st["fald_params_path"] == "" and st["fald_refusal"] == "none"
+    # a missing key is still an error (only an explicit "" clears)
+    bad = client.send(DesktopLutCommand("runtime.set_fald_params", {"monitor": 0, "mode": "HDR"}), raise_on_error=False)
+    assert bad.ok is False and bad.error == "missing parameter: params_path"
+    # the other mode's fit is refused by layers.set too (a file that was valid when set, re-exported for SDR since)
+    gamma = _write_fald_panel(tmp_path / "hdr_then_sdr.bin", "pq")
+    assert client.call("runtime.set_fald_params", {"monitor": 0, "mode": "HDR", "params_path": str(gamma)}).ok
+    _write_fald_panel(gamma, "gamma")
+    bad = client.send(DesktopLutCommand("layers.set", {"monitor": 0, "mode": "HDR", "fald": True}), raise_on_error=False)
+    assert bad.ok is False and bad.error == "panel file transfer gamma (SDR fit) does not match mode HDR"
+    for k, entry in client.call("state.get", {}).result["layers"].items():
+        assert entry["fald_refusal"] in _FALD_REFUSAL_CODES, k
+
+
+def test_fald_refusal_vocabulary_matches_cpp():
+    """The fald_refusal codes: the C++ FaldRefusalCode table (src/fald_core_status.cpp), the spec's list and the
+    mock's vocabulary are the same set; state.get sets fald_refusal + fald_twin_drops; set_fald_params clears on ""."""
+    status = CPP_SERVER.parent / "fald_core_status.cpp"
+    if not status.exists():
+        pytest.skip(f"C++ FALD status source not found at {status}")
+    src = status.read_text(encoding="utf-8", errors="replace")
+    start = src.find("const char* FaldRefusalCode(")
+    assert start != -1, "FaldRefusalCode not found in src/fald_core_status.cpp"
+    body = src[start:src.find("\n}\n", start)]
+    cpp_codes = set(re.findall(r'return\s+"([a-z_]+)"', body)) - {"unknown"}
+    assert cpp_codes == set(_FALD_REFUSAL_CODES)
+    spec_layers = _spec_methods()["state.get"]["result"]["layers"]
+    for code in _FALD_REFUSAL_CODES:
+        assert f"'{code}'" in spec_layers, code
+    text = _cpp_text()
+    assert 'l.set("fald_refusal"' in text and 'l.set("fald_twin_drops"' in text
+    set_fald = _cpp_function_body(text, "void DoSetFaldParams(")
+    assert "str.empty()" in set_fald and "fs.enabled = false" in set_fald
+    layers = _cpp_function_body(text, "void DoLayersSet(")
+    assert "CheckFaldPanelFileForPipe(" in layers
+    assert "fald needs a panel file for this mode (runtime.set_fald_params first)" in layers
 
 
 def test_monitor_and_mode_vocabulary_matches_cpp():

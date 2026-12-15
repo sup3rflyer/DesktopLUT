@@ -13,7 +13,7 @@
 // ---------------------------------------------------------------------------------------------------------------------
 // HLSL
 // ---------------------------------------------------------------------------------------------------------------------
-// The core's HLSL declarations (FaldCoreCB b3, t40, t41, t48, CoreGain, CoreW) live in g_faldCommonSource's third seam
+// The core's HLSL declarations (FaldCoreCB b3, t40, t41, t48, CoreGain, CoreW) live in g_faldCommonSource's fourth seam
 // (fald_shader.h): every layer pass is compiled with them.
 
 // Z1: the zone's raw alpha (u0 alphaState) and ln max(M, 0.05) (u1 lz). coreFlags bit 7 (ALPHA5): alpha's level law a5 —
@@ -38,7 +38,10 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 )";
 
-// Z2: alpha_z (direct 7 x 7 Gaussian of the state, edge clamp), the spread gate k, ln P, the cone's rate -> u0 coreZone
+// Z2: alpha_z (direct 7 x 7 Gaussian of the state, edge clamp), the spread gate k, ln P, the cone's rate -> u0 coreZone.
+// Only .x reaches the picture (CoreGain); .y / .z / .w stay: the dumps write them (fald_core2_zone.f32, src/fald.cpp and
+// dwm_hook/hook_fald.cpp), DLC tests/test_fald_core2_warp.py checks k and ln P against core2emu, and the change-driven
+// gate (tests/test_fald_change.cpp "core_zone") compares the whole texture with the full run's.
 static const char* kZ2 = R"(
 RWTexture2D<float4> coreZoneOut : register(u0);
 RWTexture2D<float> coreAlphaZOut : register(u1);         // alpha_z alone (R32F, readable back): what the partial path compares
@@ -165,10 +168,14 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
             gCapF[i] = v; gCapB[i] = v;
         }
         GroupMemoryBarrierWithGroupSync();
+        // the serial scans carry the running value in a register (it IS gCap[i -/+ 1], just written): the same min and add
+        // in the same order as re-reading groupshared memory each step, one load per step instead of two
         if (tid.x == 0u) {
-            for (int i = 1; i < n; i++) gCapF[i] = min(gCapF[i], gCapF[i - 1] + st);
+            float run = gCapF[0];
+            for (int i = 1; i < n; i++) { run = min(gCapF[i], run + st); gCapF[i] = run; }
         } else if (tid.x == 32u) {
-            for (int i = n - 2; i >= 0; i--) gCapB[i] = min(gCapB[i], gCapB[i + 1] + st);
+            float run = gCapB[n - 1];
+            for (int i = n - 2; i >= 0; i--) { run = min(gCapB[i], run + st); gCapB[i] = run; }
         }
         GroupMemoryBarrierWithGroupSync();
         for (int i = (int)tid.x; i < n; i += 64) {

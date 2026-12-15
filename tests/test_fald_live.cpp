@@ -9,8 +9,10 @@
 //   - the DLL's panel table: a delivered file replaces the staged one (seq + 1, params bit-identical to the file);
 //     a truncated / malformed / wrong-mode / wrong-header delivery is refused and the table keeps exactly what it held;
 //     every generation is processed once; per position and per mode; capacity.
-// The D3D side (swap between two presents, LED-lag reset, clean source kept) runs inside dwm.exe only: the owner's HW
-// gate. The host-side staging decision (no re-inject after a live delivery) is in test_reconcile.cpp.
+// The D3D side: repeated live swaps on WARP at the end of this file (the hook's layer compiled in, synthetic panels:
+// each swap's output a fresh layer's, bad deliveries change nothing, memory flat); inside dwm.exe (between two real
+// presents) it stays the owner's HW gate. The host-side staging decision (no re-inject after a live delivery) is in
+// test_reconcile.cpp.
 #include "doctest.h"
 #include "../shared/fald_panel_live.h"
 #include "fald_panel_legacy_loader.h"
@@ -34,7 +36,7 @@
 namespace {
 
 // A new FaldPanelParams field must be added to SameBits below (and then this number updated).
-static_assert(sizeof(FaldPanelParams) == 472, "FaldPanelParams changed: add the new field to SameBits");
+static_assert(sizeof(FaldPanelParams) == 496, "FaldPanelParams changed: add the new field to SameBits");
 
 template <typename T> bool BitsEq(const T& a, const T& b) { return std::memcmp(&a, &b, sizeof(T)) == 0; }
 bool VecBitsEq(const std::vector<float>& a, const std::vector<float>& b) {
@@ -53,7 +55,7 @@ bool SameBits(const FaldPanelParams& a, const FaldPanelParams& b) {
     FLD_EQ(chromaGain) FLD_EQ(chromaLo) FLD_EQ(chromaHi) FLD_EQ(hasPedColour) FLD_EQ(transfer) FLD_EQ(sdrGamma)
     FLD_EQ(hasTransfer) FLD_EQ(boostN) FLD_EQ(boostLo) FLD_EQ(boostVal) FLD_EQ(boostLitNits) FLD_EQ(boostLitFrac)
     FLD_EQ(boostDimNits) FLD_EQ(boostDimFrac) FLD_EQ(boostRule) FLD_EQ(boostMeanGamma) FLD_EQ(boostMeanThresh)
-    FLD_EQ(hasBoost)
+    FLD_EQ(hasBoost) FLD_EQ(statKind) FLD_EQ(ctxM0) FLD_EQ(ctxGLit) FLD_EQ(ctxFloor) FLD_EQ(ctxEps)
 #undef FLD_EQ
     return VecBitsEq(a.curve, b.curve) && VecBitsEq(a.kTrue, b.kTrue) && VecBitsEq(a.kEst, b.kEst);
 }
@@ -661,7 +663,11 @@ TEST_CASE("FALD live: the parser matches the PRE-refactor loader (main e30d567, 
         const bool ok1 = fald_legacy::LegacyLoadFaldPanelParams(tf.path, legacy, e1);
         const bool ok2 = ParseFaldPanelParams(img.data(), img.size(), parsed, e2);
         CHECK(ok1 == ok2);
-        CHECK(e1 == e2);
+        // The frozen e30d567 copy predates FLD5, so its bad-magic message stops at FLD4.
+        if (e1 == "bad magic (expected FLD1, FLD2, FLD3 or FLD4)")
+            CHECK(e2 == "bad magic (expected FLD1, FLD2, FLD3, FLD4 or FLD5)");
+        else
+            CHECK(e1 == e2);
         CHECK(SameBitsAsLegacy(legacy, parsed));
         i++;
     }
@@ -1217,4 +1223,502 @@ TEST_CASE("FALD live: an acknowledgement word the host does not know counts as n
     CHECK(t.final);
     CHECK(t.heldPath == L"A.bin");
     CHECK(FaldPanelTrackPublishedGen(t) == 0u);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The live swap itself on WARP (dwm_hook/hook_fald.cpp SwapPanel, compiled into this exe with the test seams): a monitor's
+// layer takes deliveries one after another (FaldTestDeliver = the delivery minus the named section), each swapped in at
+// the next FaldAcquire. Against references from FRESH layers staged with each file (the synthetic panels of
+// tests/test_fald_change.cpp): after every swap the output is the fresh layer's byte for byte (nothing of the previous
+// file survives), a truncated delivery is refused and changes nothing, a file whose lattice does not fit the frame fails
+// its build and the layer stays on the file it ran, and the process's private memory does not grow with the swaps.
+// The core C and KC5. Always on.
+// ---------------------------------------------------------------------------------------------------------------------
+#define DLUT_HOOK_TESTING 1
+#define FaldShadersReady HookFaldShadersReady   // the hook's name in the test exe (DesktopLUT.Tests.vcxproj)
+#include <d3d11.h>
+#include <psapi.h>
+#include "../dwm_hook/hook_fald.h"
+#include "../shared/fald_core_governor.h"       // g_faldCoreHoldOverride
+#include "../shared/fald_core_mode.h"
+
+std::vector<char> FaldSynthPanel(unsigned int cols, unsigned int rows, unsigned int cellW, unsigned int cellH, float curveExp,
+                                 float kernelScale);   // tests/test_fald_change.cpp
+std::vector<uint16_t> FaldSynthFrame(int W, int H);
+
+namespace {
+constexpr unsigned int kSwW = 640, kSwH = 270;
+
+struct SwStage {
+    std::string root;
+    explicit SwStage(const std::vector<char>& panel) {
+        char tmp[MAX_PATH] = {};
+        GetTempPathA(MAX_PATH, tmp);
+        root = std::string(tmp) + "dlut_fald_live_swap_" + std::to_string(GetCurrentProcessId());
+        CreateDirectoryA(root.c_str(), nullptr);
+        CreateDirectoryA((root + "\\fald").c_str(), nullptr);
+        std::ofstream f(root + "\\fald\\0_0_hdr.bin", std::ios::binary);
+        f.write(panel.data(), (std::streamsize)panel.size());
+    }
+    ~SwStage() {
+        DeleteFileA((root + "\\fald\\0_0_hdr.bin").c_str());
+        RemoveDirectoryA((root + "\\fald").c_str());
+        RemoveDirectoryA(root.c_str());
+    }
+};
+
+struct SwRig {
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ic = nullptr;
+    ID3D11Texture2D* back = nullptr;
+    ID3D11RenderTargetView* backRTV = nullptr;
+    bool ok = false;
+    SwRig() {
+        D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &fl, 1, D3D11_SDK_VERSION, &dev, nullptr, &ic))) return;
+        D3D11_TEXTURE2D_DESC d = {};
+        d.Width = kSwW; d.Height = kSwH; d.MipLevels = 1; d.ArraySize = 1; d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(dev->CreateTexture2D(&d, nullptr, &back)) || FAILED(dev->CreateRenderTargetView(back, nullptr, &backRTV))) return;
+        ok = FaldInitShaders(dev, ic);
+    }
+    ~SwRig() {
+        FaldReleaseAll();
+        FaldReleaseShaders();
+        if (backRTV) backRTV->Release();
+        if (back) back->Release();
+        if (ic) { ic->ClearState(); ic->Flush(); ic->Release(); }
+        if (dev) dev->Release();
+    }
+    std::vector<uint8_t> ReadBack() {
+        std::vector<uint8_t> out;
+        D3D11_TEXTURE2D_DESC d; back->GetDesc(&d);
+        d.Usage = D3D11_USAGE_STAGING; d.BindFlags = 0; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ; d.MiscFlags = 0;
+        ID3D11Texture2D* st = nullptr;
+        if (FAILED(dev->CreateTexture2D(&d, nullptr, &st))) return out;
+        ic->CopyResource(st, back);
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (SUCCEEDED(ic->Map(st, 0, D3D11_MAP_READ, 0, &m))) {
+            out.resize((size_t)kSwW * kSwH * 8);
+            for (UINT y = 0; y < kSwH; y++)
+                std::memcpy(out.data() + (size_t)y * kSwW * 8, (const uint8_t*)m.pData + (size_t)y * m.RowPitch, (size_t)kSwW * 8);
+            ic->Unmap(st, 0);
+        }
+        st->Release();
+        return out;
+    }
+    // One full present of the monitor at (0, 0) in HDR (a full-frame dirty rect); empty = the layer did not run.
+    std::vector<uint8_t> Present(const std::vector<uint16_t>& frame, unsigned int coreMode) {
+        DwmHookFaldTuning tuning = {};
+        tuning.starEven = 0.8f; tuning.starTargetGain = 1.0f; tuning.starKeepNits = 100.0f; tuning.starStrength = 1.0f;
+        tuning.starAreaLo = 40.0f; tuning.starAreaHi = 160.0f; tuning.starNbLo = 0.15f; tuning.starNbHi = 0.30f;
+        tuning.starReach = 2u; tuning.starEvenReach = 8u;
+        for (int attempt = 0; attempt < 8; attempt++) {
+            ic->UpdateSubresource(back, 0, nullptr, frame.data(), kSwW * 8u, 0);
+            FaldMonitor* m = FaldAcquire(0, 0, true, kSwW, kSwH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            if (!m) return {};
+            FaldSetLiveSettings(m, 0, 0, false, &tuning, 0, 0, false, coreMode);
+            RECT full = { 0, 0, (LONG)kSwW, (LONG)kSwH };
+            if (!FaldUpdateClean(m, back, &full, 1)) { FaldReturn(m); FaldMarkStale(0, 0); continue; }
+            ic->CopyResource(FaldIntermediateTexture(m), FaldCleanTexture(m));
+            const bool ran = FaldRun(m, backRTV, true);
+            FaldReturn(m);
+            ic->Flush();
+            return ran ? ReadBack() : std::vector<uint8_t>();
+        }
+        return {};
+    }
+};
+size_t SwPrivateBytes() {
+    PROCESS_MEMORY_COUNTERS_EX pmc = {};
+    pmc.cb = sizeof(pmc);
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof(pmc))) return 0;
+    return (size_t)pmc.PrivateUsage;
+}
+struct SwHoldGuard {
+    int hold = g_faldCoreHoldOverride;
+    ~SwHoldGuard() { g_faldCoreHoldOverride = hold; }
+};
+}  // namespace
+
+TEST_CASE("FALD live: repeated live swaps on WARP - each output a fresh layer's, bad deliveries change nothing, memory flat") {
+    const SwHoldGuard guard;
+    g_faldCoreHoldOverride = 0;                  // a held run keeps the standing fields: not this case's subject
+    const std::vector<char> panels[3] = {
+        FaldSynthPanel(8, 6, 80, 45, 1.3f, 0.9f),    // A
+        FaldSynthPanel(8, 6, 80, 45, 1.6f, 0.6f),    // B: another curve, other kernels
+        FaldSynthPanel(16, 6, 40, 45, 1.3f, 0.9f),   // C: another zone lattice on the same frame
+    };
+    const char* names[3] = { "A", "B", "C" };
+    const std::vector<char> wide = FaldSynthPanel(9, 6, 80, 45, 1.3f, 0.9f);   // 720 px of lattice on a 640-px frame
+    const std::vector<uint16_t> frame = FaldSynthFrame((int)kSwW, (int)kSwH);
+    for (unsigned int coreMode : { FALD_CORE_MODE_C, FALD_CORE_MODE_KC5 }) {
+        const char* core = FaldCoreModeName(coreMode);
+        std::vector<uint8_t> ref[3];
+        for (int p = 0; p < 3; p++) {
+            const SwStage stage(panels[p]);
+            SwRig rig;
+            REQUIRE(rig.ok);
+            REQUIRE(FaldLoadPanelFiles(stage.root.c_str()) == 1);
+            ref[p] = rig.Present(frame, coreMode);
+            REQUIRE_MESSAGE(ref[p].size() == (size_t)kSwW * kSwH * 8, core << ": the fresh layer on " << names[p] << " did not run");
+        }
+        CHECK_MESSAGE(ref[0] != ref[1], core << ": panels A and B give the same output (the case cannot see a swap)");
+        CHECK_MESSAGE(ref[0] != ref[2], core << ": panels A and C give the same output (the case cannot see a swap)");
+
+        const SwStage stage(panels[0]);
+        SwRig rig;
+        REQUIRE(rig.ok);
+        REQUIRE(FaldLoadPanelFiles(stage.root.c_str()) == 1);
+        REQUIRE(rig.Present(frame, coreMode) == ref[0]);
+        unsigned int gen = 1;
+        int current = 0;
+        auto swapTo = [&](int p, const char* why) {
+            CHECK_MESSAGE(FaldTestDeliver(0, 0, true, gen++, panels[p].data(), panels[p].size()), core << " " << why << ": delivery of " << names[p] << " refused");
+            const std::vector<uint8_t> out = rig.Present(frame, coreMode);
+            CHECK_MESSAGE(out == ref[p], core << " " << why << ": after the swap to " << names[p] << " the output is not a fresh layer's");
+            current = p;
+        };
+        for (int i = 0; i < 6; i++) swapTo((current + 1) % 3, "warm-up");
+        const size_t before = SwPrivateBytes();
+        for (int i = 0; i < 30; i++) {
+            swapTo((current + 1 + (i % 2)) % 3, "swap");
+            if (i == 10) {
+                // a truncated file: refused at the delivery, the layer keeps what it ran
+                std::vector<char> cut(panels[1].begin(), panels[1].begin() + (std::ptrdiff_t)(panels[1].size() / 2));
+                CHECK_MESSAGE(!FaldTestDeliver(0, 0, true, gen++, cut.data(), cut.size()), core << ": a truncated delivery was ingested");
+                CHECK_MESSAGE(rig.Present(frame, coreMode) == ref[current], core << ": a refused delivery changed the output");
+            }
+            if (i == 20) {
+                // a lattice wider than the frame: parsed, ingested, its build fails at the swap, the layer stays on its file
+                CHECK_MESSAGE(FaldTestDeliver(0, 0, true, gen++, wide.data(), wide.size()), core << ": the wide-lattice file was refused at the delivery (it parses)");
+                CHECK_MESSAGE(rig.Present(frame, coreMode) == ref[current], core << ": a file that could not be built changed the output");
+                CHECK_MESSAGE(rig.Present(frame, coreMode) == ref[current], core << ": the failed swap was retried or left the layer changed");
+            }
+        }
+        const size_t after = SwPrivateBytes();
+        const double growthMb = after > before ? (double)(after - before) / (1024.0 * 1024.0) : 0.0;
+        MESSAGE(core << ": private bytes over 30 live swaps " << before << " -> " << after << " (+" << growthMb << " MB)");
+        CHECK_MESSAGE((before == 0 || growthMb < 32.0), core << ": private memory grew " << growthMb << " MB over 30 swaps (a swap leaks)");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// shared/fald_d3d.h: the one CB packer, CB upload, settings key and resource factories both hosts run
+// ---------------------------------------------------------------------------------------------
+#include "../shared/fald_d3d.h"
+#include "../shared/fald_conv_tune.h"        // FaldConvTuneDeviceKey (the adapter key's reference)
+
+namespace {
+
+// A panel whose every CB-carried field has its own value (an FLD5 ctxpow file with a boost and a pedestal colour).
+FaldPanelParams CbPanel() {
+    FaldPanelParams p;
+    p.cols = 48; p.rows = 24; p.sub = 2; p.cellW = 54; p.cellH = 45; p.originX = 3; p.originY = 5;
+    p.latW = 2592; p.latH = 1080;
+    p.reachTrueC = 7; p.reachTrueR = 6; p.reachEstC = 5; p.reachEstR = 4; p.curveN = 256;
+    p.white = 600.5f; p.tmin = 0.0021f; p.area0 = 0.37f; p.gainMin = 0.25f; p.gainMax = 4.5f; p.driveFloor = 0.0007f;
+    p.w[0] = 0.21f; p.w[1] = 0.71f; p.w[2] = 0.08f; p.curveLogMin = -9.5f; p.curveLogMax = 0.25f;
+    p.fadeLo = 0.005f; p.fadeHi = 0.04f; p.gainSmoothCells = 0.4f; p.lumFadeLo = 0.6f; p.lumFadeHi = 6.0f;
+    p.pedRGB[0] = 1.1f; p.pedRGB[1] = 0.95f; p.pedRGB[2] = 1.2f; p.hasPedColour = true;
+    p.chromaGain = 0.8f; p.chromaLo = 0.7f; p.chromaHi = 7.0f;
+    p.transfer = FALD_TRANSFER_GAMMA; p.sdrGamma = 2.31f;
+    p.boostN = 3; p.hasBoost = true;
+    p.boostLitNits = 0.36f; p.boostLitFrac = 0.01f; p.boostDimNits = 0.012f; p.boostDimFrac = 0.2f;
+    p.boostRule = FALD_BOOST_RULE_MEAN; p.boostMeanGamma = 0.63f; p.boostMeanThresh = 0.07f;
+    p.statKind = FALD_STAT_CTXPOW; p.ctxM0 = 0.11f; p.ctxGLit = 0.22f; p.ctxFloor = 0.033f; p.ctxEps = 0.044f;
+    return p;
+}
+FaldCBParams CbInputs(const FaldPanelParams& p) {
+    FaldCBParams in;
+    in.params = &p;
+    in.width = 2600; in.height = 1090; in.roundIdx = 1; in.blurDir = 1; in.boostOn = true; in.view = -1;
+    in.debugMode = 7; in.pedMode = 1; in.starOn = true;
+    in.star.even = 0.81f; in.star.targetGain = 1.02f; in.star.capNits = 3.0f; in.star.strength = 0.9f;
+    in.star.areaLo = 41.0f; in.star.areaHi = 161.0f; in.star.peakHi = 2.0f; in.star.nbLo = 0.16f; in.star.nbHi = 0.31f;
+    in.star.reach = 3; in.star.evenReach = 9; in.star.targetSigma = 0.5f; in.star.keepNits = 101.0f;
+    in.clkRunSeq = 17; in.clkRestFlags = 0x5u;
+    in.clkW[0] = 0.3f; in.clkW[1] = 0.7f;
+    in.clkFactor[0] = 0.11f; in.clkFactor[1] = 0.22f; in.clkFactor[2] = 0.33f; in.clkFactor[3] = 0.44f;
+    in.runMode = 0x00020101u;
+    return in;
+}
+uint32_t FBits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+
+// The settings keys exactly as the two hosts computed them before the extraction (src/fald.cpp / dwm_hook/hook_fald.cpp
+// SettingsKey, 2026-12-15): the shared function must give these same 64 bits.
+unsigned long long OldOverlayKey(const uint32_t w6[6], const FaldCBStar& star, const FaldTemporalSettings& ts) {
+    unsigned long long h = 1469598103934665603ull;
+    auto mix = [&h](const void* p, size_t n) { const unsigned char* b = (const unsigned char*)p; for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; } };
+    mix(w6, 6 * sizeof(uint32_t));
+    mix(&star, sizeof(star));
+    mix(&ts, sizeof(ts));
+    return h;
+}
+unsigned long long OldHookKey(const uint32_t w7[7], bool starOn, const float sf[11], const uint32_t su[2], const FaldTemporalSettings& ts) {
+    unsigned long long h = 1469598103934665603ull;
+    auto mix = [&h](const void* p, size_t n) { const unsigned char* b = (const unsigned char*)p; for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; } };
+    mix(w7, 7 * sizeof(uint32_t));
+    if (starOn) { mix(sf, 11 * sizeof(float)); mix(su, 2 * sizeof(uint32_t)); }
+    mix(&ts, sizeof(ts));
+    return h;
+}
+
+struct WarpDevice {
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ic = nullptr;
+    WarpDevice() { D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ic); }
+    ~WarpDevice() { if (ic) { ic->ClearState(); ic->Flush(); ic->Release(); } if (dev) dev->Release(); }
+};
+}  // namespace
+
+TEST_CASE("FALD CB words: FaldFillCBWords puts every input in its word (FLD1..FLD5 words, starfield, clock, pads zero)") {
+    static_assert(FALD_CB_BYTES == 352, "the CB is 88 words");
+    const FaldPanelParams p = CbPanel();
+    const FaldCBParams in = CbInputs(p);
+    uint32_t w[FALD_CB_BYTES / 4u];
+    std::memset(w, 0xAB, sizeof(w));   // the packer must clear what it does not write
+    FaldFillCBWords(in, w);
+    const float* f = (const float*)w;
+    CHECK(w[0] == 2600u); CHECK(w[1] == 1090u); CHECK(w[2] == 48u); CHECK(w[3] == 24u);
+    CHECK(w[4] == 2u); CHECK(w[5] == 54u); CHECK(w[6] == 45u); CHECK(w[7] == 1u);
+    CHECK(w[8] == 7u); CHECK(w[9] == 6u); CHECK(w[10] == 5u); CHECK(w[11] == 4u); CHECK(w[12] == 256u);
+    CHECK(FBits(f[13]) == FBits(p.white)); CHECK(FBits(f[14]) == FBits(p.tmin)); CHECK(FBits(f[15]) == FBits(p.area0));
+    CHECK(FBits(f[16]) == FBits(p.w[0])); CHECK(FBits(f[18]) == FBits(p.w[2])); CHECK(FBits(f[19]) == FBits(p.gainMin));
+    CHECK(FBits(f[20]) == FBits(p.gainMax)); CHECK(FBits(f[21]) == FBits(p.driveFloor));
+    CHECK(FBits(f[22]) == FBits(p.curveLogMin)); CHECK(FBits(f[23]) == FBits(p.curveLogMax));
+    CHECK(w[24] == 7u); CHECK(w[25] == 3u); CHECK(w[26] == 5u); CHECK(w[27] == 1u);
+    CHECK(FBits(f[28]) == FBits(p.fadeLo)); CHECK(FBits(f[29]) == FBits(p.fadeHi));
+    CHECK(FBits(f[30]) == FBits(p.gainSmoothCells * (float)p.sub));
+    CHECK(w[31] == FALD_TRANSFER_GAMMA);
+    CHECK(FBits(f[32]) == FBits(p.lumFadeLo)); CHECK(FBits(f[33]) == FBits(p.lumFadeHi));
+    CHECK(w[34] == 3u);                                           // boost on, the file has one: its steps
+    CHECK(w[35] == 1u);                                           // the starfield runs
+    CHECK(FBits(f[36]) == FBits(p.tmin * p.pedRGB[0])); CHECK(FBits(f[38]) == FBits(p.tmin * p.pedRGB[2]));
+    CHECK(w[39] == 1u);                                           // pedMode 1 and the file has a colour
+    CHECK(FBits(f[40]) == FBits(p.chromaGain)); CHECK(FBits(f[41]) == FBits(p.chromaLo)); CHECK(FBits(f[42]) == FBits(p.chromaHi));
+    CHECK(FBits(f[43]) == FBits(p.sdrGamma));
+    CHECK(w[44] == 17u); CHECK(w[45] == 0x5u);
+    CHECK(FBits(f[48]) == FBits(p.boostLitNits)); CHECK(FBits(f[51]) == FBits(p.boostDimFrac));
+    CHECK(FBits(f[52]) == FBits(in.star.even)); CHECK(FBits(f[54]) == FBits(in.star.targetGain));
+    CHECK(FBits(f[55]) == FBits(in.star.capNits)); CHECK(FBits(f[56]) == FBits(in.star.strength));
+    CHECK(FBits(f[57]) == FBits(in.star.areaLo)); CHECK(FBits(f[58]) == FBits(in.star.areaHi));
+    CHECK(FBits(f[59]) == FBits(in.star.peakHi)); CHECK(FBits(f[60]) == FBits(in.star.nbLo)); CHECK(FBits(f[61]) == FBits(in.star.nbHi));
+    CHECK(w[62] == 3u); CHECK(w[63] == 9u);
+    CHECK(FBits(f[64]) == FBits(in.star.targetSigma)); CHECK(FBits(f[65]) == FBits(in.star.keepNits));
+    CHECK(FBits(f[66]) == FBits(0.3f)); CHECK(FBits(f[67]) == FBits(0.7f));
+    CHECK(FBits(f[68]) == FBits(0.11f)); CHECK(FBits(f[71]) == FBits(0.44f));
+    CHECK(w[72] == FALD_BOOST_RULE_MEAN); CHECK(FBits(f[73]) == FBits(p.boostMeanGamma)); CHECK(FBits(f[74]) == FBits(p.boostMeanThresh));
+    CHECK(w[76] == 2592u); CHECK(w[77] == 1080u); CHECK(w[79] == 0x00020101u);
+    CHECK(w[80] == FALD_STAT_CTXPOW); CHECK(FBits(f[81]) == FBits(p.ctxM0)); CHECK(FBits(f[82]) == FBits(p.ctxGLit));
+    CHECK(FBits(f[83]) == FBits(p.ctxFloor)); CHECK(FBits(f[84]) == FBits(p.ctxEps));
+    for (unsigned int k : { 46u, 47u, 53u, 75u, 78u, 85u, 86u, 87u }) CHECK_MESSAGE(w[k] == 0u, "pad / retired word " << k);
+    for (unsigned int k = 88; k < FALD_CB_BYTES / 4u; k++) CHECK_MESSAGE(w[k] == 0u, "word past the layout " << k);
+
+    SUBCASE("the switches: boost off or no boost in the file, pedestal without a colour, a view, chroma following lumFade") {
+        FaldPanelParams q = CbPanel();
+        FaldCBParams a = CbInputs(q);
+        a.boostOn = false;
+        FaldFillCBWords(a, w); CHECK(w[34] == 0u);
+        a.boostOn = true; q.hasBoost = false;
+        FaldFillCBWords(a, w); CHECK(w[34] == 0u);
+        q.hasPedColour = false;
+        FaldFillCBWords(a, w); CHECK(w[39] == 0u);
+        q.hasPedColour = true; a.pedMode = 0;
+        FaldFillCBWords(a, w); CHECK(w[39] == 0u);
+        a.view = 0;
+        FaldFillCBWords(a, w); CHECK(w[24] == 0u);   // the exempt draws: the view off whatever debugMode says
+        a.starOn = false;
+        FaldFillCBWords(a, w); CHECK(w[35] == 0u);
+        CHECK(FBits(((const float*)w)[52]) == FBits(a.star.even));   // the star words are written with the feature off too
+        q.chromaLo = -1.0f; q.chromaHi = -1.0f;
+        FaldFillCBWords(a, w);
+        CHECK(FBits(((const float*)w)[41]) == FBits(q.lumFadeLo)); CHECK(FBits(((const float*)w)[42]) == FBits(q.lumFadeHi));
+    }
+    SUBCASE("an FLD1-style file (area law, PQ, no boost / colour): the FLD5 words carry the area law, the rest unchanged") {
+        FaldPanelParams q;   // the loader's defaults for everything a FLD1 file does not carry
+        q.cols = 8; q.rows = 6; q.sub = 1; q.cellW = 80; q.cellH = 45; q.latW = 640; q.latH = 270; q.curveN = 64;
+        FaldCBParams a;
+        a.params = &q; a.width = 640; a.height = 360;
+        FaldFillCBWords(a, w);
+        CHECK(w[31] == FALD_TRANSFER_PQ); CHECK(w[34] == 0u); CHECK(w[35] == 0u); CHECK(w[39] == 0u);
+        CHECK(w[80] == FALD_STAT_AREA); CHECK(FBits(((const float*)w)[84]) == FBits(0.05f));
+        CHECK(w[24] == 0u); CHECK(w[79] == 0u);
+    }
+}
+
+TEST_CASE("FALD CB words: FaldUploadCBIfChanged writes the buffer once per change and keeps the shadow") {
+    uint32_t words[FALD_CB_BYTES / 4u] = {};
+    uint32_t shadow[FALD_CB_BYTES / 4u] = {};
+    bool valid = false;
+    FaldUploadCBIfChanged(nullptr, nullptr, words, shadow, valid);   // no buffer (a failed build): nothing
+    CHECK(!valid);
+    WarpDevice d;
+    if (!d.dev) { MESSAGE("WARP unavailable: upload half skipped"); return; }
+    D3D11_BUFFER_DESC cbd = {};
+    cbd.ByteWidth = FALD_CB_BYTES;
+    cbd.Usage = D3D11_USAGE_DYNAMIC; cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    ID3D11Buffer* cb = nullptr;
+    REQUIRE(SUCCEEDED(d.dev->CreateBuffer(&cbd, nullptr, &cb)));
+    D3D11_BUFFER_DESC sd = {};
+    sd.ByteWidth = FALD_CB_BYTES; sd.Usage = D3D11_USAGE_STAGING; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ID3D11Buffer* st = nullptr;
+    REQUIRE(SUCCEEDED(d.dev->CreateBuffer(&sd, nullptr, &st)));
+    auto readBack = [&](uint32_t out[FALD_CB_BYTES / 4u]) {
+        d.ic->CopyResource(st, cb);
+        D3D11_MAPPED_SUBRESOURCE m;
+        REQUIRE(SUCCEEDED(d.ic->Map(st, 0, D3D11_MAP_READ, 0, &m)));
+        std::memcpy(out, m.pData, FALD_CB_BYTES);
+        d.ic->Unmap(st, 0);
+    };
+    const FaldPanelParams p = CbPanel();
+    FaldFillCBWords(CbInputs(p), words);
+    FaldUploadCBIfChanged(d.ic, cb, words, shadow, valid);
+    CHECK(valid);
+    CHECK(std::memcmp(shadow, words, FALD_CB_BYTES) == 0);
+    uint32_t got[FALD_CB_BYTES / 4u];
+    readBack(got);
+    CHECK(std::memcmp(got, words, FALD_CB_BYTES) == 0);
+    // a change is written; the shadow follows it
+    FaldCBParams in2 = CbInputs(p);
+    in2.roundIdx = 0;
+    FaldFillCBWords(in2, words);
+    FaldUploadCBIfChanged(d.ic, cb, words, shadow, valid);
+    readBack(got);
+    CHECK(got[7] == 0u);
+    CHECK(std::memcmp(got, words, FALD_CB_BYTES) == 0);
+    // an invalid shadow forces the write even when it matches
+    valid = false;
+    FaldUploadCBIfChanged(d.ic, cb, words, shadow, valid);
+    CHECK(valid);
+    st->Release(); cb->Release();
+}
+
+TEST_CASE("FALD settings key: each host's key is the one it hashed before the extraction, and every input moves it") {
+    FaldTemporalSettings ts;
+    ts.mode = FALD_TEMPORAL_PANEL; ts.clockClosure = 0.42f; ts.clockParity = 1;
+    FaldCBStar star;
+    star.even = 0.8f; star.targetGain = 1.0f; star.capNits = 0.0f; star.strength = 1.0f; star.areaLo = 40.0f; star.areaHi = 160.0f;
+    star.peakHi = 0.0f; star.nbLo = 0.15f; star.nbHi = 0.30f; star.reach = 2; star.evenReach = 8; star.targetSigma = 0.0f; star.keepNits = 100.0f;
+    static_assert(sizeof(FaldCBStar) == 52, "the star words 52-65 as 13 four-byte fields");
+
+    // the overlay: six words, the star block always
+    FaldSettingsKeyIn o;
+    o.debugMode = 3; o.pedMode = 1; o.starOn = 1; o.gainFused = 1; o.convVariant = 2; o.core2Mode = 0x5u;
+    o.star = &star; o.starBytes = sizeof(star); o.temporal = &ts;
+    const uint32_t w6[6] = { 3, 1, 1, 1, 2, 0x5u };
+    CHECK(FaldComputeSettingsKey(o) == OldOverlayKey(w6, star, ts));
+
+    // the hook: seven words (+ the panel generation), the star block only while the starfield runs
+    const float sf[11] = { star.even, star.targetGain, star.targetSigma, star.keepNits, star.capNits, star.strength,
+                           star.areaLo, star.areaHi, star.peakHi, star.nbLo, star.nbHi };
+    const uint32_t su[2] = { star.reach, star.evenReach };
+    FaldSettingsKeyStarHook hs;
+    std::memcpy(hs.f, sf, sizeof(sf)); hs.u[0] = su[0]; hs.u[1] = su[1];
+    FaldSettingsKeyIn k = o;
+    k.hasPanelGen = true; k.panelGen = 9; k.star = &hs; k.starBytes = sizeof(hs);
+    const uint32_t w7[7] = { 3, 1, 1, 1, 2, 0x5u, 9 };
+    CHECK(FaldComputeSettingsKey(k) == OldHookKey(w7, true, sf, su, ts));
+    FaldSettingsKeyIn kOff = k;
+    kOff.starOn = 0; kOff.star = nullptr; kOff.starBytes = 0;
+    const uint32_t w7off[7] = { 3, 1, 0, 1, 2, 0x5u, 9 };
+    CHECK(FaldComputeSettingsKey(kOff) == OldHookKey(w7off, false, sf, su, ts));
+
+    // every input moves the key
+    const unsigned long long base = FaldComputeSettingsKey(k);
+    auto moved = [&](void (*edit)(FaldSettingsKeyIn&, FaldSettingsKeyStarHook&, FaldTemporalSettings&), const char* what) {
+        FaldSettingsKeyIn a = k;
+        FaldSettingsKeyStarHook s2 = hs;
+        FaldTemporalSettings t2 = ts;
+        a.star = &s2; a.temporal = &t2;
+        edit(a, s2, t2);
+        CHECK_MESSAGE(FaldComputeSettingsKey(a) != base, what << " does not move the key");
+    };
+    moved([](FaldSettingsKeyIn& a, FaldSettingsKeyStarHook&, FaldTemporalSettings&) { a.debugMode = 4; }, "debugMode");
+    moved([](FaldSettingsKeyIn& a, FaldSettingsKeyStarHook&, FaldTemporalSettings&) { a.pedMode = 0; }, "pedMode");
+    moved([](FaldSettingsKeyIn& a, FaldSettingsKeyStarHook&, FaldTemporalSettings&) { a.starOn = 0; }, "starOn");
+    moved([](FaldSettingsKeyIn& a, FaldSettingsKeyStarHook&, FaldTemporalSettings&) { a.gainFused = 0; }, "gainFused");
+    moved([](FaldSettingsKeyIn& a, FaldSettingsKeyStarHook&, FaldTemporalSettings&) { a.convVariant = 3; }, "convVariant");
+    moved([](FaldSettingsKeyIn& a, FaldSettingsKeyStarHook&, FaldTemporalSettings&) { a.core2Mode = 0; }, "core2Mode");
+    moved([](FaldSettingsKeyIn& a, FaldSettingsKeyStarHook&, FaldTemporalSettings&) { a.panelGen = 10; }, "panelGen");
+    moved([](FaldSettingsKeyIn& a, FaldSettingsKeyStarHook&, FaldTemporalSettings&) { a.hasPanelGen = false; }, "hasPanelGen");
+    moved([](FaldSettingsKeyIn& a, FaldSettingsKeyStarHook&, FaldTemporalSettings&) { a.star = nullptr; a.starBytes = 0; }, "the star block");
+    for (int i = 0; i < 11; i++) {
+        FaldSettingsKeyIn a = k;
+        FaldSettingsKeyStarHook s2 = hs;
+        s2.f[i] += 0.125f;
+        a.star = &s2;
+        CHECK_MESSAGE(FaldComputeSettingsKey(a) != base, "star float " << i << " does not move the key");
+    }
+    for (int i = 0; i < 2; i++) {
+        FaldSettingsKeyIn a = k;
+        FaldSettingsKeyStarHook s2 = hs;
+        s2.u[i] += 1u;
+        a.star = &s2;
+        CHECK_MESSAGE(FaldComputeSettingsKey(a) != base, "star uint " << i << " does not move the key");
+    }
+    moved([](FaldSettingsKeyIn&, FaldSettingsKeyStarHook&, FaldTemporalSettings& t) { t.mode = FALD_TEMPORAL_OFF; }, "temporal mode");
+    moved([](FaldSettingsKeyIn&, FaldSettingsKeyStarHook&, FaldTemporalSettings& t) { t.clockClosure = 0.5f; }, "clock closure");
+    moved([](FaldSettingsKeyIn&, FaldSettingsKeyStarHook&, FaldTemporalSettings& t) { t.clockParity = 0; }, "clock parity");
+    // the same inputs, the same key
+    FaldSettingsKeyIn same = k;
+    FaldSettingsKeyStarHook hs2 = hs;
+    FaldTemporalSettings ts2 = ts;
+    same.star = &hs2; same.temporal = &ts2;
+    CHECK(FaldComputeSettingsKey(same) == base);
+}
+
+TEST_CASE("FALD d3d factories: the descs both hosts create, on WARP; the adapter key is the conv tune's") {
+    WarpDevice d;
+    if (!d.dev) { MESSAGE("WARP unavailable: skipped"); return; }
+    CHECK(FaldAdapterKeyFromDevice(d.dev) == FaldConvTuneDeviceKey(d.dev));
+    CHECK(FaldAdapterKeyFromDevice(nullptr) == FaldConvTuneDeviceKey(nullptr));
+    CHECK(!FaldMakeRWTexture(nullptr, 4, 4, nullptr, nullptr, nullptr));   // no device: false, nothing touched
+
+    ID3D11Texture2D* tex = nullptr; ID3D11UnorderedAccessView* uav = nullptr; ID3D11ShaderResourceView* srv = nullptr;
+    REQUIRE(FaldMakeRWTexture(d.dev, 48, 24, &tex, &uav, &srv, DXGI_FORMAT_R32G32_FLOAT));
+    D3D11_TEXTURE2D_DESC td; tex->GetDesc(&td);
+    CHECK(td.Width == 48u); CHECK(td.Height == 24u); CHECK(td.Format == DXGI_FORMAT_R32G32_FLOAT);
+    CHECK(td.Usage == D3D11_USAGE_DEFAULT); CHECK(td.BindFlags == (UINT)(D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS));
+    FaldSafeRelease(srv); FaldSafeRelease(uav); FaldSafeRelease(tex);
+    CHECK(tex == nullptr);
+
+    ID3D11Buffer* buf = nullptr;
+    REQUIRE(FaldMakeZonePartBuffer(d.dev, 10, &buf, &uav));
+    D3D11_BUFFER_DESC bd; buf->GetDesc(&bd);
+    CHECK(bd.ByteWidth == 320u); CHECK(bd.StructureByteStride == 32u); CHECK(bd.BindFlags == (UINT)D3D11_BIND_UNORDERED_ACCESS);
+    CHECK(bd.MiscFlags == (UINT)D3D11_RESOURCE_MISC_BUFFER_STRUCTURED);
+    FaldSafeRelease(uav); FaldSafeRelease(buf);
+
+    const float data[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    REQUIRE(FaldMakeFloatBuffer(d.dev, data, 8, &buf, &srv));
+    buf->GetDesc(&bd);
+    CHECK(bd.ByteWidth == 32u); CHECK(bd.Usage == D3D11_USAGE_IMMUTABLE); CHECK(bd.BindFlags == (UINT)D3D11_BIND_SHADER_RESOURCE);
+    ID3D11ShaderResourceView* srv4 = nullptr;
+    REQUIRE(FaldMakeFloat4View(d.dev, buf, 8, &srv4));
+    D3D11_SHADER_RESOURCE_VIEW_DESC vd; srv4->GetDesc(&vd);
+    CHECK(vd.Format == DXGI_FORMAT_R32G32B32A32_FLOAT); CHECK(vd.Buffer.NumElements == 2u);
+    FaldSafeRelease(srv4); FaldSafeRelease(srv); FaldSafeRelease(buf);
+
+    for (UINT count : { 2u, (UINT)FALD_CHANGE_FLAGS, 100u }) {   // 100: past the stack zeros
+        REQUIRE(FaldMakeCounterBuffer(d.dev, count, &buf, &uav));
+        buf->GetDesc(&bd);
+        CHECK(bd.ByteWidth == count * 4u); CHECK(bd.StructureByteStride == 4u);
+        FaldSafeRelease(uav); FaldSafeRelease(buf);
+    }
+    REQUIRE(FaldMakeZoneList(d.dev, 1152, &buf, &srv));
+    buf->GetDesc(&bd);
+    CHECK(bd.ByteWidth == 1152u * 4u); CHECK(bd.Usage == D3D11_USAGE_DYNAMIC); CHECK(bd.CPUAccessFlags == (UINT)D3D11_CPU_ACCESS_WRITE);
+    FaldSafeRelease(srv); FaldSafeRelease(buf);
+    REQUIRE(FaldMakeArgsBuffer(d.dev, &buf, &uav));
+    buf->GetDesc(&bd);
+    CHECK(bd.ByteWidth == FALD_ARGS_BYTES);
+    CHECK(bd.MiscFlags == (UINT)(D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS | D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS));
+    FaldSafeRelease(uav); FaldSafeRelease(buf);
+
+    const float curve[16] = {};
+    REQUIRE(FaldMakeCurveTexture(d.dev, curve, 16, &tex, &srv));
+    tex->GetDesc(&td);
+    CHECK(td.Width == 16u); CHECK(td.Height == 1u); CHECK(td.Format == DXGI_FORMAT_R32_FLOAT); CHECK(td.Usage == D3D11_USAGE_IMMUTABLE);
+    FaldSafeRelease(srv); FaldSafeRelease(tex);
 }

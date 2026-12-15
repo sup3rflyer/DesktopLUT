@@ -285,6 +285,10 @@ struct CalibSnapshotStore {
         cap.key.slot = live[(size_t)mon].slot;
         cap.key.indexAtCapture = mon;
         cap.settings = live[(size_t)mon];
+        // A FALD view (debugMode) is transient: never persisted, and a restore must not bring back a view the user
+        // had on when the session started (exit would put the screen into a diagnostic picture).
+        cap.settings.hdrColorCorrection.fald.debugMode = 0;
+        cap.settings.sdrColorCorrection.fald.debugMode = 0;
         cap.MarkEntered(isHdr);
         cap.capturedAtMs = nowMs;
         captures.push_back(std::move(cap));

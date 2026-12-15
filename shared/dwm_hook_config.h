@@ -94,6 +94,9 @@ struct DwmHookSharedConfig {
     // Standing MHC stages (DwmHookMhcStanding below): the generation of the block the host last wrote, 0 = none. The
     // last word of what was _reserved: a host that predates it leaves 0 (no stage), and a resident DLL that predates
     // it never reads it (the host then sees no acknowledgement). Nothing is left to take: the next field needs the tail.
+    // (The struct's _reserved words are ALL ASSIGNED now, last to first: mhcStandingGen, faldDumpRequest, mhcPreviewGen,
+    // lutOffMask, hdrDitherOff, faldFlags[]; the static_asserts below pin each where its reserved word was. Per-monitor
+    // FALD settings that do not fit faldFlags go in the tail's DwmHookFaldTuning, which is full too: 32 words.)
     uint32_t mhcStandingGen;
 };
 static_assert(sizeof(DwmHookSharedConfig) == 464, "DwmHookSharedConfig must be 464 bytes");
@@ -135,6 +138,20 @@ static_assert(MAX_DWM_HOOK_MONITORS <= 32, "lutOffMask holds one bit per monitor
 
 // faldFlags[i] layout. debugMode is the same 0..9 scale as the overlay path (shared/fald_shader.h):
 // 0 = normal output, 4 = identity passthrough (the H4 bit-for-bit check), others are debug views.
+// The whole word, bit by bit (a new switch takes a FREE bit with 0 = the old behaviour: an older host sends 0 there,
+// an older resident DLL ignores it):
+//   bit  0      ASSIGNED  DWM_HOOK_FALD_ENABLED_BIT     the layer on for the mode the monitor is in now
+//   bits 1-4    ASSIGNED  DWM_HOOK_FALD_DEBUG_MASK      the debug view (0..15; 0 = normal output)
+//   bit  5      ASSIGNED  DWM_HOOK_FALD_PEDMODE_BIT     per-channel pedestal
+//   bit  6      ASSIGNED  DWM_HOOK_FALD_STAR_BIT        starfield balancing
+//   bit  7      RETIRED   the glow fill (S2, removed 2026-10-07): never set, ignored
+//   bits 8-10   RETIRED   the flank fade (removed 2026-11-12): never set, ignored
+//   bit  11     ASSIGNED  DWM_HOOK_FALD_CORE_FORCE_BIT  the rate-cap governor forced off
+//   bits 12-15  FREE      (never set by this host, never read by this DLL)
+//   bits 16-19  ASSIGNED  DWM_HOOK_FALD_CORE_MASK       the always-on core's mode
+//   bits 20-23  ASSIGNED  DWM_HOOK_FALD_CONV_HINT_MASK  the host-cached conv variant + 1 (0 = none)
+//   bits 24-31  FREE      (never set by this host, never read by this DLL)
+// A retired bit is not reused while a DLL that still reads it can be resident (it would read the old meaning).
 #define DWM_HOOK_FALD_ENABLED_BIT   0x00000001u
 #define DWM_HOOK_FALD_DEBUG_SHIFT   1
 #define DWM_HOOK_FALD_DEBUG_MASK    0x0000001Eu   // bits 1-4
@@ -172,6 +189,13 @@ static inline uint32_t DwmHookFaldPackCore2(uint32_t w, uint32_t coreMode) {
     return (w & ~DWM_HOOK_FALD_CORE_MASK) | ((coreMode << DWM_HOOK_FALD_CORE_SHIFT) & DWM_HOOK_FALD_CORE_MASK);
 }
 static inline uint32_t DwmHookFaldCoreMode(uint32_t w) { return (w & DWM_HOOK_FALD_CORE_MASK) >> DWM_HOOK_FALD_CORE_SHIFT; }
+// Host-cached conv-tune variant hint (bits 20-23, never used by older DLLs: 0 = no hint / auto-tune, 1..15 = variantIndex + 1).
+#define DWM_HOOK_FALD_CONV_HINT_SHIFT 20
+#define DWM_HOOK_FALD_CONV_HINT_MASK  0x00F00000u
+static inline uint32_t DwmHookFaldPackConvHint(uint32_t w, uint32_t variantPlusOne) {
+    return (w & ~DWM_HOOK_FALD_CONV_HINT_MASK) | ((variantPlusOne << DWM_HOOK_FALD_CONV_HINT_SHIFT) & DWM_HOOK_FALD_CONV_HINT_MASK);
+}
+static inline uint32_t DwmHookFaldConvHint(uint32_t w) { return (w & DWM_HOOK_FALD_CONV_HINT_MASK) >> DWM_HOOK_FALD_CONV_HINT_SHIFT; }
 
 // ---------------------------------------------------------------------------
 // The FALD governors' status, DLL -> host
@@ -201,22 +225,40 @@ struct DwmHookFaldCoreStatusEntry {
     uint32_t used;                   // 1 = this slot holds an entry
     uint32_t extra;                  // DwmHookFaldCoreExtra below (a DLL that predates it wrote 0 = unknown)
 };
-// DwmHookFaldCoreStatusEntry::extra (the overlay publishes the same word): bits 0-7 the conv pass's sub-offsets per thread in
-// use (S = 1 / 2 / 4 / 8; 0 = unknown), bits 8-15 its auto-tune's state (shared/fald_conv_tune.h FaldConvTuner::State: 0 policy,
-// 1 cached, 2 tuning, 3 tuned), bits 16-19 the always-on core's mode applied (shared/fald_core_mode.h: 0 C, 4 KC5), bit
-// 20 = the core runs (its shaders compiled and its textures exist).
-static inline uint32_t DwmHookFaldCoreExtra(uint32_t convSo, uint32_t tuneState, uint32_t coreMode, int coreOn) {
-    return (convSo & 0xFFu) | ((tuneState & 0xFFu) << 8) | ((coreMode & 0xFu) << 16) | (coreOn ? (1u << 20) : 0u);
+// DwmHookFaldCoreStatusEntry::extra (the overlay publishes the same word):
+//   bits 0-7   the conv pass's sub-offsets per thread / variant code (0 = unknown)
+//   bits 8-15  its auto-tune's state (shared/fald_conv_tune.h FaldConvTuner::State: 0 policy, 1 cached, 2 tuning, 3 tuned)
+//   bits 16-19 the always-on core's mode applied (shared/fald_core_mode.h: 0 C, 4 KC5)
+//   bit 20     the core runs (its shaders compiled and its textures exist)
+//   bits 24-27 why the layer is refusing to run (DwmHookFaldRefusal, 0 = no refusal / older DLL)
+//   bits 28-30 saturated count (0..7) of twin-context concurrent borrow drops seen since last build
+//   bits 21-23, bit 31: FREE (written 0 by DwmHookFaldCoreExtra; a reader must mask, not compare the whole word)
+enum DwmHookFaldRefusal : uint32_t {
+    DWM_HOOK_FALD_REFUSAL_NONE         = 0,
+    DWM_HOOK_FALD_REFUSAL_NO_FILE      = 1,  // panel file missing or not staged
+    DWM_HOOK_FALD_REFUSAL_BAD_FILE     = 2,  // file failed to parse or wrong transfer for mode
+    DWM_HOOK_FALD_REFUSAL_LATTICE      = 3,  // panel lattice does not fit display resolution
+    DWM_HOOK_FALD_REFUSAL_TWIN_ROUTING = 4,  // identical twin routing is unconfirmed / guessed
+    DWM_HOOK_FALD_REFUSAL_BUILD_FAILED = 5,  // GPU resource / table creation failed
+    DWM_HOOK_FALD_REFUSAL_LEGACY_SDR   = 6,  // non-FP16 back buffer (legacy SDR)
+};
+static inline uint32_t DwmHookFaldCoreExtra(uint32_t convSo, uint32_t tuneState, uint32_t coreMode, int coreOn,
+                                            uint32_t refusal = 0u, uint32_t twinDrops = 0u) {
+    if (twinDrops > 7u) twinDrops = 7u;
+    return (convSo & 0xFFu) | ((tuneState & 0xFFu) << 8) | ((coreMode & 0xFu) << 16) | (coreOn ? (1u << 20) : 0u)
+         | ((refusal & 0xFu) << 24) | ((twinDrops & 0x7u) << 28);
 }
-static inline uint32_t DwmHookFaldCoreExtraSo(uint32_t w)       { return w & 0xFFu; }
-static inline uint32_t DwmHookFaldCoreExtraTune(uint32_t w)     { return (w >> 8) & 0xFFu; }
-static inline uint32_t DwmHookFaldCoreExtraCoreMode(uint32_t w) { return (w >> 16) & 0xFu; }
-static inline int      DwmHookFaldCoreExtraCoreOn(uint32_t w)   { return (w & (1u << 20)) != 0u; }
+static inline uint32_t DwmHookFaldCoreExtraSo(uint32_t w)        { return w & 0xFFu; }
+static inline uint32_t DwmHookFaldCoreExtraTune(uint32_t w)      { return (w >> 8) & 0xFFu; }
+static inline uint32_t DwmHookFaldCoreExtraCoreMode(uint32_t w)  { return (w >> 16) & 0xFu; }
+static inline int      DwmHookFaldCoreExtraCoreOn(uint32_t w)    { return (w & (1u << 20)) != 0u; }
+static inline uint32_t DwmHookFaldCoreExtraRefusal(uint32_t w)   { return (w >> 24) & 0xFu; }
+static inline uint32_t DwmHookFaldCoreExtraTwinDrops(uint32_t w) { return (w >> 28) & 0x7u; }
 struct DwmHookFaldStatus {
     volatile uint32_t version;       // seqlock, written by the DLL (see above)
     uint32_t magic;                  // DWM_HOOK_FALD_STATUS_MAGIC once a DLL wrote
     uint32_t dwmPid;                 // the writer
-    uint32_t _reserved;
+    uint32_t _reserved;              // FREE: written 0 (the section is zeroed at creation), never read
     // the flank fade governor's entries (48 bytes each; removed 2026-11-12): never written by this DLL, never read by
     // this host. Kept so `core` stays where a resident DLL that predates the removal writes it (an older DLL with the
     // fade off never wrote them either).
@@ -447,7 +489,7 @@ struct DwmHookFaldPanelBlob {
     uint32_t _pad;
     volatile uint32_t ackGen;        // written by the DLL: the generation of its verdict (== gen once processed)
     volatile uint32_t ackStatus;     // written by the DLL: DWM_HOOK_FALD_PANEL_ACK_*
-    uint32_t _reserved[2];
+    uint32_t _reserved[2];           // FREE: the host writes 0, the DLL's header check does not read them
 };
 #pragma pack(pop)
 static_assert(sizeof(DwmHookFaldPanelBlob) == 48, "DwmHookFaldPanelBlob layout");

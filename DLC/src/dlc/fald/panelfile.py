@@ -1,6 +1,12 @@
-"""Reader of the FALD panel file (``*.bin``, written by :mod:`dlc.fald.export`) — ``LoadFaldPanelParams``
-(src/fald.cpp) re-implemented word for word, including its defaults and refusals, so offline tools and
-tests see exactly what the GPU sees. Also ``cb()`` = the words ``FillCB`` derives from the header."""
+"""Reader of the FALD panel file (``*.bin``, written by :mod:`dlc.fald.export`) — the C++ reader
+``ParseFaldPanelParams`` / ``LoadFaldPanelParams`` (shared/fald_panel.cpp, the one reader both the overlay and the DWM
+hook run) re-implemented word for word, including its defaults and refusals, so offline tools and tests see exactly
+what the GPU sees. Also ``cb()`` = the words ``FillCB`` derives from the header.
+
+Two readings: the default one keeps the older Python leniency on non-finite words; ``strict_runtime=True`` refuses
+everything the C++ runtime refuses — a non-finite header word, a non-finite table entry, word 28 outside 0..16, bad
+FLD5 zone-statistic words — with the C++ refusal words. Both read FLD1-FLD5 (FLD5 = the P10 context statistic, run by
+the shaders since 2026-12-15). Every runtime file DLC writes (:func:`dlc.fald.export.export_panel_params`) is read back that way."""
 from __future__ import annotations
 
 import math
@@ -38,10 +44,20 @@ def boost_of_count(o: dict, active_zones: int) -> np.float32:
     return b
 
 
-def read_panel_file(path) -> dict:
+def _finite(*xs) -> bool:
+    return all(bool(np.isfinite(x)) for x in xs)
+
+
+def read_panel_file(path, strict_runtime: bool = False) -> dict:
     """Parse a panel file into a dict of the C++ ``FaldPanelParams`` fields (float32 where the C++ stores
     float) plus ``curve`` / ``kTrue`` (sub, sub, 2rT+1, 2cT+1) / ``kEst`` and ``notes`` (defaults applied).
-    Raises ``ValueError`` with the C++ refusal reason."""
+    Raises ``ValueError`` with the C++ refusal reason.
+
+    ``strict_runtime`` = refuse what the C++ runtime (shared/fald_panel.cpp ``ParseFaldPanelParams``) refuses on top of
+    the default reading: non-finite fade words 26/27
+    (the C++ then keeps its defaults, as here), word 28 non-finite or outside 0..16, non-finite pixel-luminance fade
+    words, a non-finite header word (white, channel shares, curve ends, gain clamp, tmin, A0, drive floor, the phase
+    words) and a non-finite entry in any table. The FLD5 words 42-47 are checked the same way in both readings."""
     buf = Path(path).read_bytes()
     notes: list[str] = []
     if len(buf) < 128:
@@ -49,14 +65,14 @@ def read_panel_file(path) -> dict:
     u = np.frombuffer(buf[: (len(buf) // 4) * 4], dtype="<u4")
     fl = np.frombuffer(buf[: (len(buf) // 4) * 4], dtype="<f4")
     if u[0] not in (MAGIC1, MAGIC2, MAGIC3, MAGIC4, MAGIC5):
-        raise ValueError("bad magic")
+        raise ValueError("bad magic (expected FLD1, FLD2, FLD3, FLD4 or FLD5)" if strict_runtime else "bad magic")
     hb = {MAGIC1: 128, MAGIC2: 160, MAGIC3: 192, MAGIC4: 416, MAGIC5: 416}[int(u[0])]
     if len(buf) < hb:
         raise ValueError("params file too short for its header")
     long_header = u[0] in (MAGIC3, MAGIC4, MAGIC5)     # pedestal block optional (zero = none) + transfer words
     o: dict = {"magic": {MAGIC1: "FLD1", MAGIC2: "FLD2", MAGIC3: "FLD3", MAGIC4: "FLD4", MAGIC5: "FLD5"}[int(u[0])]}
     o["statKind"] = STAT_AREA                          # the P10 context statistic: FLD5 words 42-46 (below)
-    o["ctxM0"], o["ctxGLit"], o["ctxFloor"], o["ctxEps"] = f32(1.9645), f32(0.0556), f32(0.1539), f32(0.05)
+    o["ctxM0"], o["ctxGLit"], o["ctxFloor"], o["ctxEps"] = f32(0.0), f32(0.0), f32(0.0), f32(0.05)
     for k, i in (("cols", 1), ("rows", 2), ("sub", 3), ("cellW", 4), ("cellH", 5), ("originX", 6), ("originY", 7),
                  ("reachTrueC", 8), ("reachTrueR", 9), ("reachEstC", 10), ("reachEstR", 11), ("curveN", 12)):
         o[k] = int(u[i])
@@ -75,16 +91,18 @@ def read_panel_file(path) -> dict:
     o["hasBoost"], o["boostN"], o["boostLut"] = False, 0, []
     o["boostLitNits"], o["boostLitFrac"], o["boostDimNits"], o["boostDimFrac"] = f32(0.35), f32(0.0), f32(0.011), f32(0.19)
     o["boostRule"], o["boostMeanGamma"], o["boostMeanThresh"] = BOOST_RULE_DIM, f32(0.62), f32(0.0693)
-    if fl[27] > 0 and fl[27] > fl[26]:
+    if fl[27] > 0 and fl[27] > fl[26] and (not strict_runtime or _finite(fl[26], fl[27])):
         o["fadeLo"], o["fadeHi"] = f32(fl[26]), f32(fl[27])
     else:
         notes.append(f"words 26/27 ({fl[26]}, {fl[27]}) -> DEFAULT fade 0.004/0.03")
     if u[28] != 0:
+        if strict_runtime and not (_finite(fl[28]) and 0.0 <= fl[28] <= 16.0):
+            raise ValueError("implausible gain_smooth_cells word")
         o["gainSmoothCells"] = f32(fl[28])
     else:
         notes.append("word 28 zero -> DEFAULT gain smooth 0.35")
     if u[29] != 0 or u[30] != 0:
-        if fl[30] > fl[29] and fl[29] >= 0:
+        if fl[30] > fl[29] and fl[29] >= 0 and (not strict_runtime or _finite(fl[29], fl[30])):
             o["lumFadeLo"], o["lumFadeHi"] = f32(fl[29]), f32(fl[30])
         else:
             raise ValueError("implausible lum_fade words")
@@ -99,7 +117,7 @@ def read_panel_file(path) -> dict:
             o["chromaGain"] = f32(fl[36])
             if not (0.0 < o["chromaGain"] <= 100.0):
                 raise ValueError("implausible pedestal chroma gain")
-            if (u[37] == 0 and u[38] == 0) or (fl[38] > fl[37] >= 0.0):
+            if (u[37] == 0 and u[38] == 0) or (fl[38] > fl[37] >= 0.0 and (not strict_runtime or _finite(fl[37], fl[38]))):
                 o["chromaLo"], o["chromaHi"] = f32(fl[37]), f32(fl[38])
             else:
                 raise ValueError("implausible pedestal chroma fade words")
@@ -163,7 +181,10 @@ def read_panel_file(path) -> dict:
             or o["curveN"] < 16 or o["curveN"] > 16384 or o["white"] <= 0 or o["cols"] > 512 or o["rows"] > 512
             or max(o["reachTrueC"], o["reachTrueR"], o["reachEstC"], o["reachEstR"]) > 64
             or not (o["curveLogMax"] > o["curveLogMin"]) or not (o["gainMin"] > 0 and o["gainMin"] <= o["gainMax"])
-            or not (o["tmin"] >= 0) or not (o["area0"] > 0) or not (o["driveFloor"] >= 0)):
+            or not (o["tmin"] >= 0) or not (o["area0"] > 0) or not (o["driveFloor"] >= 0)
+            or (strict_runtime and not _finite(o["white"], o["wR"], o["wG"], o["wB"], o["curveLogMin"], o["curveLogMax"],
+                                               o["gainMin"], o["gainMax"], o["tmin"], o["area0"], o["driveFloor"],
+                                               o["estPhasePx"], o["estPhasePy"]))):
         raise ValueError("implausible header")
     if ext == 0:                                       # whole-pixel cells (every file before 2026-10-19)
         lw, lh = o["cols"] * o["cellW"], o["rows"] * o["cellH"]
@@ -188,6 +209,10 @@ def read_panel_file(path) -> dict:
     o["curve"] = p[: o["curveN"]].copy()
     o["kTrue"] = p[o["curveN"]: o["curveN"] + nT].reshape(S, S, 2 * o["reachTrueR"] + 1, 2 * o["reachTrueC"] + 1).copy()
     o["kEst"] = p[o["curveN"] + nT:].reshape(S, S, 2 * o["reachEstR"] + 1, 2 * o["reachEstC"] + 1).copy()
+    if strict_runtime:
+        for name, key in (("curve", "curve"), ("kTrue", "kTrue"), ("kEst", "kEst")):
+            if not bool(np.all(np.isfinite(o[key]))):
+                raise ValueError(f"non-finite value in {name} table")
     o["header_bytes"] = hb
     o["file_bytes"] = len(buf)
     o["notes"] = notes
@@ -195,7 +220,7 @@ def read_panel_file(path) -> dict:
 
 
 def read_dump_meta(path) -> dict[str, str]:
-    """``fald_dump.txt`` (src/fald.cpp DumpFields) as {first word of a line: the rest of the line}. ``path`` = the file
+    """``fald_dump.txt`` (src/fald.cpp DumpFields; the hook's dump writes the same file) as {first word of a line: the rest of the line}. ``path`` = the file
     or the dump directory."""
     p = Path(path)
     if p.is_dir():
@@ -252,4 +277,10 @@ def cb(o: dict, ped_mode_setting: int = 0) -> dict:
     c["boostLutCounts"] = [(f32(boost_zone_threshold(lo, o["cols"] * o["rows"])), val) for lo, val in o.get("boostLut", [])]
     # CB words 76 / 77: the zone lattice's extent (cols * cellW / rows * cellH for an integer pitch)
     c["latWCB"], c["latHCB"] = o["latW"], o["latH"]
+    # CB words 80-84: FLD5 P10 zone statistic (0 = area law; 1 = ctxpow)
+    c["statKindCB"] = int(o.get("statKind", STAT_AREA))
+    c["ctxM0CB"] = f32(o.get("ctxM0", 0.0))
+    c["ctxGLitCB"] = f32(o.get("ctxGLit", 0.0))
+    c["ctxFloorCB"] = f32(o.get("ctxFloor", 0.0))
+    c["ctxEpsCB"] = f32(o.get("ctxEps", 0.05))
     return c

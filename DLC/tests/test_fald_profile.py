@@ -578,3 +578,252 @@ def test_preflight_rejects_a_malformed_decide(tmp_path):
     ctx = create_run("SDR", display="sim", run_dir=tmp_path / "run")
     res = _run(ctx, "preflight", decide=["fald_profile:cell_pitch"])
     assert res.status == "blocked" and res.anomalies[0].code == "decide_arg"
+
+
+# ----------------------------------------------------------------------------- the DWM-hook render path (2026-12-15)
+class _HookCtl:
+    """The real mock controller seen through a DesktopLUT that renders through the DWM hook: state.get says
+    ``overlay.dwm_hook_mode`` True with the overlay ASLEEP whatever the FALD layer does (the layer runs inside the hook),
+    plus the hook's own report — the panel file status (``hook.fald_panels``), the governor and ``fald_refusal``."""
+
+    def __init__(self, panel_status="applied", governor="running", refusal="none", report=True):
+        from dlc.controller import CalibrationController
+        self.inner = CalibrationController.mock()
+        self.panel_status, self.governor, self.refusal, self.report = panel_status, governor, refusal, report
+
+    def call(self, method, params=None):
+        out = self.inner.call(method, params)
+        if method != "state.get":
+            return out
+        out = json.loads(json.dumps(out))
+        out.setdefault("overlay", {}).update({"awake": False, "dwm_hook_mode": True})
+        hook = out.setdefault("hook", {})
+        hook["active"] = True
+        if self.report:
+            hook["fald_panels"] = [{"left": 3840, "top": 0, "mode": "SDR", "status": self.panel_status}]
+        for key, layer in (out.get("layers") or {}).items():
+            if self.report:
+                layer["fald_core_governor"] = {"state": self.governor if layer.get("fald") else "unknown"}
+            else:
+                layer.pop("fald_core_governor", None)
+            layer["fald_refusal"] = self.refusal
+        return out
+
+    def set_layers(self, monitor, mode, **layers):
+        return self.inner.set_layers(monitor, mode, **layers)
+
+    def query_monitors(self):
+        return self.inner.query_monitors()
+
+
+class _TrackerS:
+    def __init__(self, controller):
+        self.controller = controller
+        vc = fald_profile.VirtualClock()
+        self.sleep, self.now = vc.sleep, vc.now
+
+
+def _sdr_panel_file(tmp_path):
+    from dlc.fald.export import export_panel_params
+    path = tmp_path / "sdr_panel.bin"
+    export_panel_params(_small_model(transfer="gamma", sdr_gamma=2.2, white_nits=200.0), path)
+    return str(path)
+
+
+def _tracker_cycle(ctl, tmp_path, monitor=1):
+    from dlc.stage import StageResult
+    inner = getattr(ctl, "inner", ctl)
+    inner.call("runtime.set_fald_params", {"monitor": monitor, "mode": "SDR", "params_path": _sdr_panel_file(tmp_path)})
+    tr = fald_profile.OverlayTracker(_TrackerS(ctl), monitor, "SDR")
+    waits = [tr.set(st) for st in ("off", "id", "on", "off")]
+    res = StageResult("t")
+    tr.report(res, "rings")
+    return tr, waits, res
+
+
+def test_hook_renders_needs_the_hook_and_the_overlay_saying_hook_mode():
+    assert fald_profile.hook_renders({"hook": {"active": True}, "overlay": {"dwm_hook_mode": True}})
+    # hook mode even while mid-re-injection (hook.active False): wait_hook_fald reports hook-not-active cleanly
+    assert fald_profile.hook_renders({"hook": {"active": False}, "overlay": {"dwm_hook_mode": True}})
+    # the mock / an older build: hook.active alone (or no dwm_hook_mode report) is the overlay path
+    assert not fald_profile.hook_renders({"hook": {"active": True}, "overlay": {"dwm_hook_mode": False}})
+    assert not fald_profile.hook_renders({"hook": {"active": True}, "overlay": {}})
+    assert not fald_profile.hook_renders(None)
+
+
+def test_overlay_tracker_in_hook_mode_raises_no_false_overlay_never_woke(tmp_path):
+    """In DWM-hook mode the overlay sleeps with the FALD layer on (the layer runs in the hook): the tracker must judge
+    the layer by the hook's own report, not call every identity / ON read an overlay that never woke."""
+    tr, waits, res = _tracker_cycle(_HookCtl(), tmp_path)
+    assert tr.hook_mode and tr.hook_pos == (3840, 0)                 # simulated monitor 1 sits right of the 3840-px primary
+    assert all(w["ok"] is True and w["path"] == "hook" for w in waits), waits
+    assert not res.anomalies, [(a.code, a.detail) for a in res.anomalies]
+    assert res.metrics["render_path"] == "hook" and res.metrics["off_overlay"] == "hook"
+    assert tr.file_meta()["render_path"] == "hook"
+
+
+@pytest.mark.parametrize("bad", [dict(panel_status="build_failed"), dict(panel_status="refused"),
+                                 dict(refusal="shaders_not_ready"), dict(governor="unknown")])
+def test_overlay_tracker_in_hook_mode_flags_a_layer_the_hook_does_not_run(bad, tmp_path):
+    tr, waits, res = _tracker_cycle(_HookCtl(**bad), tmp_path)
+    assert [w["ok"] for w in waits] == [True, False, False, True]
+    codes = [(a.code, a.severity) for a in res.anomalies]
+    assert codes == [("fald_hook_not_running", "high")], codes
+    assert "overlay_never_woke" not in {a.code for a in res.anomalies}
+
+
+def test_overlay_tracker_in_hook_mode_on_a_build_without_the_hook_report_is_a_note(tmp_path):
+    tr, waits, res = _tracker_cycle(_HookCtl(report=False), tmp_path)
+    assert [w["ok"] for w in waits] == [True, None, None, True]
+    assert not res.anomalies and any("unverifiable" in n for n in res.notes)
+
+
+def test_overlay_tracker_off_the_hook_keeps_the_overlay_rule(tmp_path):
+    """The mock reports dwm_hook_mode False: the overlay path, its wait and its anomalies, unchanged."""
+    from dlc.controller import CalibrationController
+    tr, waits, res = _tracker_cycle(CalibrationController.mock(), tmp_path)
+    assert not tr.hook_mode and res.metrics["render_path"] == "overlay"
+    assert all(w.get("path") != "hook" for w in waits)
+    assert [w["ok"] for w in waits] == [True, True, True, True]           # the overlay sleeps OFF, wakes identity / ON
+    assert not res.anomalies and res.metrics["off_overlay"] == "asleep"
+
+
+def test_preflight_has_no_stale_hook_anomaly(tmp_path):
+    ctx = create_run("SDR", display="sim", run_dir=tmp_path / "run")
+    res = _run(ctx, "preflight")
+    assert res.status == "ran" and "hook_active" not in {a.code for a in res.anomalies}
+    assert res.metrics["render_path"] in ("overlay", "hook")
+    assert _common.load_dlc_state(ctx)["fald"]["render_path"] == res.metrics["render_path"]
+
+
+# ----------------------------------------------------------------------------- --monitor across phases
+def test_monitor_given_reads_the_command_line():
+    assert fald_profile.monitor_given(["--phase", "fit", "--monitor", "0"])
+    assert fald_profile.monitor_given(["--monitor=2"])
+    assert not fald_profile.monitor_given(["--phase", "fit"])
+    assert not fald_profile.monitor_given(["--monitors", "1"])
+
+
+def test_later_phases_follow_the_preflight_monitor(tmp_path):
+    """A run profiled on monitor 1: a later phase called without --monitor (argparse default 0) runs on monitor 1, an
+    explicit --monitor that disagrees is refused, an explicit one that agrees runs."""
+    ctx = create_run("SDR", display="sim", run_dir=tmp_path / "run")
+    assert _run(ctx, "preflight", monitor=1).status == "ran"
+    assert _common.load_dlc_state(ctx)["fald"]["monitor"] == 1
+    ns = _ns(ctx, phase="aid", monitor=0, monitor_explicit=False)        # the CLI default, --monitor not given
+    res = fald_profile.build(ns, ctx)
+    assert res.status == "ran", res.as_dict()
+    assert ns.monitor == 1 and res.metrics["monitor"] == 1
+    assert any("monitor 1" in n for n in res.notes)
+    bad = fald_profile.build(_ns(ctx, phase="aid", monitor=0, monitor_explicit=True), ctx)
+    assert bad.status == "blocked" and bad.anomalies[0].code == "monitor_mismatch"
+    ok = fald_profile.build(_ns(ctx, phase="aid", monitor=1, monitor_explicit=True), ctx)
+    assert ok.status == "ran" and ok.metrics["monitor"] == 1
+    # a programmatic caller (no monitor_explicit): its args.monitor is its choice
+    prog = fald_profile.build(_ns(ctx, phase="aid", monitor=0), ctx)
+    assert prog.status == "blocked" and prog.anomalies[0].code == "monitor_mismatch"
+
+
+# ----------------------------------------------------------------------------- strict panel read + export self-check
+def _small_model(**over):
+    from dlc.fald.model import FaldModel
+    base = dict(est_phase_px=-18.0, est_phase_py=-24.5, est_aniso=0.85, est_support_cells=5, kernel_pnorm=1.75,
+                core_mm=10.8, tail_mm=32.4, tail_frac=0.45)
+    base.update(over)
+    return FaldModel(FaldParams(**base))
+
+
+def _patch_f32(path, offset, value):
+    import struct
+    b = bytearray(path.read_bytes())
+    b[offset:offset + 4] = struct.pack("<f", value)
+    path.write_bytes(bytes(b))
+
+
+def test_export_self_check_and_strict_read(tmp_path):
+    from dlc.fald.export import export_panel_params
+    from dlc.fald.panelfile import read_panel_file
+    p = tmp_path / "panel.bin"
+    info = export_panel_params(_small_model(), p)
+    assert info["self_check"] == "strict_runtime"
+    assert not (tmp_path / "panel.bin.tmp").exists()
+    assert read_panel_file(p, strict_runtime=True)["file_bytes"] == p.stat().st_size
+    # a NaN in the drive curve (the first table, right after the header): the C++ refuses it, the lenient read does not
+    bad = tmp_path / "nan_curve.bin"
+    bad.write_bytes(p.read_bytes())
+    _patch_f32(bad, info["header_bytes"], float("nan"))
+    read_panel_file(bad)
+    with pytest.raises(ValueError, match="non-finite value in curve table"):
+        read_panel_file(bad, strict_runtime=True)
+    # a non-finite header word the old reader let through (est_phase_px = float word 11)
+    hdr = tmp_path / "nan_phase.bin"
+    hdr.write_bytes(p.read_bytes())
+    _patch_f32(hdr, 52 + 4 * 11, float("inf"))
+    read_panel_file(hdr)
+    with pytest.raises(ValueError, match="implausible header"):
+        read_panel_file(hdr, strict_runtime=True)
+
+
+def test_strict_read_accepts_fld5_and_refuses_bad_stat_words(tmp_path):
+    """FLD5 (P10 ctxpow) is a runtime format since 2026-12-15 (shared/fald_panel.cpp + FaldCtxDrive): the export reads it
+    back with the C++ refusals, and the strict reader refuses exactly what ParseFaldPanelParams refuses in words 42-47."""
+    import struct
+    import numpy as np
+    from dlc.fald.export import export_panel_params
+    from dlc.fald.panelfile import read_panel_file
+    p = tmp_path / "p10.bin"
+    for compat in (True, False):                                           # the argument no longer gates FLD5
+        info = export_panel_params(_small_model(stat_kind="ctxpow"), p, require_runtime_compat=compat)
+        assert info["format"] == "FLD5" and info["self_check"] == "strict_runtime"
+    o = read_panel_file(p, strict_runtime=True)
+    assert o["magic"] == "FLD5" and o["statKind"] == 1 and o["file_bytes"] == p.stat().st_size
+    assert np.float32(o["ctxEps"]) == np.float32(0.05) and np.float32(o["ctxM0"]) == np.float32(1.9645)
+
+    def patched(name, word, value, fmt="<f"):
+        q = tmp_path / name
+        b = bytearray(p.read_bytes())
+        b[4 * word: 4 * word + 4] = struct.pack(fmt, value)
+        q.write_bytes(bytes(b))
+        return q
+    for name, word, value, fmt, why in (
+            ("kind0.bin", 42, 0, "<I", "unknown zone statistic"), ("kind2.bin", 42, 2, "<I", "unknown zone statistic"),
+            ("eps.bin", 46, 5e-5, "<f", "implausible context-statistic words"),
+            ("eps_nan.bin", 46, float("nan"), "<f", "implausible context-statistic words"),
+            ("glit.bin", 44, 1.5, "<f", "implausible context-statistic words"),
+            ("floor.bin", 45, -0.1, "<f", "implausible context-statistic words"),
+            ("m0_nan.bin", 43, float("nan"), "<f", "implausible context-statistic words"),
+            ("m0_inf.bin", 43, float("inf"), "<f", "implausible context-statistic words"),
+            ("w47.bin", 47, 1, "<I", "implausible context-statistic words")):
+        q = patched(name, word, value, fmt)
+        for strict in (True, False):
+            with pytest.raises(ValueError, match=why):
+                read_panel_file(q, strict_runtime=strict)
+
+
+def test_export_refuses_a_non_finite_value_and_writes_nothing(tmp_path):
+    from dlc.fald.export import export_panel_params
+    p = tmp_path / "panel.bin"
+    with pytest.raises(ValueError, match="est_phase_px"):
+        export_panel_params(_small_model(est_phase_px=float("nan")), p)
+    assert not p.exists() and not (tmp_path / "panel.bin.tmp").exists()
+    # an existing good file is left as it was
+    export_panel_params(_small_model(), p)
+    before = p.read_bytes()
+    with pytest.raises(ValueError):
+        export_panel_params(_small_model(est_phase_py=float("inf")), p)
+    assert p.read_bytes() == before
+
+
+def test_export_paths_and_overwrite_rule(tmp_path):
+    from dlc.paths import PROJECT_DIR
+    d = fald_profile.export_out_dir(None, "pa", "HDR")
+    assert d.parent == PROJECT_DIR / "results" and d.name.startswith("fald_profile_pa_HDR_")
+    assert fald_profile.export_out_dir("results/x", "pa", "HDR") == PROJECT_DIR / "results" / "x"
+    assert fald_profile.export_out_dir(str(tmp_path / "y"), "pa", "HDR") == tmp_path / "y"
+    f = tmp_path / "a_HDR_fald_panel.bin"
+    assert fald_profile.export_overwrite_refusal(f, None, False) is None             # nothing there yet
+    f.write_bytes(b"x")
+    assert "--overwrite" in fald_profile.export_overwrite_refusal(f, None, False)    # another run's file
+    assert "--overwrite" in fald_profile.export_overwrite_refusal(f, str(tmp_path / "other.bin"), False)
+    assert fald_profile.export_overwrite_refusal(f, str(f), False) is None           # this run's own file
+    assert fald_profile.export_overwrite_refusal(f, None, True) is None

@@ -6,6 +6,7 @@
 #include "../shared/dwm_hook_host_alive.h"
 #include "../shared/dwm_hook_unload.h"
 #include "../shared/fald_panel_live.h"
+#include "../shared/fald_d3d.h"    // FaldAdapterKeyFromAdapter: the conv auto-tune's adapter key
 #include "../shared/fald_shader.h"   // FaldZoneSlices: the hook refuses a lattice it cannot sweep
 #include "globals.h"
 #include "gui.h"
@@ -2170,6 +2171,142 @@ bool RequestDwmHookFaldDump(int monIdx, bool isHDR, const std::wstring& destDir,
     return true;
 }
 
+// The FALD conv pass's variant for the hook (DwmHookFaldPackConvHint, bits 20-23 of faldFlags): the overlay's auto-tune
+// record (src/fald.cpp, FaldConvTuneCacheFile) for the adapter of the monitor and the lattice of the panel file the hook
+// holds. The variants are byte-identical (shared/fald_conv_tune.h): the hint only spares the hook its own timing, it can
+// never change a pixel. The hook itself reads no file (dwm.exe); the host reads them here only when their stamps moved:
+// a memo per (position, mode) keyed on the held panel file's stamp + content hash and the cache file's (path, size,
+// mtime). The cache file is re-stamped only when this process stored a record (FaldConvTuneCacheGeneration), the panel
+// changed, or a while passed (another writer); every other call is a few compares. Under g_dwmInjectMutex.
+struct HookConvHintMemo {
+    int left = 0, top = 0;
+    bool hdr = false;
+    std::wstring panelPath;                     // the held panel file the lattice below was read from
+    unsigned long long panelSize = 0, panelMtime = 0;
+    uint64_t panelHash = 0;
+    bool panelHashValid = false;
+    bool latticeOk = false;                     // the file parsed (and is the bytes the hook holds)
+    unsigned int cols = 0, rows = 0, sub = 0, wt = 0, ht = 0, we = 0, he = 0;
+    std::string adapterKey;                     // FaldConvTuneDeviceKey's text for the monitor's adapter ("" = not found)
+    std::string cachePath;
+    unsigned long long cacheSize = 0, cacheMtime = 0;
+    bool cacheStampOk = false;
+    uint32_t storeGen = 0;
+    unsigned long long checkedMs = 0;           // GetTickCount64 of the last stamp check
+    bool everChecked = false;
+    uint32_t hint = 0;                          // 0 = none, else variant + 1
+};
+static std::vector<HookConvHintMemo> g_hookConvHints;
+static const unsigned long long HOOK_CONV_HINT_RECHECK_MS = 60000ull;   // an outside edit of the cache file is seen by then
+
+// FaldConvTuneDeviceKey (shared/fald_conv_tune.cpp) for the adapter that drives the output at (left, top): the same text
+// the overlay's device produced on that adapter (description | vendor:device | UMD version).
+static std::string HookConvAdapterKeyAt(int left, int top)
+{
+    std::string key;
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) return key;
+    IDXGIAdapter1* adapter = nullptr;
+    for (UINT ai = 0; key.empty() && factory->EnumAdapters1(ai, &adapter) == S_OK; ai++) {
+        IDXGIOutput* output = nullptr;
+        bool match = false;
+        for (UINT oi = 0; !match && adapter->EnumOutputs(oi, &output) == S_OK; oi++) {
+            DXGI_OUTPUT_DESC od = {};
+            if (SUCCEEDED(output->GetDesc(&od)) && od.DesktopCoordinates.left == left && od.DesktopCoordinates.top == top)
+                match = true;
+            output->Release();
+        }
+        if (match) key = FaldAdapterKeyFromAdapter(adapter);
+        adapter->Release();
+    }
+    factory->Release();
+    return key;
+}
+
+static bool HookConvCacheStamp(const std::string& pathUtf8, unsigned long long& size, unsigned long long& mtime)
+{
+    size = 0; mtime = 0;
+    if (pathUtf8.empty()) return false;
+    const int n = MultiByteToWideChar(CP_UTF8, 0, pathUtf8.c_str(), -1, nullptr, 0);
+    if (n <= 1) return false;
+    std::wstring w(static_cast<size_t>(n) - 1, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, pathUtf8.c_str(), -1, &w[0], n);
+    WIN32_FILE_ATTRIBUTE_DATA a = {};
+    if (!GetFileAttributesExW(w.c_str(), GetFileExInfoStandard, &a)) return false;
+    size = (static_cast<unsigned long long>(a.nFileSizeHigh) << 32) | a.nFileSizeLow;
+    mtime = (static_cast<unsigned long long>(a.ftLastWriteTime.dwHighDateTime) << 32) | a.ftLastWriteTime.dwLowDateTime;
+    return true;
+}
+
+// The hint for the hook's entry (left, top, hdr): 0 when the hook holds no panel file there or no record knows the key.
+static uint32_t HookConvHintFor(int left, int top, bool hdr)
+{
+    const HookFaldPanel* held = FindHookFaldPanel(left, top, hdr);
+    if (!held || held->wantPath.empty()) return 0;
+    HookConvHintMemo* m = nullptr;
+    for (HookConvHintMemo& e : g_hookConvHints)
+        if (e.left == left && e.top == top && e.hdr == hdr) { m = &e; break; }
+    if (!m) {
+        if (g_hookConvHints.size() >= 2 * MAX_DWM_HOOK_MONITORS) g_hookConvHints.erase(g_hookConvHints.begin());
+        HookConvHintMemo e;
+        e.left = left; e.top = top; e.hdr = hdr;
+        g_hookConvHints.push_back(e);
+        m = &g_hookConvHints.back();
+    }
+    const bool panelSame = m->everChecked && m->panelPath == held->wantPath && m->panelSize == held->wantSize &&
+                           m->panelMtime == held->wantMtime && m->panelHashValid == held->wantHashValid &&
+                           m->panelHash == held->wantHash;
+    const uint32_t gen = FaldConvTuneCacheGeneration();
+    const unsigned long long now = GetTickCount64();
+    if (panelSame && m->storeGen == gen && now - m->checkedMs < HOOK_CONV_HINT_RECHECK_MS) return m->hint;
+    const bool firstCheck = !m->everChecked;
+    m->everChecked = true;
+    m->checkedMs = now;
+    m->storeGen = gen;
+    bool relook = !panelSame;
+    if (!panelSame) {
+        m->panelPath = held->wantPath;
+        m->panelSize = held->wantSize; m->panelMtime = held->wantMtime;
+        m->panelHash = held->wantHash; m->panelHashValid = held->wantHashValid;
+        m->latticeOk = false;
+        std::vector<char> bytes;
+        DWORD readErr = 0;
+        FaldPanelParams p;
+        std::string err;
+        // Only the bytes the hook holds (the hash of what was staged or sent): a newer file waits for its delivery.
+        if (ReadWholeFile(held->wantPath, bytes, &readErr) &&
+            (!held->wantHashValid || FaldPanelContentHash(bytes.data(), bytes.size()) == held->wantHash) &&
+            ParseFaldPanelParams(bytes.data(), bytes.size(), p, err)) {
+            m->cols = p.cols; m->rows = p.rows; m->sub = p.sub;
+            m->wt = 2 * p.reachTrueC + 1; m->ht = 2 * p.reachTrueR + 1;
+            m->we = 2 * p.reachEstC + 1; m->he = 2 * p.reachEstR + 1;
+            m->latticeOk = true;
+        }
+    }
+    if (!panelSame || firstCheck || m->adapterKey.empty()) {
+        const std::string a = HookConvAdapterKeyAt(left, top);
+        if (a != m->adapterKey) { m->adapterKey = a; relook = true; }
+    }
+    const std::string path = FaldConvTuneCacheFile();
+    unsigned long long cs = 0, cm = 0;
+    const bool stampOk = HookConvCacheStamp(path, cs, cm);
+    if (path != m->cachePath || stampOk != m->cacheStampOk || cs != m->cacheSize || cm != m->cacheMtime) relook = true;
+    m->cachePath = path; m->cacheStampOk = stampOk; m->cacheSize = cs; m->cacheMtime = cm;
+    if (!relook) return m->hint;
+    uint32_t hint = 0;
+    if (m->latticeOk && stampOk && !m->adapterKey.empty()) {
+        FaldConvTuneRecord rec;
+        const std::string key = FaldConvTuneKey(m->adapterKey, m->cols, m->rows, m->sub, m->wt, m->ht, m->we, m->he);
+        if (FaldConvTuneCacheLookup(path, key, rec) && rec.variant < FALD_CONV_TUNE_VARIANTS) hint = rec.variant + 1u;
+    }
+    if (hint != m->hint)
+        std::wcout << L"[DWM Hook] FALD conv hint pos(" << left << L"," << top << L") " << (hdr ? L"HDR" : L"SDR") << L": "
+                   << (hint ? (L"variant " + std::to_wstring(hint - 1u) + L" (the overlay's measurement)") : std::wstring(L"none"))
+                   << std::endl;
+    m->hint = hint;
+    return hint;
+}
+
 void UpdateDwmHookSharedConfig()
 {
     std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
@@ -2195,6 +2332,10 @@ void UpdateDwmHookSharedConfig()
     const auto& mons = EnumerateDxgiMonitors();
 
     cfg.numMonitors = static_cast<uint32_t>(std::min(mons.size(), static_cast<size_t>(MAX_DWM_HOOK_MONITORS)));
+
+    // The conv hints first, outside g_monitorSettingsMutex (a stamp moved = a file read; else a few compares).
+    uint32_t convHints[MAX_DWM_HOOK_MONITORS] = {};
+    for (uint32_t i = 0; i < cfg.numMonitors; i++) convHints[i] = HookConvHintFor(mons[i].left, mons[i].top, mons[i].hdr);
 
     {
         std::lock_guard<std::mutex> settingsLock(g_monitorSettingsMutex);
@@ -2236,6 +2377,7 @@ void UpdateDwmHookSharedConfig()
                                                            fs.star.enabled ? 1 : 0,
                                                            g_faldCoreForce.load() ? 1 : 0),   // bit 11: the core's rate cap forced off
                                            fs.coreMode);                                      // bits 16-19: the core's mode (KC5)
+                        cfg.faldFlags[i] = DwmHookFaldPackConvHint(cfg.faldFlags[i], convHints[i]);   // bits 20-23
                         FaldStarfieldSettings st = fs.star;
                         FaldStarfieldClamp(st);
                         DwmHookFaldTuning& t = ex.tail.fald[i];

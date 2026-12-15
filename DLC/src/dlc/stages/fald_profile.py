@@ -1,17 +1,22 @@
 """Stage tool — fald-profile: the user-facing FALD (mini-LED local dimming) panel profiling flow.
 
-One meter spot, ≈ 40 minutes, no camera. Produces the panel parameter file the DesktopLUT FALD
+One meter spot, ≈ 40 minutes (≈ 21 of them reads on the PA32; --express ≈ 16 min of reads, an SDR run with --inherit
+≈ 9 — preflight's metrics.plan has the run's own estimate), no camera. Produces the panel parameter file the DesktopLUT FALD
 compensation layer loads (``<short_name>_fald_panel.bin``) and a verify scorecard for it on this unit.
 
 Phases (each invocation runs ONE phase and emits ONE StageResult — every phase boundary is a seam
 the overseeing LLM judges before invoking the next; long phases stream ``check_in`` evidence packets
 into the run's ``events.jsonl`` and honour ``control.json`` cancel):
 
-  preflight   panel class (seam fald_profile:panel_class: OLED / no local dimming on record) + the exported
-              lattice (refused when the loader would refuse it; any pitch fits since 2026-10-19 — fractional),
-              both before anything is entered or shown; pipe + monitor geometry + colour space (HDR or
-              ACM SDR) + hook off; ENTER the native state (calibration.enter + identity MHC) and refuse if
-              any DesktopLUT layer is still on. Seams are answered with --decide KEY=abort|proceed[=REASON]
+  preflight   --zones COLSxROWS is required (no default). Pipe + monitor geometry + colour space (HDR or
+              ACM SDR); panel class (seam fald_profile:panel_class: OLED / no local dimming on record / an
+              edge-lit zone grid) + the exported lattice (refused when the loader would refuse it; any pitch
+              fits since 2026-10-19 — fractional), both before anything is entered or shown; ENTER the native
+              state (calibration.enter + identity MHC) and refuse if any DesktopLUT layer is still on. Seams are
+              answered with --decide KEY=abort|proceed[=REASON]. --express (thinned plans, remembered by the
+              run), --inherit RUN_DIR (an SDR run of a profiled display: sensor, K_true, aperture, tmin from
+              that run — register / grid / leak skipped, drive without its dark patterns),
+              --write-identity-panel PATH (an identity panel file for this geometry)
   register    transport check; meter self-registration (sensor px); meter floor
   grid        origin-phase check of the spec zone grid (evidence: step position vs the spec boundary)
   drive       white / primaries / flat sweep (SDR gamma) / drive curve / area / hole / peak windows
@@ -20,7 +25,7 @@ into the run's ``events.jsonl`` and honour ``control.json`` cancel):
   fit         Stage A + Stage B (+ optional knots) fit → params JSON; held-out report
   heldout     predictions FROZEN to disk, then the never-fitted patterns are read and scored
   export      ``.bin`` for the shader + the fit JSON into results/
-  verify      the H1 acceptance recipe on this unit: OFF / identity / ON at flats + rings
+  verify      the H1 acceptance recipe on this unit: OFF / identity / ON at flats + rings (resumable)
   restore     leave calibration mode (restore the user's stack), layer off, black
 
 Run (DLC root, daemon up in the run's mode with --stdin, HDR: --bit-depth 10):
@@ -125,7 +130,8 @@ def _cancel_requested(ctx: RunContext) -> bool:
 def _reads_from_file(path: Path) -> dict:
     from ..fald.profile import Read
     raw = json.loads(path.read_text(encoding="utf-8"))
-    return {r["name"]: Read(r["name"], tuple(r["xyz"]) if r["xyz"] else None, r.get("t_read_s", 0.0), r.get("error")) for r in raw["reads"]}
+    return {r["name"]: Read(r["name"], tuple(r["xyz"]) if r["xyz"] else None, r.get("t_read_s", 0.0), r.get("error"), r.get("t"))
+            for r in raw["reads"]}
 
 
 def _patterns_from_file(path: Path) -> list:
@@ -231,16 +237,122 @@ def wait_overlay(ctl, want_awake: bool, timeout_s: float = OVERLAY_TIMEOUT_S, mi
         sleep(poll_s)
 
 
+# the hook's answers that mean the FALD panel file it holds for a display / mode will not run (state.get hook.fald_panels
+# status) and those still in flight (a live delivery not applied yet: wait)
+HOOK_PANEL_BAD = ("refused", "build_failed", "no_ack")
+HOOK_PANEL_PENDING = ("delivered", "ingested")
+
+
+def hook_renders(state: Any) -> bool:
+    """True when DesktopLUT is configured for DWM hook mode (state.get ``overlay.dwm_hook_mode is True``): the
+    FALD layer then runs INSIDE the hook (builds from 2026-10) and the overlay stays asleep whatever the layer does, so
+    ``overlay.awake`` says nothing about it — even while the hook is mid-re-injection (wait_hook_fald reports
+    'the DWM hook is not active' cleanly rather than falling back to a false overlay_never_woke). A build that does
+    not report ``dwm_hook_mode`` is taken as the overlay path (its FALD layer ran there only)."""
+    if not isinstance(state, dict):
+        return False
+    ov = state.get("overlay") or {}
+    return bool(isinstance(ov, dict) and ov.get("dwm_hook_mode") is True)
+
+
+def hook_fald_evidence(state: dict[str, Any], monitor: int, mode: str, pos: Optional[tuple[int, int]] = None) -> dict[str, Any]:
+    """What state.get says about the FALD layer of ``monitor:mode`` in the DWM hook: ``{hook_active, fald, refusal,
+    governor, panel}`` — the layer switch, ``fald_refusal`` (the render path's / host's reason it cannot run, "none"; absent
+    on builds before 2026-12-15), ``fald_core_governor.state`` (a report from the path that ran the layer; "unknown" = no
+    run yet; absent on builds before 2026-10-23) and the status of the panel file the hook holds for the display
+    (hook.fald_panels, matched by mode and — when known — the display's left / top; None = no entry reported)."""
+    hook = state.get("hook") or {}
+    layer = (state.get("layers") or {}).get(f"{monitor}:{mode}") or {}
+    gov = layer.get("fald_core_governor")
+    panel = None
+    entries = [e for e in (hook.get("fald_panels") or []) if isinstance(e, dict) and str(e.get("mode", "")).upper() == mode]
+    if pos is not None:
+        entries = [e for e in entries if (e.get("left"), e.get("top")) == pos]
+    if entries:
+        panel = str(entries[0].get("status") or "")
+    return {"hook_active": bool(hook.get("active")), "fald": bool(layer.get("fald")),
+            "refusal": layer.get("fald_refusal"),
+            "governor": (gov.get("state") if isinstance(gov, dict) else None) if gov is not None else None,
+            "governor_reported": gov is not None, "panel": panel}
+
+
+def wait_hook_fald(ctl, monitor: int, mode: str, want_on: bool, timeout_s: float = OVERLAY_TIMEOUT_S,
+                   min_dwell_s: float = OVERLAY_DWELL_S, poll_s: float = OVERLAY_POLL_S, *,
+                   sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
+                   pos: Optional[tuple[int, int]] = None) -> dict[str, Any]:
+    """The hook path's twin of :func:`wait_overlay`: poll ``state.get`` until the DWM hook's FALD layer for
+    ``monitor:mode`` is in the wanted state, then dwell ``min_dwell_s``. ON (identity / ON reads) = the hook active, the
+    layer switched on, no ``fald_refusal``, the panel file the hook holds for the display applied / staged (not refused,
+    unbuildable, unanswered or still in flight) and a governor report from the run (not "unknown"); OFF = the layer
+    switched off. Same return shape as :func:`wait_overlay` (``awake`` None, ``path`` "hook", ``evidence`` = the last
+    :func:`hook_fald_evidence`); ``ok`` None = this build reports neither the panel status nor the governor: the layer's
+    activation cannot be verified (a fixed dwell instead)."""
+    t0 = clock()
+    polls = 0
+    ev: dict[str, Any] = {}
+    while True:
+        polls += 1
+        why = None
+        try:
+            ev = hook_fald_evidence(ctl.call("state.get", {}) or {}, monitor, mode, pos)
+        except Exception as exc:  # noqa: BLE001 - evidence, the caller decides
+            ev, why = {}, f"state.get failed ({type(exc).__name__}: {exc})"
+        if why is None and not want_on:
+            if not ev["fald"]:
+                if min_dwell_s > 0:
+                    sleep(min_dwell_s)
+                return {"ok": True, "want_awake": False, "awake": None, "path": "hook", "polls": polls,
+                        "waited_s": round(clock() - t0, 2), "evidence": ev}
+            why = "the FALD layer is still switched on"
+        elif why is None:
+            refusal = ev.get("refusal")
+            if not ev["hook_active"]:
+                why = "the DWM hook is not active"
+            elif not ev["fald"]:
+                why = "the FALD layer is not switched on"
+            elif refusal not in (None, "", "none"):
+                why = f"the FALD layer refuses to run (fald_refusal {refusal})"
+            elif ev["panel"] in HOOK_PANEL_BAD:
+                why = f"the hook's panel file for this display is {ev['panel']}"
+            elif ev["panel"] in HOOK_PANEL_PENDING:
+                why = f"the hook's panel file for this display is still {ev['panel']} (not applied yet)"
+            elif ev["governor_reported"] and ev["governor"] in (None, "", "unknown"):
+                why = "no run of the FALD layer reported by the hook yet (fald_core_governor unknown)"
+            elif ev["panel"] is None and not ev["governor_reported"]:
+                if min_dwell_s > 0:
+                    sleep(max(min_dwell_s, OVERLAY_OLD_BUILD_WAIT_S))
+                return {"ok": None, "want_awake": True, "awake": None, "path": "hook", "polls": polls,
+                        "waited_s": round(clock() - t0, 2), "evidence": ev,
+                        "reason": "hook mode: this build reports neither hook.fald_panels nor fald_core_governor — the "
+                                  "FALD layer's activation in the hook is unverifiable (fixed wait)"}
+            else:
+                if min_dwell_s > 0:
+                    sleep(min_dwell_s)
+                return {"ok": True, "want_awake": True, "awake": None, "path": "hook", "polls": polls,
+                        "waited_s": round(clock() - t0, 2), "evidence": ev}
+        if clock() - t0 >= timeout_s:
+            return {"ok": False, "want_awake": want_on, "awake": None, "path": "hook", "polls": polls,
+                    "waited_s": round(clock() - t0, 2), "evidence": ev,
+                    "reason": f"hook mode: {why} after {timeout_s:g} s"}
+        sleep(poll_s)
+
+
 class OverlayTracker:
     """The FALD layer state of a phase that reads the same pattern OFF / identity (debug 4) / ON: switches only on a
-    change, then waits for the overlay path the read needs (OFF = asleep, identity / ON = awake) — every read, so a
-    path that flips back mid-phase is caught too — and keeps the evidence for the phase file and the anomalies."""
+    change, then waits for the path the read needs — every read, so a path that flips back mid-phase is caught too — and
+    keeps the evidence for the phase file and the anomalies. Overlay path: OFF = the overlay asleep, identity / ON =
+    awake. DWM-hook path (:func:`hook_renders`; the layer runs inside the hook, the overlay sleeps either way): the hook's
+    own report of the layer (:func:`wait_hook_fald`) — never a false ``overlay_never_woke``."""
 
     def __init__(self, s: "Session", monitor: int, mode: str) -> None:
         self.s, self.monitor, self.mode = s, monitor, mode
         self.current: Optional[str] = None
         self.waits: dict[str, dict[str, Any]] = {}
         self.reasons: list[str] = []
+        self.hook_mode = False
+        self.hook_pos: Optional[tuple[int, int]] = None
+        self.last_evidence: Optional[dict[str, Any]] = None
+        self._detect_path()
         # the temporal drive state (runtime.fald_temporal, 2026-09-17) is a persisted setting the owner may leave on
         # after an A/B: identity / ON reads must see the HW-validated STATELESS layer (a filter crossfades every
         # pattern change for 5 tau, and the fit would characterise the filter). Forced off here, restored by `restore()`.
@@ -254,6 +366,24 @@ class OverlayTracker:
         self.starfield_saved: Optional[dict[str, Any]] = None
         self.starfield_note: Optional[str] = None
         self._force_starfield_off()
+
+    def _detect_path(self) -> None:
+        ctl = self.s.controller
+        try:
+            self.hook_mode = hook_renders(ctl.call("state.get", {}))
+        except Exception:  # noqa: BLE001 - the waits record a failing state.get on their own
+            self.hook_mode = False
+        if not self.hook_mode:
+            return
+        try:                                       # the display's desktop position: hook.fald_panels is keyed by it
+            qm = getattr(ctl, "query_monitors", None)
+            mons = ((qm() if callable(qm) else ctl.call("query_monitors", {})) or {}).get("monitors") or []
+            mon = next((m for m in mons if m.get("index") == self.monitor), None)
+            rect = (mon or {}).get("rect") or {}
+            if "x" in rect and "y" in rect:
+                self.hook_pos = (int(rect["x"]), int(rect["y"]))
+        except Exception:  # noqa: BLE001 - matched by mode alone then
+            self.hook_pos = None
 
     def _force_temporal_off(self) -> None:
         ctl = self.s.controller
@@ -336,8 +466,14 @@ class OverlayTracker:
         # a path that never reaches the state (something else keeps the overlay awake) would cost the full timeout on
         # every read: after OVERLAY_TIMEOUT_STREAK consecutive timeouts the wait shortens (the evidence is already in)
         timeout = OVERLAY_TIMEOUT_S if rec["_streak"] < OVERLAY_TIMEOUT_STREAK else OVERLAY_SHORT_TIMEOUT_S
-        w = wait_overlay(ctl, state != "off", timeout_s=timeout, min_dwell_s=OVERLAY_DWELL_S if changed else 0.0,
-                         sleep=self.s.sleep, clock=self.s.now, old_build_wait_s=OVERLAY_OLD_BUILD_WAIT_S if changed else 0.0)
+        if self.hook_mode:
+            w = wait_hook_fald(ctl, self.monitor, self.mode, state != "off", timeout_s=timeout,
+                               min_dwell_s=OVERLAY_DWELL_S if changed else 0.0, sleep=self.s.sleep, clock=self.s.now,
+                               pos=self.hook_pos)
+            self.last_evidence = w.get("evidence")
+        else:
+            w = wait_overlay(ctl, state != "off", timeout_s=timeout, min_dwell_s=OVERLAY_DWELL_S if changed else 0.0,
+                             sleep=self.s.sleep, clock=self.s.now, old_build_wait_s=OVERLAY_OLD_BUILD_WAIT_S if changed else 0.0)
         rec["n"] += 1
         rec["polls"] += w["polls"]
         rec["max_waited_s"] = max(rec["max_waited_s"], float(w["waited_s"]))
@@ -354,6 +490,8 @@ class OverlayTracker:
         off = self.waits.get("off")
         if not off:
             return None
+        if self.hook_mode:                         # OFF reads through the DWM hook (the overlay sleeps in hook mode)
+            return "hook"
         return "awake" if off["timeouts"] else ("unknown" if off["unknown"] else "asleep")
 
     def summary(self) -> dict[str, dict[str, Any]]:
@@ -361,12 +499,38 @@ class OverlayTracker:
 
     def file_meta(self) -> dict[str, Any]:
         return {"off_overlay": self.off_overlay(), "overlay_wait": self.summary(),
+                "render_path": "hook" if self.hook_mode else "overlay",
                 "temporal_forced_off": bool(self.temporal_saved and self.temporal_saved.get("temporal_mode", 0) != 0),
                 "temporal_saved": self.temporal_saved, "temporal_note": self.temporal_note,
                 "starfield_forced_off": bool(self.starfield_saved and self.starfield_saved.get("enabled")),
                 "starfield_saved": self.starfield_saved, "starfield_note": self.starfield_note}
 
     def report(self, result: StageResult, phase: str) -> None:
+        result.metrics["render_path"] = "hook" if self.hook_mode else "overlay"
+        if self.hook_mode:
+            self._report_hook(result, phase)
+        else:
+            self._report_overlay(result, phase)
+        self._report_settings(result, phase)
+        result.metrics["overlay_wait"] = self.summary()
+        result.metrics["off_overlay"] = self.off_overlay()
+
+    def _report_hook(self, result: StageResult, phase: str) -> None:
+        off = self.waits.get("off") or {}
+        if off.get("timeouts"):
+            result.anomaly("fald_hook_layer_stuck_on", f"{phase}: {off['timeouts']} of {off['n']} layer-OFF reads were taken "
+                           f"while state.get still reported the FALD layer ON after {OVERLAY_TIMEOUT_S:g} s (DWM-hook path): "
+                           "those OFF reads may be ON reads", "high")
+        on = [st for st in ("id", "on") if (self.waits.get(st) or {}).get("timeouts")]
+        if on:
+            hook_reasons = [r for r in self.reasons if r.startswith("hook mode:")]
+            result.anomaly("fald_hook_not_running", f"{phase}: the DWM hook never reported the FALD layer running ({on}): "
+                           f"{'; '.join(hook_reasons) or 'no reason reported'} — those reads are NOT identity / ON reads "
+                           f"(last evidence {self.last_evidence})", "high")
+        if any((w or {}).get("unknown") for w in self.waits.values()):
+            result.note(f"{phase}: FALD layer state in the DWM hook unverifiable — {'; '.join(self.reasons)}")
+
+    def _report_overlay(self, result: StageResult, phase: str) -> None:
         off = self.waits.get("off") or {}
         if off.get("timeouts"):
             result.anomaly("overlay_never_slept", f"{phase}: {off['timeouts']} of {off['n']} layer-OFF reads were taken with the overlay "
@@ -376,10 +540,12 @@ class OverlayTracker:
         on = [st for st in ("id", "on") if (self.waits.get(st) or {}).get("timeouts")]
         if on:
             result.anomaly("overlay_never_woke", f"{phase}: the overlay stayed ASLEEP with the FALD layer on ({on}) — the layer is not "
-                           "running (panel file refused for this mode/path, shaders not ready, or DWM-hook mode): those reads "
-                           "are NOT identity / ON reads", "high")
+                           "running (panel file refused for this mode/path, shaders not ready): those reads are NOT identity / "
+                           "ON reads", "high")
         if any((w or {}).get("unknown") for w in self.waits.values()):
             result.note(f"{phase}: overlay state unverifiable — {'; '.join(self.reasons)}")
+
+    def _report_settings(self, result: StageResult, phase: str) -> None:
         if self.temporal_note:
             if "refused" in self.temporal_note or "temporal drive state NOT restored" in " ".join(self.reasons):
                 result.anomaly("temporal_state", f"{phase}: {self.temporal_note}; {'; '.join(r for r in self.reasons if 'temporal' in r)}", "high")
@@ -390,8 +556,6 @@ class OverlayTracker:
                 result.anomaly("starfield_state", f"{phase}: {self.starfield_note}; {'; '.join(r for r in self.reasons if 'starfield' in r)}", "high")
             else:
                 result.note(f"{phase}: {self.starfield_note}")
-        result.metrics["overlay_wait"] = self.summary()
-        result.metrics["off_overlay"] = self.off_overlay()
 
 
 # ----------------------------------------------------------------------------- session (reader + controller)
@@ -533,9 +697,26 @@ def _read_anomalies(result: StageResult, phase: str, patterns: list, states: tup
                        f"files ('rereads'); e.g. {[(b['name'], b['dev_pct'], b.get('rule')) for b in bimodal[:4]]}", "medium")
 
 
+def _resumable_reads(path: Path, patterns: list, meter: list, key: Any) -> dict:
+    """The reads an INCOMPLETE phase file at ``path`` already holds, when it is the same plan (pattern names, in order), read
+    at the same sensor position and for the same ``resume_key`` (e.g. the panel file a verify reads through); else {}."""
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if raw.get("complete") or [p.get("name") for p in raw.get("patterns") or []] != [p.name for p in patterns]:
+        return {}
+    if list(raw.get("meter") or []) != list(meter) or raw.get("resume_key") != key:
+        return {}
+    return {n: r for n, r in _reads_from_file(path).items() if r.xyz is not None}
+
+
 def _run_patterns(s: Session, phase: str, patterns: list, result: StageResult, *, extra_per_read=None,
                   states: tuple = (None,), set_state: Optional[Callable[[Any], None]] = None,
-                  file_meta: Optional[dict[str, Any]] = None) -> dict:
+                  file_meta: Optional[dict[str, Any]] = None, resume: bool = False, resume_key: Any = None,
+                  stop: Optional[Callable[[], bool]] = None) -> dict:
     """Present + read every pattern; write the phase file (patterns + reads + the sensor position they were read at)
     incrementally; emit check-in evidence packets on cadence; honour cancel. Returns name → Read.
 
@@ -545,7 +726,12 @@ def _run_patterns(s: Session, phase: str, patterns: list, result: StageResult, *
     then {state: {name: Read}}. With both "off" and "id", a pattern whose OFF/ID − 1 leaves its field level's running
     median by more than max(1 %, 4·MAD) is re-read in both states once (at most 10 % of the patterns): the pass
     consistent with the median is kept, else the median of both; every read stays in the files (``rereads``).
-    ``file_meta`` (a dict the caller may keep updating) is merged into every file write."""
+    ``file_meta`` (a dict the caller may keep updating) is merged into every file write. Every read carries its
+    timestamp ``t`` (the drift correction interpolates the references in time).
+
+    ``resume``: an INCOMPLETE set of phase files of the same plan, sensor position and ``resume_key`` (an interrupted
+    run of this phase) is picked up — patterns read in every state are kept (``resumed`` in the metrics) and only the
+    rest is read. ``stop()`` returning True ends the phase after the current pattern (files left incomplete, resumable)."""
     from ..fald.profile import Read, ref_means
     import numpy as np
     by_state: dict[Any, dict[str, Read]] = {st: {} for st in states}
@@ -553,6 +739,15 @@ def _run_patterns(s: Session, phase: str, patterns: list, result: StageResult, *
     reads = by_state[states[0]]
     paths = {st: _phase_file(s.ctx, phase if k == 0 else f"{phase}_{st}") for k, st in enumerate(states)}
     meter = list(s.st["fald"]["geometry"]["meter"])
+    done: set[str] = set()
+    if resume:
+        prior = {st: _resumable_reads(paths[st], patterns, meter, resume_key) for st in states}
+        done = {p.name for p in patterns if all(p.name in prior[st] for st in states)}
+        for st in states:
+            by_state[st].update({n: r for n, r in prior[st].items() if n in done})
+        if done:
+            result.metrics["resumed"] = len(done)
+            result.action(f"{phase}: resumed an interrupted run — {len(done)} of {len(patterns)} patterns already read")
     t0 = time.time()
     last_ci = t0
     n = len(patterns)
@@ -568,7 +763,7 @@ def _run_patterns(s: Session, phase: str, patterns: list, result: StageResult, *
 
     def flush(complete: bool = False):
         for st in states:
-            body = {"phase": phase, "state": st, "complete": complete, "meter": meter,
+            body = {"phase": phase, "state": st, "complete": complete, "meter": meter, "resume_key": resume_key,
                     "patterns": [p.as_dict() for p in patterns], "reads": [r.as_dict() for r in by_state[st].values()]}
             body.update(file_meta or {})
             if rereads[st]:
@@ -595,7 +790,7 @@ def _run_patterns(s: Session, phase: str, patterns: list, result: StageResult, *
         xyz, dt, err = s.read(label, p.shapes, p.field, bump)
         if xyz is None:
             xyz, dt, err = s.read(label, p.shapes, p.field, bump)             # one retry
-        rd = Read(p.name, xyz, round(dt + bump, 2), err)
+        rd = Read(p.name, xyz, round(dt + bump, 2), err, round(time.time(), 3))
         print(f"   {label:<30} Y={rd.y if rd.y is not None else float('nan'):10.4f} nits  [{dt:4.1f}s] {p.note}", file=sys.stderr, flush=True)
         return rd
 
@@ -618,8 +813,13 @@ def _run_patterns(s: Session, phase: str, patterns: list, result: StageResult, *
         _read_anomalies(result, phase, patterns, states, by_state, warnings, bimodal, reread_cap)
 
     for i, p in enumerate(patterns):
+        if p.name in done:
+            continue
         if _cancel_requested(s.ctx):
             result.fail("cancelled", f"control.json cancel honoured after {sum(len(v) for v in by_state.values())} reads")
+            finish(complete=False)
+            return by_state if len(states) > 1 else reads
+        if stop is not None and stop():
             finish(complete=False)
             return by_state if len(states) > 1 else reads
         settle_bump = 2.0 if (p.field == (0, 0, 0) and not dark_prev) else 0.0   # zone decay after bright content
@@ -696,7 +896,33 @@ SEAM_OPTIONS = ("abort", "proceed")
 LOCAL_DIMMING_TECH_WORDS = ("mini", "fald", "local", "zone")
 
 
-def panel_class_concern(tech: Optional[str], zones: Any, emission: Optional[str] = None) -> Optional[str]:
+# an EDGE-LIT local-dimming LCD (LED strips along one or two edges: a few columns / rows of long stripe "zones") is no
+# full-array panel: the flow's zone model (a 2-D LED lattice behind the zones) does not describe it
+EDGE_LIT_MAX_LINES = 2           # rows <= 2 or cols <= 2
+EDGE_LIT_MIN_ZONES = 32          # fewer zones in all
+EDGE_LIT_MAX_ASPECT = 4.0        # a zone more than 4x longer than wide (px)
+
+
+def edge_lit_concern(cols: Optional[int], rows: Optional[int], cell_w: Optional[float] = None,
+                     cell_h: Optional[float] = None) -> Optional[str]:
+    """Why the zone grid looks EDGE-LIT (a reason string) or None: ``rows`` or ``cols`` <= 2, fewer than 32 zones, or a
+    zone more than 4x longer than wide (from the panel's resolution, when known). Mechanical tests on the spec-sheet grid;
+    the decision is the LLM's (seam ``fald_profile:panel_class``)."""
+    if not cols or not rows:
+        return None
+    why = []
+    if rows <= EDGE_LIT_MAX_LINES or cols <= EDGE_LIT_MAX_LINES:
+        why.append(f"{cols}x{rows} zones: {min(cols, rows)} line(s) of zones along one axis")
+    if cols * rows < EDGE_LIT_MIN_ZONES:
+        why.append(f"{cols * rows} zones in all (< {EDGE_LIT_MIN_ZONES})")
+    if cell_w and cell_h and max(cell_w / cell_h, cell_h / cell_w) > EDGE_LIT_MAX_ASPECT:
+        why.append(f"{cell_w:.0f}x{cell_h:.0f}-px zones (aspect {max(cell_w / cell_h, cell_h / cell_w):.1f} > {EDGE_LIT_MAX_ASPECT:g})")
+    return "; ".join(why) or None
+
+
+def panel_class_concern(tech: Optional[str], zones: Any, emission: Optional[str] = None, *,
+                        grid: Optional[tuple[int, int]] = None,
+                        cell_px: Optional[tuple[float, float]] = None) -> Optional[str]:
     """Why the FALD profiling flow should NOT run on this panel unasked, from the profile's ``panel`` record (mechanical
     string / number tests only — the decision is the LLM's): ``"oled"`` (~40 min of static windows, a placement aid held
     for minutes and full-white peak windows — burn-in / retention risk, and no backlight zones to model),
@@ -705,19 +931,24 @@ def panel_class_concern(tech: Optional[str], zones: Any, emission: Optional[str]
     A stated ``panel.emission`` (``emission``: ``oled`` / ``backlight_global`` / ``backlight_local``) IS the class:
     the owner's word outranks what the tech string seems to say (a "mini-LED" whose dimming is off and stated
     ``backlight_global`` has no zones to model; an oddly named panel stated ``backlight_local`` passes). Without one:
-    ``panel.tech`` naming OLED, else no ``backlight_zones`` and a tech naming none of mini / FALD / local / zone."""
+    ``panel.tech`` naming OLED, else no ``backlight_zones`` and a tech naming none of mini / FALD / local / zone.
+
+    A panel with local dimming whose zone grid (``grid`` = the run's --zones, ``cell_px`` = its zone size when the
+    resolution is known) looks edge-lit (:func:`edge_lit_concern`) is ``"edge_lit"`` — whatever the stated emission (an
+    edge-lit LCD's dimming IS local, just not full-array; a tech string alone never makes the call)."""
     stated = str(emission or "").strip().lower().replace("-", "_")
     if stated == "oled":
         return "oled"
     if stated == "backlight_global":
         return "no_local_dimming"
-    if stated == "backlight_local":
-        return None
     t = str(tech or "").lower()
-    if "oled" in t:
-        return "oled"
-    if not zones and not any(w in t for w in LOCAL_DIMMING_TECH_WORDS):
-        return "no_local_dimming"
+    if stated != "backlight_local":
+        if "oled" in t:
+            return "oled"
+        if not zones and not any(w in t for w in LOCAL_DIMMING_TECH_WORDS):
+            return "no_local_dimming"
+    if grid is not None and edge_lit_concern(grid[0], grid[1], *(cell_px or (None, None))):
+        return "edge_lit"
     return None
 
 
@@ -799,14 +1030,17 @@ def _seam(args, st: dict[str, Any], result: StageResult, *, key: str, question: 
     return choice
 
 
-def _panel_class_gate(args, st: dict[str, Any], result: StageResult) -> bool:
+def _panel_class_gate(args, st: dict[str, Any], result: StageResult, *, grid: Optional[tuple[int, int]] = None,
+                      cell_px: Optional[tuple[float, float]] = None) -> bool:
     """Seam ``fald_profile:panel_class`` BEFORE anything is entered or shown: an OLED, a panel without local dimming
-    on record, or an unknown panel. True = carry on (a zone-dimmed panel passes silently)."""
+    on record, an edge-lit zone grid (``grid`` / ``cell_px``: the run's --zones and zone size), or an unknown panel.
+    True = carry on (a full-array zone-dimmed panel passes silently)."""
     panel = _target_panel(args)
     emission = panel.get("emission")
-    concern = panel_class_concern(panel["tech"], panel["backlight_zones"], emission)
+    concern = panel_class_concern(panel["tech"], panel["backlight_zones"], emission, grid=grid, cell_px=cell_px)
     if concern is None:
         return True
+    edge_why = edge_lit_concern(grid[0], grid[1], *(cell_px or (None, None))) if (concern == "edge_lit" and grid) else None
     if panel.get("error"):
         concern = "unknown_panel"
     tech, zones = panel["tech"], panel["backlight_zones"]
@@ -818,8 +1052,12 @@ def _panel_class_gate(args, st: dict[str, Any], result: StageResult) -> bool:
                                 "panel without one its register / grid / drive phases (~40 min of static patterns) end "
                                 "in 'no transition' / 'no rings' anomalies"),
            "unknown_panel": (f"a panel the profile does not describe ({panel.get('error')}): whether it is a zone-dimmed "
-                             "LCD, an OLED (burn-in risk) or a panel without local dimming cannot be told")}[concern]
+                             "LCD, an OLED (burn-in risk) or a panel without local dimming cannot be told"),
+           "edge_lit": (f"probably an EDGE-LIT local-dimming LCD ({edge_why}): the flow models a full-array backlight (a 2-D "
+                        "LED lattice behind the zones); an edge-lit panel's stripe zones are not described by it, so ~40 min "
+                        "of patterns would end in a panel file that fits nothing")}[concern]
     fix = ("do not profile an OLED with this flow" if concern == "oled"
+           else "check --zones against the spec sheet: a full-array panel's zone grid" if concern == "edge_lit"
            else "set panel.emission / panel.tech / panel.backlight_zones for this display in the profile")
     stated = f", panel.emission {emission!r}" if emission else ""
     question = (f"{name} (panel.tech {tech!r}, backlight_zones {zones!r}{stated}) is {why}. abort = stop now — nothing "
@@ -829,10 +1067,17 @@ def _panel_class_gate(args, st: dict[str, Any], result: StageResult) -> bool:
     evidence = {"monitor": args.monitor, "display": panel["display"], "tech": tech, "backlight_zones": zones}
     if emission:
         evidence["emission"] = emission
+    if concern == "edge_lit":                        # the grid joins the evidence only for the grid's own concern
+        evidence["zones_grid"] = list(grid)
+        if cell_px:
+            evidence["cell_px"] = [round(float(cell_px[0]), 2), round(float(cell_px[1]), 2)]
     return _seam(args, st, result, key=SEAM_PANEL_CLASS, question=question, recommendation="abort",
                  evidence=evidence,
                  digest={"concern": concern, "profile_source": panel["source"], "error": panel.get("error"),
-                         "local_dimming_words": list(LOCAL_DIMMING_TECH_WORDS)}) == "proceed"
+                         "local_dimming_words": list(LOCAL_DIMMING_TECH_WORDS),
+                         **({"edge_lit": edge_why, "edge_lit_rules": {"max_lines": EDGE_LIT_MAX_LINES, "min_zones": EDGE_LIT_MIN_ZONES,
+                                                                      "max_aspect": EDGE_LIT_MAX_ASPECT}}
+                            if concern == "edge_lit" else {})}) == "proceed"
 
 
 def _cell_pitch_gate(args, st: dict[str, Any], result: StageResult, width: int, height: int, cols: int, rows: int) -> bool:
@@ -862,6 +1107,57 @@ def _cell_pitch_gate(args, st: dict[str, Any], result: StageResult, width: int, 
 
 
 # ----------------------------------------------------------------------------- phases
+INHERIT_PX_MM_TOL = 0.02            # an inherited run's pixel pitch and this run's may differ by this much (rounding)
+
+
+def load_inherit_source(root: Path) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """(source, refusal) for ``--inherit <run dir>``: that run's record (``dlc_state.json`` → ``fald``) must hold a
+    registered sensor (``register`` done) and a fit (``fit`` done, its fit JSON readable). The source carries the
+    geometry, the fit result, its mode / monitor / floor, the nominal meter and the grid phase's step offsets (evidence:
+    the origin the inherited grid check saw; the model's origin stays 0,0)."""
+    root = Path(root)
+    sp = root / _common.DLC_STATE_FILE
+    if not sp.is_file():
+        return None, f"{root} has no {_common.DLC_STATE_FILE} (not a DLC run directory)"
+    try:
+        fald = (json.loads(sp.read_text(encoding="utf-8")) or {}).get("fald") or {}
+    except (OSError, ValueError) as exc:
+        return None, f"{sp} is unreadable: {type(exc).__name__}: {exc}"
+    phases = fald.get("phases") or {}
+    inherited_register = bool(fald.get("inherit"))           # a run that itself inherited never ran register
+    need = ("fit",) if inherited_register else ("register", "fit")
+    missing = [p for p in need if (phases.get(p) or {}).get("status") != "done"]
+    if missing or not fald.get("geometry"):
+        return None, f"{root} is not a completed profiling run (phases not done: {missing or ['preflight']})"
+    fp = Path(fald.get("fit_path") or "")
+    if not fp.is_file():
+        fp = root / "fald" / "fald_fit_result.json"
+    try:
+        fit = json.loads(fp.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"the inherited run's fit result is unreadable ({fp}): {type(exc).__name__}: {exc}"
+    grid = None
+    gp = root / "fald" / "grid.json"
+    if gp.is_file():
+        try:
+            from ..fald.profile import PanelGeometry, grid_step
+            geo = dict(fald["geometry"])
+            geo["meter"] = tuple(geo["meter"])
+            geo["body_mm"] = tuple(geo.get("body_mm", (37.0, 65.0)))
+            sg = PanelGeometry(**geo)
+            gpats, greads = _patterns_from_file(gp), _reads_from_file(gp)
+            a0 = sg.base_params().stat_area0_px2
+            steps = {ax: grid_step(gpats, greads, ax, a0, sg.cell_h if ax == "x" else sg.cell_w) for ax in ("x", "y")}
+            grid = {"origin_x_px": steps["x"].get("offset_px"), "origin_y_px": steps["y"].get("offset_px"),
+                    "ok": bool(steps["x"].get("ok") and steps["y"].get("ok"))}
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            grid = {"error": f"{type(exc).__name__}: {exc}"}
+    return {"root": str(root.resolve()), "geometry": fald["geometry"], "fit": fit, "fit_path": str(fp.resolve()),
+            "mode": fald.get("mode"), "monitor": fald.get("monitor"), "floor_nits": fald.get("floor_nits"),
+            "meter_nominal": fald.get("meter_nominal"), "grid": grid, "quick": bool(fit.get("quick")),
+            "inherited_from": (fald.get("inherit") or {}).get("run")}, None
+
+
 def phase_preflight(args, ctx: RunContext, st: dict[str, Any], result: StageResult) -> None:
     from ..fald.profile import PanelGeometry
     from ..dogegen_window import resolve_monitor_rect
@@ -878,9 +1174,6 @@ def phase_preflight(args, ctx: RunContext, st: dict[str, Any], result: StageResu
     _, bad = _decide_args(args)
     if bad:
         result.block("decide_arg", f"--decide takes KEY=CHOICE[=REASON]; malformed: {bad}")
-        return
-    # panel class FIRST: nothing entered, nothing shown, before an OLED / a panel without local dimming runs a pattern
-    if not _panel_class_gate(args, st, result):
         return
     controller = _common.make_controller(args, ctx)
     alive, state, err = _common.ping_controller(controller)
@@ -910,6 +1203,20 @@ def phase_preflight(args, ctx: RunContext, st: dict[str, Any], result: StageResu
         result.anomaly(*acm)
     # zones + physical size — or, re-entering an existing run (augment / re-verify), the MEASURED geometry as it is
     # (white, SDR gamma, bit depth, sensor position): re-deriving it from the CLI would drop the measurements
+    inherit_dir = getattr(args, "inherit", None)
+    src = None
+    if inherit_dir and getattr(args, "keep_geometry", False):
+        result.block("inherit_arg", "--inherit starts a NEW run; a --keep-geometry re-entry keeps the inheritance it recorded")
+        return
+    if inherit_dir:
+        if args.meter:
+            result.block("inherit_arg", "--inherit takes the sensor position the inherited run REGISTERED (the meter must not "
+                         "have moved since); --meter contradicts it")
+            return
+        src, why = load_inherit_source(Path(inherit_dir))
+        if src is None:
+            result.block("inherit_source", why)
+            return
     if getattr(args, "keep_geometry", False) and st["fald"].get("geometry"):
         g = _geometry(st)
         if (g.width, g.height) != (width, height):
@@ -921,44 +1228,121 @@ def phase_preflight(args, ctx: RunContext, st: dict[str, Any], result: StageResu
             return
         result.action("kept the run's measured geometry (--keep-geometry)")
     else:
+        # the zone grid is the spec sheet's: never a default (a silent 48x48 on any other panel profiled ~40 min of
+        # patterns against the wrong lattice)
+        if not getattr(args, "zones", None):
+            result.block("zones_required", "give --zones COLSxROWS from the panel's spec sheet (the backlight zone grid, e.g. "
+                         "48x48 for the PA32UCXR's 2304 zones); there is no default")
+            return
         try:
             cols, rows = (int(v) for v in str(args.zones).lower().split("x"))
         except ValueError:
             result.block("zones_arg", "--zones must be COLSxROWS (e.g. 48x48 for the PA32UCXR's 2304 zones)")
             return
-        if args.px_mm:
+        if cols <= 0 or rows <= 0:
+            result.block("zones_arg", f"--zones {args.zones}: both counts must be positive")
+            return
+        src_px = float((src or {}).get("geometry", {}).get("px_mm") or 0.0)
+        if args.px_mm is not None:
             px_mm = float(args.px_mm)
-        elif args.diagonal_in:
+        elif args.diagonal_in is not None:
             px_mm = float(args.diagonal_in) * 25.4 / math.hypot(width, height)
+        elif src_px > 0:
+            px_mm = src_px
         else:
             result.block("size_arg", "give --diagonal-in (panel diagonal, inches) or --px-mm")
             return
-        meter = tuple(int(v) for v in str(args.meter or f"{width // 2 - 30},{height // 2 + 30}").split(","))
+        if not math.isfinite(px_mm) or px_mm <= 0:
+            result.block("size_arg", "panel size (--diagonal-in / --px-mm) must be positive")
+            return
+        if src_px > 0 and abs(px_mm / src_px - 1.0) > INHERIT_PX_MM_TOL:
+            result.block("inherit_mismatch", f"pixel pitch {px_mm:.5f} mm differs from the inherited run's {src_px:.5f} mm by more "
+                         f"than {100 * INHERIT_PX_MM_TOL:.0f} % — not the same panel (or a wrong --diagonal-in)")
+            return
+        if src is not None:
+            meter = tuple(int(v) for v in src["geometry"]["meter"])
+        else:
+            meter = tuple(int(v) for v in str(args.meter or f"{width // 2 - 30},{height // 2 + 30}").split(","))
         bit_depth = int(args.bit_depth or (10 if mode == "HDR" else 8))
         g = PanelGeometry(width=width, height=height, cols=cols, rows=rows, px_mm=px_mm, meter=meter,
                           transfer="pq" if mode == "HDR" else "gamma", bit_depth=bit_depth,
                           white_nits=float(args.white_nits or (1000.0 if mode == "HDR" else 120.0)))
-    # the exported lattice, before anything is entered or measured (an inexact pitch used to be only a medium
-    # `cell_not_integer` anomaly — and the C++ loader refused an oversized lattice after the ~40-min run)
+    # panel class (OLED / no local dimming / edge-lit zone grid / unknown panel) and the exported lattice: both before
+    # anything is entered or shown (an inexact pitch used to be only a medium `cell_not_integer` anomaly — and the C++
+    # loader refused an oversized lattice after the ~40-min run)
+    # (the lattice first: a refusal is mechanical — no seam is opened on a grid the loader would refuse anyway)
     if not _cell_pitch_gate(args, st, result, g.width, g.height, g.cols, g.rows):
         return
+    if not _panel_class_gate(args, st, result, grid=(g.cols, g.rows), cell_px=(g.width / g.cols, g.height / g.rows)):
+        return
+    from ..fald.profile import inherit_from_fit, plan_dropped, plan_summary
+    inherit_rec = None
+    if src is not None:
+        inherit_rec, refusal = inherit_from_fit(src["fit"], src["geometry"], g)
+        if inherit_rec is None:
+            result.block("inherit_mismatch", f"cannot inherit {src['root']}: {refusal}")
+            return
+        inherit_rec.update({k: src.get(k) for k in ("root", "mode", "monitor", "fit_path", "floor_nits", "grid", "quick",
+                                                   "inherited_from")})
+        inherit_rec["run"] = inherit_rec.pop("root")
+        inherit_rec["at"] = time.time()
+    keep = bool(getattr(args, "keep_geometry", False))
+    express = bool(getattr(args, "express", False)) or (keep and bool(st["fald"].get("express")))
+    if not keep:
+        st["fald"].pop("inherit", None)
+        if inherit_rec is not None:
+            st["fald"]["inherit"] = inherit_rec
+            if src.get("meter_nominal"):
+                st["fald"]["meter_nominal"] = list(src["meter_nominal"])
+    st["fald"]["express"] = express
+    inherited = bool(st["fald"].get("inherit"))
     st["fald"]["geometry"] = g.as_dict()
     st["fald"]["mode"] = mode
     st["fald"]["monitor"] = args.monitor
     result.metrics.update({"width": width, "height": height, "cols": cols, "rows": rows, "cell_px": [g.cell_w, g.cell_h],
                            "px_mm": round(px_mm, 5), "meter_nominal": list(meter), "bit_depth": bit_depth,
-                           "min_gap_px": [g.min_gap_h, g.min_gap_v], "mode": mode})
-    from ..fald.profile import plan_dropped
-    dropped = plan_dropped(g)
+                           "min_gap_px": [g.min_gap_h, g.min_gap_v], "mode": mode, "express": express,
+                           "plan": plan_summary(g, express=express, inherited=inherited)})
+    if inherited:
+        rec = st["fald"]["inherit"]
+        result.metrics["inherit"] = {k: rec.get(k) for k in ("run", "mode", "meter", "stage_a", "grid")}
+        result.action(f"inherited the panel geometry of {rec.get('run')} ({rec.get('mode')}): sensor {rec.get('meter')}, "
+                      "K_true / aperture / tmin — this run skips register, grid and leak and drive's dark patterns")
+        result.note("an inherited run reads at the inherited run's REGISTERED sensor position: the meter must not have moved "
+                    "since that run (same spot, same contact); if it has, start a run without --inherit")
+        if rec.get("monitor") is not None and rec.get("monitor") != args.monitor:
+            result.note(f"the inherited run profiled monitor {rec.get('monitor')}; this run is monitor {args.monitor} (same "
+                        "resolution and zone grid — check it is the same display)")
+        if rec.get("quick") and not args.simulate:
+            result.anomaly("inherit_quick_fit", f"the inherited fit ({rec.get('fit_path')}) is a --quick smoke fit: its K_true is "
+                           "weakly converged", "medium")
+    ident = getattr(args, "write_identity_panel", None)
+    if ident:
+        from ..fald.profile import export_identity_panel_file
+        try:
+            info = export_identity_panel_file(g, Path(ident))
+        except (OSError, ValueError, RuntimeError) as exc:
+            result.anomaly("identity_panel_failed", f"--write-identity-panel {ident}: {type(exc).__name__}: {exc}", "medium")
+        else:
+            result.add_artifact(Path(ident))
+            result.metrics["identity_panel"] = {"path": str(Path(ident).resolve()), "format": info.get("format"),
+                                                "bytes": info.get("bytes")}
+            result.action(f"wrote an identity panel file (gain 1..1, tmin 0) to {ident}")
+    dropped = plan_dropped(g, express=express)
     if dropped:
         result.anomaly("patterns_off_panel", f"the meter spot loses patterns to the panel edge: {dropped} — move the meter "
                        "toward the centre (one cell inside, not on a cell corner)", "medium")
     # hook / overlay path
     hook = (state or {}).get("hook") or {}
     result.preconditions["hook_active"] = bool(hook.get("active"))
-    if hook.get("active") and not args.simulate:
-        result.anomaly("hook_active", "DesktopLUT is rendering through the DWM hook; the FALD layer (verify phase) runs "
-                       "only in the overlay path — profiling reads are unaffected", "medium")
+    st["fald"]["render_path"] = "hook" if hook_renders(state) else "overlay"
+    result.metrics["render_path"] = st["fald"]["render_path"]
+    if st["fald"]["render_path"] == "hook" and not args.simulate:
+        # (until 2026-12-15 a medium `hook_active` anomaly said the FALD layer ran only in the overlay path: stale since
+        # the layer runs inside the DWM hook — augment / verify follow it there, OverlayTracker / wait_hook_fald)
+        result.note("DesktopLUT renders through the DWM hook: the FALD layer (augment / verify) runs inside the hook; its "
+                    "activation is read from state.get (hook.fald_panels, fald_refusal, fald_core_governor), not from the "
+                    "overlay — profiling reads (layer off) are unaffected")
     # enter the native state: calibration.enter + identity MHC (the probe's FALD_NATIVE=1)
     # `entered` = this run holds an open calibration session (entered, not yet exited): phase_restore gates its
     # exit(restore_snapshot=True) on it, so a --no-native run (which never enters) is not reported as a lost stack.
@@ -1022,9 +1406,18 @@ def phase_preflight(args, ctx: RunContext, st: dict[str, Any], result: StageResu
     result.preconditions["layers_off"] = True
     result.metrics["overlay"] = audit.get("overlay")
     st["fald"]["phases"]["preflight"] = {"status": "done", "at": time.time()}
-    result.advice = {"default_policy_verdict": "proceed_to_register",
-                     "reasons": ["pipe alive, geometry recorded, native state entered, no layer on — the LLM confirms the "
-                                 "meter is placed at the nominal spot with the placement aid before `register`"]}
+    plan = result.metrics["plan"]
+    if inherited:
+        result.advice = {"default_policy_verdict": "proceed_to_drive",
+                         "reasons": ["pipe alive, geometry inherited, native state entered, no layer on — the LLM confirms "
+                                     "the meter has not moved since the inherited run, then `drive` (register, grid and leak "
+                                     f"are inherited); ≈ {plan['minutes_est']:.0f} min of reads"]}
+    else:
+        result.advice = {"default_policy_verdict": "proceed_to_register",
+                         "reasons": ["pipe alive, geometry recorded, native state entered, no layer on — the LLM confirms the "
+                                     "meter is placed at the nominal spot with the placement aid before `register`",
+                                     f"≈ {plan['minutes_est']:.0f} min of reads ({plan['total_reads']})"
+                                     + (" — express plans" if express else "")]}
 
 
 def phase_aid(args, ctx: RunContext, st: dict[str, Any], result: StageResult) -> None:
@@ -1055,11 +1448,40 @@ def _bg_code(code3):
     return (tuple(code3), (0.0, 0.0, 1.0, 1.0))
 
 
-def phase_register(s: Session, result: StageResult) -> None:
-    from ..fald.profile import REG_SPAN_PX, plan_register, register_sensor
+def _express(st: dict[str, Any]) -> bool:
+    return bool(st["fald"].get("express"))
+
+
+def _inherited(st: dict[str, Any]) -> bool:
+    return bool(st["fald"].get("inherit"))
+
+
+def _plan(s: Session, name: str):
+    """The phase's patterns for this run (express / inherited: :func:`dlc.fald.profile.make_plan`)."""
+    from ..fald.profile import make_plan
+    return make_plan(name, _geometry(s.st), express=_express(s.st), inherited=_inherited(s.st))
+
+
+INHERIT_NEXT = {"register": "drive", "grid": "drive", "leak": "rings"}
+
+
+def _inherited_skip(st: dict[str, Any], result: StageResult, phase: str) -> bool:
+    """An inherited run does not run ``phase`` (register / grid / leak: the inherited run measured what they measure).
+    True = skipped (recorded, a note, the advice names the next phase); nothing is shown, no meter is opened."""
+    if not _inherited(st) or phase not in INHERIT_NEXT:
+        return False
+    nxt = INHERIT_NEXT[phase]
+    rec = st["fald"]["inherit"]
+    st["fald"]["phases"][phase] = {"status": "skipped", "at": time.time(), "inherited_from": rec.get("run")}
+    result.note(f"{phase}: inherited from {rec.get('run')} — not measured in this run")
+    result.metrics["inherited"] = True
+    result.advice = {"default_policy_verdict": f"proceed_to_{nxt}", "reasons": [f"{phase} is inherited (--inherit)"]}
+    return True
+
+
+def _transport_check(s: Session, result: StageResult, g) -> bool:
+    """The daemon must draw the THIRD rectangle (stdin transport): False = blocked ``transport``."""
     from ..fald.shapes import transport_check_frame
-    g = _geometry(s.st)
-    # 1) transport: the daemon must draw the THIRD rectangle (stdin transport)
     mid = g.code(0.3 * g.white_nits)
     frame = transport_check_frame(g.width, g.height, g.meter, g.max_code, mid)
     xyz, _, err = s.read("REG:transport", frame, (mid, mid, mid))
@@ -1074,9 +1496,20 @@ def phase_register(s: Session, result: StageResult) -> None:
     if not ok:
         result.block("transport", f"multi-rectangle frame not drawn (read {xyz[1] if xyz else None} nits, expected ≈ {expect:.0f}): "
                      "restart the dogegen daemon with --stdin")
+        return False
+    return True
+
+
+def phase_register(s: Session, result: StageResult) -> None:
+    from ..fald.profile import register_sensor, register_sweep
+    if _inherited_skip(s.st, result, "register"):
+        return
+    g = _geometry(s.st)
+    # 1) transport
+    if not _transport_check(s, result, g):
         return
     # 2) registration: a bright window's edge stepped across the nominal sensor (kernel-free)
-    pats = plan_register(g)
+    pats = _plan(s, "register")
     reads = _run_patterns(s, "register", pats, result)
     if result.status != "ran":
         return
@@ -1117,7 +1550,8 @@ def phase_register(s: Session, result: StageResult) -> None:
     result.metrics.update({"sensor_px": sensor, "nominal_px": list(g.meter), "shift_px": round(shift, 1), "floor_nits": floor,
                            "x": reg["x"], "y": reg["y"],
                            "aperture_est_px": [reg["x"].get("width_10_90_px"), reg["y"].get("width_10_90_px")]})
-    if shift > REG_SPAN_PX - 30:
+    span = register_sweep(g, _express(s.st))[0]
+    if shift > span - 0.3 * span:
         result.anomaly("placement_off", f"sensor registered {shift:.0f} px from the nominal spot (near the sweep's edge) — "
                        "re-check the placement aid or pass --meter with the registered spot and re-run", "medium")
     s.st["fald"]["phases"]["register"] = {"status": "done", "at": time.time()}
@@ -1126,9 +1560,11 @@ def phase_register(s: Session, result: StageResult) -> None:
 
 
 def phase_grid(s: Session, result: StageResult) -> None:
-    from ..fald.profile import plan_grid, grid_step
+    from ..fald.profile import grid_step
+    if _inherited_skip(s.st, result, "grid"):
+        return
     g = _geometry(s.st)
-    pats = plan_grid(g)
+    pats = _plan(s, "grid")
     reads = _run_patterns(s, "grid", pats, result)
     if result.status != "ran":
         return
@@ -1150,9 +1586,14 @@ def phase_grid(s: Session, result: StageResult) -> None:
 
 
 def phase_drive(s: Session, result: StageResult) -> None:
-    from ..fald.profile import (chan_weights_from_reads, drive_curve_from_reads, fit_sdr_gamma, flat_sweep, plan_drive)
+    from ..fald.profile import chan_weights_from_reads, drive_curve_from_reads, fit_sdr_gamma, flat_sweep
     g = _geometry(s.st)
-    pats = plan_drive(g)
+    inherited = _inherited(s.st)
+    if inherited and not (s.st["fald"].get("phases") or {}).get("register", {}).get("status") == "done":
+        # register's transport check did not run in this run: the multi-rectangle frames start here
+        if not _transport_check(s, result, g):
+            return
+    pats = _plan(s, "drive")
     reads = _run_patterns(s, "drive", pats, result)
     if result.status != "ran":
         return
@@ -1160,6 +1601,10 @@ def phase_drive(s: Session, result: StageResult) -> None:
     if not white or white <= 0:
         result.fail("white_unreadable", "the full-field white did not read")
         return
+    if s.st["fald"].get("floor_nits") is None and reads.get("DRV:black") is not None and reads["DRV:black"].y is not None:
+        # no registration in this run (inherited): the full-field black is the meter floor
+        s.st["fald"]["floor_nits"] = float(reads["DRV:black"].y)
+        result.metrics["floor_nits"] = s.st["fald"]["floor_nits"]
     floor = float(s.st["fald"].get("floor_nits") or 0.0)
     cw = chan_weights_from_reads(reads)
     sweep = flat_sweep(g, pats, reads)
@@ -1184,13 +1629,12 @@ def phase_drive(s: Session, result: StageResult) -> None:
         result.anomaly("eotf_off", f"flat fields deviate up to {100 * max(eotf_dev):.0f} % from the coded transfer — "
                        "check the daemon's mode/bit depth and that the panel is in its native state", "medium")
     s.st["fald"]["phases"]["drive"] = {"status": "done", "at": time.time()}
-    result.advice = {"default_policy_verdict": "proceed_to_leak",
+    result.advice = {"default_policy_verdict": "proceed_to_rings" if inherited else "proceed_to_leak",
                      "reasons": [f"white {white:.1f} nits, R/G/B shares {cw}, " + (f"SDR gamma {gamma:.3f}" if gamma else "PQ")]}
 
 
-def _simple_measure_phase(s: Session, result: StageResult, phase: str, planner) -> Optional[dict]:
-    g = _geometry(s.st)
-    pats = planner(g)
+def _simple_measure_phase(s: Session, result: StageResult, phase: str) -> Optional[dict]:
+    pats = _plan(s, phase)
     reads = _run_patterns(s, phase, pats, result)
     if result.status != "ran":
         return None
@@ -1199,8 +1643,9 @@ def _simple_measure_phase(s: Session, result: StageResult, phase: str, planner) 
 
 
 def phase_leak(s: Session, result: StageResult) -> None:
-    from ..fald.profile import plan_leak
-    out = _simple_measure_phase(s, result, "leak", plan_leak)
+    if _inherited_skip(s.st, result, "leak"):
+        return
+    out = _simple_measure_phase(s, result, "leak")
     if not out:
         return
     floor = float(s.st["fald"].get("floor_nits") or 0.004)
@@ -1214,8 +1659,8 @@ def phase_leak(s: Session, result: StageResult) -> None:
 
 
 def phase_rings(s: Session, result: StageResult) -> None:
-    from ..fald.profile import RING_MAIN_NITS, plan_rings, ref_means
-    out = _simple_measure_phase(s, result, "rings", plan_rings)
+    from ..fald.profile import RING_MAIN_NITS, ref_means
+    out = _simple_measure_phase(s, result, "rings")
     if not out:
         return
     refs = ref_means(out["patterns"], out["reads"])
@@ -1322,11 +1767,18 @@ def resolve_k0(k0_arg: Optional[float], *, drive_curve_usable: bool) -> tuple[fl
     return k0, None, None
 
 
-def fit_anomalies(res: dict[str, Any]) -> list[tuple[str, str, str]]:
+def fit_anomalies(res: dict[str, Any], *, quick: bool = False) -> list[tuple[str, str, str]]:
     """(code, detail, severity) the fit raises for the LLM from :func:`dlc.fald.profile.run_fit`'s output: the tmin <-> k
     loop did not converge; Stage A underdetermined (no dark absolute read, or too few items for its fitted params); tmin
-    unstable (a round moved it by more than a factor 1.5, or it sits within 10 % of a bound)."""
+    unstable (a round moved it by more than a factor 1.5, or it sits within 10 % of a bound); a least-squares run that
+    did not converge (``fit_not_converged``; under ``quick`` the small budget — the caller notes it instead) or is
+    ill-conditioned (``fit_ill_conditioned``) from ``fit_warnings``."""
     out = []
+    for w in res.get("fit_warnings") or []:
+        if w.get("kind") == "not_converged" and not quick:
+            out.append(("fit_not_converged", w["detail"], "medium"))
+        elif w.get("kind") == "ill_conditioned":
+            out.append(("fit_ill_conditioned", w["detail"] + " (the held-out report is the evidence that matters)", "medium"))
     cons = res.get("drive_k_consistency") or {}
     if cons and not cons.get("converged"):
         out.append(("drive_k_not_converged", f"Stage A's tmin and Stage B's drive exponent did not agree: {cons.get('reason')} "
@@ -1388,7 +1840,13 @@ def phase_fit(s: Session, result: StageResult) -> None:
     quick = bool(s.args.quick)
     log = (lambda *a: print(*a, file=sys.stderr, flush=True)) if s.args.verbose else (lambda *a: None)
     t0 = time.time()
-    res = run_fit(base, items, quick=quick, knots=s.args.knots, fit_drive_k=not dc, k0=k0, log=log)
+    inherit = s.st["fald"].get("inherit") or {}
+    fixed = dict(inherit.get("stage_a") or {}) or None
+    if fixed:
+        result.action(f"Stage A inherited from {inherit.get('run')}: " + ", ".join(f"{k} {v:.4g}" for k, v in fixed.items()))
+    knot_smooth = getattr(s.args, "knot_smooth", "off") or "off"
+    res = run_fit(base, items, quick=quick, knots=s.args.knots, fit_drive_k=not dc, k0=k0, log=log, knot_smooth=knot_smooth,
+                  fixed_stage_a=fixed)
     # evidence for the export seam: what each candidate pixel-luminance fade does to the measured rings (~45 s per fade
     # on ~100 items at 4K; dim items only — brighter items reuse the no-fade correction). With a knots estimate fitted,
     # BOTH estimates get a report (export --estimate may override the gate); fade_report = the fit's own choice.
@@ -1405,7 +1863,10 @@ def phase_fit(s: Session, result: StageResult) -> None:
                "drive_curve_source": "measured" if dc else "power_law_fit", "k0": None if dc else k0,
                "boost_table": s.st["fald"].get("boost_table"),
                "drive_k_consistency": res.get("drive_k_consistency"), "stage_a_checks": res.get("stage_a_checks"),
-               "area0_source": res.get("area0_source"),
+               "stage_a_groups": res.get("stage_a_groups"), "stage_a_inherited": res.get("stage_a_inherited"),
+               "stage_a_excluded": strip(res.get("stage_a_excluded")), "fit_warnings": res.get("fit_warnings"),
+               "inherit": ({k: inherit.get(k) for k in ("run", "mode", "fit_path", "meter")} if inherit else None),
+               "knot_smooth": knot_smooth, "area0_source": res.get("area0_source"),
                "area0_stage_a": res.get("area0_stage_a"), "area0_stage_b": res.get("area0_stage_b"),
                "abs_report_exported": res.get("abs_report_exported"),
                "stage_a_report": strip(res.get("stage_a_report")), "stage_a_report_at_k0": strip(res.get("stage_a_report_at_k0")),
@@ -1431,12 +1892,22 @@ def phase_fit(s: Session, result: StageResult) -> None:
                            "abs_misses_exported": strip(res.get("abs_report_exported")),
                            "drive_k_consistency": res.get("drive_k_consistency"), "stage_a_checks": res.get("stage_a_checks"),
                            "drive_floor": res.get("drive_floor"), "by_level": res.get("by_level"),
+                           "stage_a_excluded": strip(res.get("stage_a_excluded")), "fit_warnings": res.get("fit_warnings"),
+                           "stage_a_inherited": res.get("stage_a_inherited"),
+                           "diagnostics": {k: (res.get(k) or {}).get("diagnostics") for k in ("stage_a", "stage_b")},
                            "fade_report": {k: v for k, v in fr.items() if k != "items"} if fr else None,
                            "fade_report_other": ({k: v for k, v in (fr_exp if fr is fr_knots else fr_knots).items() if k != "items"}
                                                  if (fr is not None and fr_knots is not None) else None),
                            "elapsed_s": round(time.time() - t0, 1)})
-    for code, detail, severity in fit_anomalies(res):
+    for code, detail, severity in fit_anomalies(res, quick=quick):
         result.anomaly(code, detail, severity)
+    for w in res.get("fit_warnings") or []:
+        if w.get("kind") == "not_converged" and w.get("quick"):
+            result.note(w["detail"])                         # the --quick budget: expected, said, not an anomaly
+    if res.get("stage_a_group_rule") == "boost_groups_kept":
+        result.note("Stage A fitted the hole / peak reads although no boost table is set: without them the other absolute "
+                    "reads cannot pin it (at the meter floor) — K_true / tmin may carry the panel's black-frame boost "
+                    "(--boost-table fits it)")
     sa = res.get("stage_a") or {}
     if sa.get("frozen_reason"):
         result.note(f"Stage A: {sa['frozen_reason']}")
@@ -1580,6 +2051,30 @@ def export_dimmest_grey(fit: dict[str, Any], *, est_kind: Optional[str] = None, 
     return None, "none"
 
 
+def export_out_dir(out: Optional[str], short: str, mode: str) -> Path:
+    """The export directory: ``--out`` as given (a relative ``results/...`` is the DLC folder's ``results``, not the
+    shell's current directory's), else ``<DLC>/results/fald_profile_<name>_<mode>_<date>``."""
+    from ..paths import PROJECT_DIR
+    if not out:
+        return PROJECT_DIR / "results" / f"fald_profile_{short}_{mode}_{time.strftime('%Y-%m-%d')}"
+    p = Path(out)
+    if not p.is_absolute() and p.parts and p.parts[0].lower() == "results":
+        return PROJECT_DIR / p
+    return p
+
+
+def export_overwrite_refusal(bin_path: Path, own_bin: Optional[str], overwrite: bool) -> Optional[str]:
+    """Why an export must not write ``bin_path`` (None = it may): a panel file there that this run did not write (its
+    ``bin_path``) is another run's — the owner may be using it — and is replaced only with ``--overwrite``. A re-export of
+    this run's own file (another fade, another estimate) replaces it."""
+    if overwrite or not Path(bin_path).exists():
+        return None
+    if own_bin and Path(own_bin).resolve() == Path(bin_path).resolve():
+        return None
+    return (f"{bin_path} already exists and was not written by this run: pass --overwrite to replace it, or --name / "
+            "--out for a file of its own")
+
+
 def phase_export(s: Session, result: StageResult) -> None:
     from ..fald.export import export_panel_params
     from ..fald.model import FaldModel
@@ -1657,11 +2152,16 @@ def phase_export(s: Session, result: StageResult) -> None:
         fit["params"]["lum_fade_lo"], fit["params"]["lum_fade_hi"] = lo, hi
         fit["lum_fade_chosen"] = {"lo": lo, "hi": hi, "by": "LLM seam from the fit's fade_report / by_level report"}
         result.action(f"pixel-luminance fade set to {lo:g}..{hi:g} nits")
-    short = s.args.name or "panel"
+    # the default name carries the run's id: two runs on one day no longer write the same results/ file
+    short = s.args.name or f"panel_{s.ctx.root.name}"
     mode = str(s.st["fald"].get("mode") or "HDR").lower()
-    out_dir = Path(s.args.out) if s.args.out else (Path("results") / f"fald_profile_{short}_{mode}_{time.strftime('%Y-%m-%d')}")
+    out_dir = export_out_dir(s.args.out, short, mode)
     out_dir.mkdir(parents=True, exist_ok=True)
     bin_path = (out_dir / f"{short}_{mode}_fald_panel.bin").resolve()
+    why = export_overwrite_refusal(bin_path, s.st["fald"].get("bin_path"), bool(getattr(s.args, "overwrite", False)))
+    if why:
+        result.block("export_exists", why)
+        return
     # the lattice is the MONITOR's frame (fractional zone pitch, docs/fald-fractional-pitch.md), not the model canvas
     # choose_scale rendered the fit on (they differ whenever the frame has no integer-cell canvas)
     geo = s.st["fald"].get("geometry") or {}
@@ -1916,7 +2416,9 @@ def phase_verify(s: Session, result: StageResult) -> None:
         return
 
     # OFF = asleep overlay, identity (debug 4) / ON = awake: every read waits for its path (OverlayTracker); the
-    # OFF / ID / ON order alternates per pattern (off,id,on / on,id,off) so drift and the switch history cancel
+    # OFF / ID / ON order alternates per pattern (off,id,on / on,id,off) so drift and the switch history cancel.
+    # The reads go through _run_patterns: written incrementally (verify<tag>_reads*.json), check-ins, cancel, and an
+    # interrupted verify of the same patterns through the same panel file at the same sensor position RESUMES.
     overlay = OverlayTracker(s, s.args.monitor, mode)
     missing: list = []
     pats = plan_verify_extended(g, missing=missing) if getattr(s.args, "extended", False) else plan_verify(g)
@@ -1924,39 +2426,25 @@ def phase_verify(s: Session, result: StageResult) -> None:
         result.metrics["verify_ext_missing"] = missing
         result.anomaly("verify_roles_missing", f"the extended verify set cannot draw {len(missing)} role(s) at this geometry / meter: "
                        f"{missing}", "medium")
-    rows = []
     order = ("off", "id", "on")
-    zone_rule_status: str | None = None     # boost zone rule 1 (C12b) vs the running build: checked once, on the first ON read
+    zr: dict[str, Any] = {"status": None, "why": None}      # boost zone rule 1 (C12b) vs the running build: checked once, at the first ON
+    meta: dict[str, Any] = {"bin": bin_path}
+
+    def set_state(state):
+        overlay.set(state)
+        meta.update(overlay.file_meta())
+        if state == "on" and zr["status"] is None and not s.simulated:
+            zr["status"], zr["why"] = zone_rule_dump_check(ctl, s.args.monitor, mode, bin_path, _out_dir(s.ctx) / "verify_zone_rule_dump",
+                                                           sleep=s.sleep, now=s.now)
+            result.metrics["zone_rule_check"] = zr["status"]
+            if zr["status"] == "unconfirmed":
+                result.anomaly("zone_rule_unconfirmed", str(zr["why"]), "medium")
+
+    tag = ("_ext" if getattr(s.args, "extended", False) else "")
+    stem = f"verify{tag}" if not alt_bin else f"verify{tag}_{Path(bin_path).stem}"
     try:
-        for i, p in enumerate(pats):
-            if _cancel_requested(s.ctx):
-                result.fail("cancelled", "control.json cancel honoured")
-                break
-            ys: dict[str, Any] = {}
-            for st in (order if i % 2 == 0 else order[::-1]):
-                overlay.set(st)
-                ys[st] = s.read(f"{p.name} {st.upper()}", p.shapes, p.field)[0]
-                if st == "on" and zone_rule_status is None and not s.simulated:
-                    zone_rule_status, zr_why = zone_rule_dump_check(ctl, s.args.monitor, mode, bin_path, _out_dir(s.ctx) / "verify_zone_rule_dump",
-                                                                    sleep=s.sleep, now=s.now)
-                    result.metrics["zone_rule_check"] = zone_rule_status
-                    if zone_rule_status == "unconfirmed":
-                        result.anomaly("zone_rule_unconfirmed", str(zr_why), "medium")
-            if zone_rule_status == "legacy":
-                # deterministic: the file says rule 1, the exe's dump has no / another rule — every ON read is the wrong layer
-                result.block("layer_unavailable", str(zr_why))
-                break
-            y_off, y_id, y_on = ys["off"], ys["id"], ys["on"]
-            img = model.render(p.shapes)
-            cm = g.canvas_meter(params)
-            pred_off = float(model.meter_img(img, cm).sum())
-            pred_on = float(model.meter_img(correct_image(shader, img)["req"], cm).sum())
-            rows.append({"name": p.name, "kind": p.kind, "ref": p.ref, "off": y_off[1] if y_off else None,
-                         "id": y_id[1] if y_id else None, "on": y_on[1] if y_on else None,
-                         "pred_off": pred_off, "pred_on": pred_on, "meta": p.meta})
-            print(f"   {p.name:<16} OFF {rows[-1]['off']}  ID {rows[-1]['id']}  ON {rows[-1]['on']}  (model OFF {pred_off:.3f} ON {pred_on:.3f})", file=sys.stderr, flush=True)
-            if i % 4 == 3:
-                _check_in(s.events, phase="verify", seq=i // 4 + 1, reads=3 * (i + 1), of=3 * len(pats), last=p.name)
+        by_state = _run_patterns(s, f"{stem}_reads", pats, result, states=order, set_state=set_state, file_meta=meta,
+                                 resume=True, resume_key=bin_path, stop=lambda: zr["status"] == "legacy")
     finally:
         try:
             ctl.set_layers(s.args.monitor, mode, fald=False)          # the layer OFF first, whatever else fails
@@ -1967,6 +2455,21 @@ def phase_verify(s: Session, result: StageResult) -> None:
         except Exception:  # noqa: BLE001
             pass
         overlay.restore()
+    if zr["status"] == "legacy":
+        # deterministic: the file says rule 1, the exe's dump has no / another rule — every ON read is the wrong layer
+        result.block("layer_unavailable", str(zr["why"]))
+    cm = g.canvas_meter(params)
+    rows = []
+    for p in pats:
+        got = {st: by_state[st].get(p.name) for st in order}
+        if not any(got.values()):
+            continue
+        img = model.render(p.shapes)
+        pred_off = float(model.meter_img(img, cm).sum())
+        pred_on = float(model.meter_img(correct_image(shader, img)["req"], cm).sum())
+        y = {st: (got[st].y if got[st] is not None else None) for st in order}
+        rows.append({"name": p.name, "kind": p.kind, "ref": p.ref, "off": y["off"], "id": y["id"], "on": y["on"],
+                     "pred_off": pred_off, "pred_on": pred_on, "meta": p.meta})
     overlay.report(result, "verify")
     # scorecard: ring ratios ON/flat vs ID/flat (the layer's job is ON/flat → 1)
     flats = {r["name"]: r for r in rows if r["kind"] == "aux"}
@@ -1978,8 +2481,7 @@ def phase_verify(s: Session, result: StageResult) -> None:
         card.append({"name": r["name"], "off_vs_flat": r["off"] / f["off"] - 1.0, "id_vs_flat": r["id"] / f["id"] - 1.0,
                      "on_vs_flat": r["on"] / f["on"] - 1.0, "model_off": r["pred_off"] / f["pred_off"] - 1.0,
                      "model_on": r["pred_on"] / f["pred_on"] - 1.0})
-    tag = ("_ext" if getattr(s.args, "extended", False) else "")
-    vpath = _out_dir(s.ctx) / (f"verify{tag}.json" if not alt_bin else f"verify{tag}_{Path(bin_path).stem}.json")
+    vpath = _out_dir(s.ctx) / f"{stem}.json"
     atomic_write_text(vpath, json.dumps({"rows": rows, "scorecard": card, **overlay.file_meta()}, indent=1, default=float))
     result.add_artifact(vpath)
     result.metrics["scorecard"] = card
@@ -2054,6 +2556,37 @@ def phase_restore(s: Session, result: StageResult) -> None:
 
 
 # ----------------------------------------------------------------------------- entry
+def monitor_given(argv: Optional[list[str]]) -> bool:
+    """Whether ``--monitor`` was on the command line (argparse cannot tell an explicit 0 from its default 0)."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    return any(a == "--monitor" or a.startswith("--monitor=") for a in args)
+
+
+def _resolve_monitor(args, st: dict[str, Any], result: StageResult) -> bool:
+    """Every phase after preflight runs on the monitor preflight profiled (``st["fald"]["monitor"]``): a phase called
+    without ``--monitor`` takes it (the base parser's default 0 is not a choice — on a run profiled on monitor 1 every
+    later phase used to switch monitor 0's layers and read through it); an explicit ``--monitor`` that disagrees is
+    refused. ``args.monitor_explicit`` = the CLI said so (:func:`main`); absent (a programmatic caller) = ``args.monitor``
+    is the caller's choice. A run recorded before the monitor was (no ``monitor``) keeps ``args.monitor``."""
+    recorded = st["fald"].get("monitor")
+    if recorded is None:
+        return True
+    recorded = int(recorded)
+    explicit = getattr(args, "monitor_explicit", None)
+    if explicit is None:
+        explicit = getattr(args, "monitor", None) is not None
+    current = getattr(args, "monitor", None)
+    if explicit and current is not None and int(current) != recorded:
+        result.block("monitor_mismatch", f"--monitor {current} but this run was profiled on monitor {recorded} (preflight): "
+                     f"drop --monitor (every phase follows the run's monitor) or start a new run for monitor {current}")
+        return False
+    if current is None or int(current) != recorded:
+        result.note(f"monitor {recorded} (the run's, recorded at preflight; --monitor not given)")
+    args.monitor = recorded
+    result.metrics.setdefault("monitor", recorded)
+    return True
+
+
 def build(args, ctx: RunContext) -> StageResult:
     phase = args.phase
     result = StageResult(f"{STAGE}-{phase}")        # no ":" — on Windows it would write an NTFS alternate data stream
@@ -2066,8 +2599,13 @@ def build(args, ctx: RunContext) -> StageResult:
     if "geometry" not in st["fald"]:
         result.block("no_preflight", "run --phase preflight first (it records the panel geometry and enters the native state)")
         return result
+    if not _resolve_monitor(args, st, result):
+        return result
     if phase == "aid":
         phase_aid(args, ctx, st, result)
+        return result
+    if _inherited_skip(st, result, phase):           # before any session: nothing shown, no meter opened
+        _save(ctx, st)
         return result
     need_meter = phase in MEASURE_PHASES
     try:
@@ -2096,7 +2634,16 @@ def build(args, ctx: RunContext) -> StageResult:
 def main(argv: list[str] | None = None) -> int:
     parser = _common.base_parser("DLC fald-profile: meter-only mini-LED local-dimming panel profiling (one phase per call)")
     parser.add_argument("--phase", required=True, choices=PHASES)
-    parser.add_argument("--zones", default="48x48", help="spec-sheet zone grid COLSxROWS (preflight)")
+    parser.add_argument("--zones", default=None, help="spec-sheet zone grid COLSxROWS (preflight; REQUIRED for a new run — no default)")
+    parser.add_argument("--inherit", default=None, metavar="RUN_DIR",
+                        help="preflight: inherit a completed run's panel geometry (registered sensor, K_true, aperture, tmin) "
+                             "for an SDR run of the same display, meter unmoved: register / grid / leak are skipped")
+    parser.add_argument("--express", action="store_true", help="preflight: thinned plans (~16 min of reads instead of ~21 on the "
+                        "PA32; Stage A/B identifiable, held-out set and verify kept whole) — remembered by the run")
+    parser.add_argument("--write-identity-panel", default=None, dest="write_identity_panel", metavar="PATH",
+                        help="preflight: also write an IDENTITY panel file (gain 1..1, tmin 0) for this geometry to PATH")
+    parser.add_argument("--knot-smooth", default="off", choices=("off", "cv"), dest="knot_smooth",
+                        help="fit: the knots' second-difference smoothness weight, chosen by K-fold CV on training reads (cv)")
     parser.add_argument("--diagonal-in", type=float, default=None, dest="diagonal_in", help="panel diagonal in inches (preflight)")
     parser.add_argument("--px-mm", type=float, default=None, dest="px_mm", help="pixel pitch in mm (alternative to --diagonal-in)")
     parser.add_argument("--meter", default=None, help="nominal sensor position X,Y px (preflight; default: near the centre, inside one cell)")
@@ -2135,7 +2682,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--decide", action="append", default=[], metavar="KEY=CHOICE[=REASON]",
                         help=f"preflight: answer a seam (repeatable; {SEAM_PANEL_CLASS} / {SEAM_CELL_PITCH} = abort|proceed), "
                              "e.g. --decide 'fald_profile:cell_pitch=proceed=owner accepts the uncovered strip'")
+    parser.add_argument("--overwrite", action="store_true",
+                        help="export: replace an existing panel file of the same name written by ANOTHER run (default: refused)")
     args = parser.parse_args(argv)
+    args.monitor_explicit = monitor_given(argv)
     ctx = _common.resolve_run(args, create=(args.phase == "preflight"))
     args.run = ctx.root
     result = build(args, ctx)

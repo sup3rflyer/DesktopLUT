@@ -836,7 +836,9 @@
        "fald_core_governor": {
         "active": false,
         "state": "idle"
-       }
+       },
+       "fald_refusal": "none",
+       "fald_twin_drops": 0
       },
       "hook": {
        "active": true
@@ -1759,7 +1761,9 @@
        "fald_core_governor": {
         "active": false,
         "state": "idle"
-       }
+       },
+       "fald_refusal": "none",
+       "fald_twin_drops": 0
       },
       "hook": {
        "active": true
@@ -2680,7 +2684,9 @@
        "fald_core_governor": {
         "active": false,
         "state": "idle"
-       }
+       },
+       "fald_refusal": "none",
+       "fald_twin_drops": 0
       },
       "hook": {
        "active": true
@@ -3027,7 +3033,9 @@
       "fald_core_governor": {
        "active": false,
        "state": "idle"
-      }
+      },
+      "fald_refusal": "none",
+      "fald_twin_drops": 0
      },
      "cube": "bypassed",
      "patch": "100 % window on black, time-bracketed against 60 Hz",

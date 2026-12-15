@@ -84,7 +84,7 @@ inline bool FaldCore2CapFits(unsigned int cols, unsigned int rows, unsigned int 
     return cols * sub <= FALD_CORE2_SCAN_MAX && rows * sub <= FALD_CORE2_SCAN_MAX;
 }
 
-// The HLSL declarations (FaldCoreCB b3, t40, t41, t48, CoreGain, CoreW) are g_faldCommonSource's third seam
+// The HLSL declarations (FaldCoreCB b3, t40, t41, t48, CoreGain, CoreW) are g_faldCommonSource's fourth seam
 // (fald_shader.h): every pass compiles with them; the core's own kernels are compiled from g_faldCommonSource + theirs.
 
 // Process-global shaders (Z1, Z2, C1, CX, CY), compiled from `common` (g_faldCommonSource) + the core source.

@@ -252,9 +252,12 @@ def test_cpp_and_hlsl_carry_the_same_law():
     assert "g_ctx->CSSetShader(g_clockCS, nullptr, 0);" in hook and "g_clockMeanCS" not in hook
     assert "g_faldTemporalSource" not in sh
     # FillCB puts the six words where the HLSL declares them (test_fald_transfer holds the offsets against the compiler)
-    for src, v in ((cpp, "r"), (hook, "m")):
-        assert f"f[66] = {v}->clkW[0]; f[67] = {v}->clkW[1];" in src
-        assert f"f[68] = {v}->clkFactor[0]; f[69] = {v}->clkFactor[1]; f[70] = {v}->clkFactor[2]; f[71] = {v}->clkFactor[3];" in src
+    # Both hosts pack words 66-71 through the shared packer (shared/fald_d3d.h FaldFillCBWords).
+    d3d_h = (_SHARED / "fald_d3d.h").read_text(encoding="utf-8")
+    assert "f[66] = in.clkW[0]; f[67] = in.clkW[1];" in d3d_h
+    assert "f[68] = in.clkFactor[0]; f[69] = in.clkFactor[1]; f[70] = in.clkFactor[2]; f[71] = in.clkFactor[3];" in d3d_h
+    for src in (cpp, hook):
+        assert "FaldFillCBWords(in, words);" in src
 
 
 # ------------------------------------------------------------------------------------------ the clock at rest

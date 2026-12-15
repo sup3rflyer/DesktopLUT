@@ -10,7 +10,8 @@
 // it from the study's cached frames; the variable keeps its historical name, every opt-in WARP case reads it).
 // FALD_TEST_LAYER_RECORD=<file> writes the manifest; FALD_TEST_LAYER_REF=<file> checks it: every line both have must be
 // equal; lines only one side has are counted and listed (a removed texture, a run the other build's matrix lacks), and
-// fail the case only with FALD_TEST_LAYER_STRICT=1. Without FALD_TEST_FADE_DIR the cases check nothing (opt-in).
+// fail the case only with FALD_TEST_LAYER_STRICT=1. Without FALD_TEST_FADE_DIR the WARP cases check nothing (opt-in) and
+// report SKIPPED; the starfield-clamp case at the end is pure and always runs.
 // FALD_TEST_LAYER_DISASM=<dir> writes the disassembly of every layer pass as InitFaldShaders compiles it (a second way to
 // compare two builds: an unchanged pass compiles to the same instructions).
 #include "doctest.h"
@@ -19,14 +20,17 @@
 #include "../src/globals.h"
 #include "../shared/fald_shader.h"
 #include "../shared/fald_core2.h"       // the always-on core: the mode (FALD_TEST_CORE_MODE) and its test seam
+#include "../shared/fald_panel.h"      // FaldSanitizeStarfieldFields (the pure case at the end)
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <string>
@@ -273,7 +277,7 @@ std::map<std::string, std::string> LgReadManifest(const std::string& path) {
 
 TEST_CASE("FALD layer gate: every field and the output hash as the reference build's (WARP; FALD_TEST_FADE_DIR)") {
     const std::string cellDir = LgEnv("FALD_TEST_FADE_DIR");
-    if (cellDir.empty()) return;
+    if (cellDir.empty()) { MESSAGE("SKIPPED (local fixture absent): FALD_TEST_FADE_DIR not set"); return; }
     const std::string record = LgEnv("FALD_TEST_LAYER_RECORD"), ref = LgEnv("FALD_TEST_LAYER_REF");
     const bool strict = LgEnv("FALD_TEST_LAYER_STRICT") == "1";
     const std::vector<LgCell> cells = LgReadCells(cellDir);
@@ -323,7 +327,7 @@ TEST_CASE("FALD layer gate: every field and the output hash as the reference bui
 // path to main's three passes as well; this case keeps the fallback path — a sigma over FALD_GAIN_BLUR_RMAX — honest).
 TEST_CASE("FALD gain + blur: the fused pass equals the three passes byte for byte (WARP; FALD_TEST_FADE_DIR)") {
     const std::string cellDir = LgEnv("FALD_TEST_FADE_DIR");
-    if (cellDir.empty()) return;
+    if (cellDir.empty()) { MESSAGE("SKIPPED (local fixture absent): FALD_TEST_FADE_DIR not set"); return; }
     const std::wstring C = LgOwnerPanel(L"DLC\\results\\fald_candidate_2026-10-09\\candidate_C_fade3_only.bin");
     REQUIRE_FALSE(C.empty());
     LgWarp w;
@@ -379,4 +383,90 @@ TEST_CASE("FALD layer: no `precise` in the layer's compiled passes") {
         if (!dir.empty()) CHECK(LgWriteText(dir + "/" + p.name + ".asm", text));
         dis->Release(); blob->Release();
     }
+}
+
+// FaldSanitizeStarfieldFields (shared/fald_panel.h), the one clamp both paths apply to the starfield settings: whatever
+// arrives — NaN, +-Inf, huge or negative finite values, inverted smoothstep pairs (also with the hi end NaN), reaches
+// that would size a shader loop past its bound — leaves finite values inside the documented ranges, hi >= lo, the reaches
+// bounded; a value already in range (the defaults, any in-range setting) comes back unchanged. Pure, always on.
+namespace {
+struct LgStar {
+    float even = 0.8f, gain = 1.0f, sigma = 0.0f, keep = 100.0f, cap = 0.0f, strength = 1.0f;
+    float areaLo = 40.0f, areaHi = 160.0f, peakHi = 0.0f, nbLo = 0.15f, nbHi = 0.30f;
+    unsigned int reach = 2, evenReach = 8;
+    void Sanitize() {
+        FaldSanitizeStarfieldFields(even, gain, sigma, keep, cap, strength, areaLo, areaHi, peakHi, nbLo, nbHi, reach, evenReach);
+    }
+    bool operator==(const LgStar& o) const {
+        return std::memcmp(this, &o, sizeof(LgStar)) == 0;
+    }
+};
+bool LgStarValid(const LgStar& s, std::string& why) {
+    auto in = [&](float v, float lo, float hi, const char* name) {
+        if (!std::isfinite(v) || v < lo || v > hi) { why += std::string(name) + " "; return false; }
+        return true;
+    };
+    bool ok = in(s.even, 0, 1, "even") & in(s.gain, 0.05f, 2, "targetGain") & in(s.sigma, 0, 4, "targetSigma")
+            & in(s.keep, 0, 10000, "keepNits") & in(s.cap, 0, 10000, "capNits") & in(s.strength, 0, 1, "strength")
+            & in(s.areaLo, 0, 1e6f, "areaLo") & in(s.areaHi, 0, 1e6f, "areaHi") & in(s.peakHi, 0, 10000, "peakHi")
+            & in(s.nbLo, 0, 1, "nbLo") & in(s.nbHi, 0, 1, "nbHi");
+    if (!(s.areaHi >= s.areaLo)) { why += "areaHi<areaLo "; ok = false; }
+    if (!(s.nbHi >= s.nbLo)) { why += "nbHi<nbLo "; ok = false; }
+    if (s.reach > FALD_STAR_REACH_MAX) { why += "reach "; ok = false; }
+    if (s.evenReach > FALD_STAR_EVEN_REACH_MAX) { why += "evenReach "; ok = false; }
+    return ok;
+}
+}  // namespace
+
+TEST_CASE("FALD starfield settings: the shared clamp keeps every field finite, in range and ordered (pure)") {
+    const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+    // in range: unchanged (the defaults, and non-default values inside every range)
+    {
+        LgStar d; const LgStar before = d; d.Sanitize();
+        CHECK(d == before);
+        LgStar s; s.even = 0.3f; s.gain = 1.7f; s.sigma = 2.5f; s.keep = 250.0f; s.cap = 900.0f; s.strength = 0.4f;
+        s.areaLo = 12.0f; s.areaHi = 12.0f; s.peakHi = 600.0f; s.nbLo = 0.0f; s.nbHi = 1.0f; s.reach = 4; s.evenReach = 12;
+        const LgStar b2 = s; s.Sanitize();
+        CHECK(s == b2);
+    }
+    // every float NaN: the defaults
+    {
+        LgStar s; s.even = s.gain = s.sigma = s.keep = s.cap = s.strength = nan;
+        s.areaLo = s.areaHi = s.peakHi = s.nbLo = s.nbHi = nan;
+        s.Sanitize();
+        LgStar d;
+        CHECK(s == d);
+    }
+    struct Case { const char* what; void (*set)(LgStar&); };
+    const Case cases[] = {
+        { "every float +Inf", [](LgStar& s) { const float i = std::numeric_limits<float>::infinity();
+              s.even = s.gain = s.sigma = s.keep = s.cap = s.strength = s.areaLo = s.areaHi = s.peakHi = s.nbLo = s.nbHi = i; } },
+        { "every float -Inf", [](LgStar& s) { const float i = -std::numeric_limits<float>::infinity();
+              s.even = s.gain = s.sigma = s.keep = s.cap = s.strength = s.areaLo = s.areaHi = s.peakHi = s.nbLo = s.nbHi = i; } },
+        { "huge finite", [](LgStar& s) { s.even = s.gain = s.sigma = s.keep = s.cap = s.strength = s.areaLo = s.areaHi = s.peakHi
+              = s.nbLo = s.nbHi = 3.0e38f; } },
+        { "negative finite", [](LgStar& s) { s.even = s.gain = s.sigma = s.keep = s.cap = s.strength = s.areaLo = s.areaHi = s.peakHi
+              = s.nbLo = s.nbHi = -5.0f; } },
+        { "areaLo > areaHi", [](LgStar& s) { s.areaLo = 500.0f; s.areaHi = 200.0f; } },
+        { "areaHi NaN with areaLo > its default", [](LgStar& s) { s.areaLo = 300.0f; s.areaHi = std::numeric_limits<float>::quiet_NaN(); } },
+        { "areaLo +Inf", [](LgStar& s) { s.areaLo = std::numeric_limits<float>::infinity(); } },
+        { "nbLo > nbHi", [](LgStar& s) { s.nbLo = 0.9f; s.nbHi = 0.2f; } },
+        { "nbHi NaN with nbLo > its default", [](LgStar& s) { s.nbLo = 0.5f; s.nbHi = std::numeric_limits<float>::quiet_NaN(); } },
+        { "reaches out of range", [](LgStar& s) { s.reach = 1000u; s.evenReach = 0xFFFFFFFFu; } },
+        { "reaches just past the bound", [](LgStar& s) { s.reach = FALD_STAR_REACH_MAX + 1; s.evenReach = FALD_STAR_EVEN_REACH_MAX + 1; } },
+    };
+    for (const Case& c : cases) {
+        LgStar s; c.set(s); s.Sanitize();
+        std::string why;
+        CHECK_MESSAGE(LgStarValid(s, why), c.what << ": " << why);
+        LgStar again = s; again.Sanitize();
+        CHECK_MESSAGE(again == s, c.what << ": a sanitised value must be a fixed point");
+    }
+    // the specifics
+    { LgStar s; s.areaLo = 300.0f; s.areaHi = nan; s.Sanitize(); CHECK(s.areaLo == 300.0f); CHECK(s.areaHi == 300.0f); }
+    { LgStar s; s.areaLo = 500.0f; s.areaHi = 200.0f; s.Sanitize(); CHECK(s.areaHi == 500.0f); }
+    { LgStar s; s.nbLo = 0.5f; s.nbHi = nan; s.Sanitize(); CHECK(s.nbLo == 0.5f); CHECK(s.nbHi == 0.5f); }
+    { LgStar s; s.reach = 1000u; s.evenReach = 0xFFFFFFFFu; s.Sanitize();
+      CHECK(s.reach == FALD_STAR_REACH_MAX); CHECK(s.evenReach == FALD_STAR_EVEN_REACH_MAX); }
+    { LgStar s; s.even = inf; s.gain = -inf; s.Sanitize(); CHECK(s.even == 1.0f); CHECK(s.gain == 0.05f); }
 }

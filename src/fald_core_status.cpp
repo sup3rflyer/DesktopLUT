@@ -24,6 +24,11 @@ std::map<std::pair<int, bool>, FaldCoreGovReport> g_overlay;   // (monitor index
 void Extra(FaldCoreGovReport& r, uint32_t extra) {   // dwm_hook_config.h DwmHookFaldCoreExtra
     r.convSo = DwmHookFaldCoreExtraSo(extra); r.convTune = DwmHookFaldCoreExtraTune(extra);
     r.coreMode = DwmHookFaldCoreExtraCoreMode(extra); r.coreOn = DwmHookFaldCoreExtraCoreOn(extra) != 0;
+    r.refusal = DwmHookFaldCoreExtraRefusal(extra); r.twinDrops = DwmHookFaldCoreExtraTwinDrops(extra);
+}
+
+std::wstring Widen(const std::string& s) {   // the parser's error texts are ASCII
+    return std::wstring(s.begin(), s.end());
 }
 
 FaldCoreGovReport FromStatus(const FaldCoreGovernorStatus& st, uint32_t extra) {
@@ -89,20 +94,146 @@ bool FaldCoreGovReportFor(int monitorIndex, HMONITOR hmon, bool hdr, FaldCoreGov
     return true;
 }
 
+const char* FaldRefusalCode(uint32_t refusal) {
+    switch (refusal) {
+    case DWM_HOOK_FALD_REFUSAL_NONE:         return "none";
+    case DWM_HOOK_FALD_REFUSAL_NO_FILE:      return "no_file";
+    case DWM_HOOK_FALD_REFUSAL_BAD_FILE:     return "bad_file";
+    case DWM_HOOK_FALD_REFUSAL_LATTICE:      return "lattice_mismatch";
+    case DWM_HOOK_FALD_REFUSAL_TWIN_ROUTING: return "twin_routing_unconfirmed";
+    case DWM_HOOK_FALD_REFUSAL_BUILD_FAILED: return "build_failed";
+    case DWM_HOOK_FALD_REFUSAL_LEGACY_SDR:   return "legacy_sdr";
+    default:                                 return "unknown";
+    }
+}
+
+std::wstring FaldRefusalSummary(uint32_t refusal) {
+    switch (refusal) {
+    case DWM_HOOK_FALD_REFUSAL_NONE:         return {};
+    case DWM_HOOK_FALD_REFUSAL_NO_FILE:      return L"PANEL FILE MISSING";
+    case DWM_HOOK_FALD_REFUSAL_BAD_FILE:     return L"PANEL FILE UNUSABLE";
+    case DWM_HOOK_FALD_REFUSAL_LATTICE:      return L"LATTICE DOES NOT FIT DISPLAY";
+    case DWM_HOOK_FALD_REFUSAL_TWIN_ROUTING: return L"TWIN ROUTING UNCONFIRMED (Settings > ENGINE)";
+    case DWM_HOOK_FALD_REFUSAL_BUILD_FAILED: return L"GPU SETUP FAILED";
+    case DWM_HOOK_FALD_REFUSAL_LEGACY_SDR:   return L"LEGACY SDR (ACM OR HDR ONLY)";
+    default:                                 return L"NOT RUNNING";
+    }
+}
+
+std::wstring FaldRefusalExplain(uint32_t refusal) {
+    switch (refusal) {
+    case DWM_HOOK_FALD_REFUSAL_NONE:
+        return {};
+    case DWM_HOOK_FALD_REFUSAL_NO_FILE:
+        return L"FALD is not running: the panel file is not there (moved or deleted). BROWSE to it again.";
+    case DWM_HOOK_FALD_REFUSAL_BAD_FILE:
+        return L"FALD is not running: the panel file cannot be read, is not a FALD panel file, or was profiled in the other mode.\n"
+               L"Export it again with DLC, or BROWSE to the file made for this mode.";
+    case DWM_HOOK_FALD_REFUSAL_LATTICE:
+        return L"FALD is not running: the panel file's zone lattice does not fit this display's resolution.\n"
+               L"Run the display at the resolution it was profiled at, or profile it again.";
+    case DWM_HOOK_FALD_REFUSAL_TWIN_ROUTING:
+        return L"FALD is not running: this display has an identical twin and the hook's routing to it is not confirmed.\n"
+               L"Confirm the routing in Settings > ENGINE.";
+    case DWM_HOOK_FALD_REFUSAL_BUILD_FAILED:
+        return L"FALD is not running: its GPU resources could not be created. Restart the live layers; the Events log has the detail.";
+    case DWM_HOOK_FALD_REFUSAL_LEGACY_SDR:
+        return L"FALD is not running: it needs an FP16 desktop (HDR, or SDR with Windows 'Automatically manage color for apps' "
+               L"enabled in Settings > System > Display > Color management).";
+    default:
+        return L"FALD is not running (a refusal this build does not know).";
+    }
+}
+
+std::wstring FaldPanelFileSummary(const FaldPanelParams& p) {
+    const wchar_t* dot = L" \u00B7 ";   // the interface's fonts carry U+00B7 (the DLC tab's rows use it)
+    wchar_t b[64] = {};
+    swprintf_s(b, L"%ux%u zones", p.cols, p.rows);
+    std::wstring s = b;
+    if (p.transfer == FALD_TRANSFER_GAMMA) {
+        if (p.sdrGamma > 0.0f) swprintf_s(b, L"SDR (gamma %.2f)", p.sdrGamma);
+        else swprintf_s(b, L"SDR (gamma)");
+        s += dot;
+        s += b;
+    } else {
+        s += dot;
+        s += L"HDR (PQ)";
+    }
+    s += dot;
+    s += p.statKind == FALD_STAT_CTXPOW ? L"context" : L"area";
+    if (p.hasBoost && p.boostN > 0u) { s += dot; s += L"boost"; }
+    if (p.hasPedColour) { s += dot; s += L"colour pedestal"; }
+    return s;
+}
+
+uint32_t FaldPanelFileRefusal(const std::wstring& path, bool hdr, int width, int height, std::wstring* why,
+                              std::wstring* summary) {
+    auto say = [why](uint32_t code, std::wstring text) {
+        if (why) *why = std::move(text);
+        return code;
+    };
+    if (summary) summary->clear();
+    if (path.empty()) return say(DWM_HOOK_FALD_REFUSAL_NO_FILE, L"FALD: no panel file");
+    const DWORD attr = GetFileAttributesW(path.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY))
+        return say(DWM_HOOK_FALD_REFUSAL_NO_FILE, L"FALD: the panel file is not there - " + path);
+    FaldPanelParams p;
+    std::string err;
+    if (!LoadFaldPanelParams(path, p, err))
+        return say(DWM_HOOK_FALD_REFUSAL_BAD_FILE,
+                   L"FALD: not a usable panel file" + (err.empty() ? std::wstring() : L" (" + Widen(err) + L")"));
+    if (summary) *summary = FaldPanelFileSummary(p);
+    if (!FaldTransferMatchesMode(p.transfer, hdr))
+        return say(DWM_HOOK_FALD_REFUSAL_BAD_FILE,
+                   hdr ? L"FALD: this panel file is an SDR (gamma) fit - the HDR row needs a PQ fit profiled in HDR"
+                       : L"FALD: this panel file is an HDR (PQ) fit - the SDR (ACM) row needs a gamma fit profiled in SDR");
+    if (width > 0 && height > 0 && !FaldLatticeFits(p, width, height)) {
+        wchar_t b[200];
+        swprintf_s(b, L"FALD: the panel file's lattice (%u x %u zones over %u x %u px from %u,%u) does not fit the display's %d x %d",
+                   p.cols, p.rows, p.latW, p.latH, p.originX, p.originY, width, height);
+        return say(DWM_HOOK_FALD_REFUSAL_LATTICE, b);
+    }
+    return say(DWM_HOOK_FALD_REFUSAL_NONE, std::wstring());
+}
+
+uint32_t FaldPanelFileRefusalQuick(const std::wstring& path, bool hdr) {
+    if (path.empty()) return DWM_HOOK_FALD_REFUSAL_NO_FILE;
+    const DWORD attr = GetFileAttributesW(path.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return DWM_HOOK_FALD_REFUSAL_NO_FILE;
+    uint32_t transfer = 0;
+    if (!FaldPanelFileTransfer(path, transfer) || !FaldTransferMatchesMode(transfer, hdr)) return DWM_HOOK_FALD_REFUSAL_BAD_FILE;
+    return DWM_HOOK_FALD_REFUSAL_NONE;
+}
+
+bool FaldMonitorFrameSize(HMONITOR hmon, int& width, int& height) {
+    MONITORINFO mi = { sizeof(mi) };
+    if (!hmon || !GetMonitorInfo(hmon, &mi)) return false;
+    width = mi.rcMonitor.right - mi.rcMonitor.left;
+    height = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    return width > 0 && height > 0;
+}
+
 std::wstring FaldCoreGovExplain(const FaldCoreGovReport& r) {
-    wchar_t b[420] = {};
+    // Plain language first (what the user sees and whether to act); the technical detail on its own "Details:" lines.
+    wchar_t b[480] = {};
     switch (r.state) {
     case FaldCoreGovState::Capped:
-        swprintf_s(b, L"Rate-capped: %.2f ms of GPU time per full run (p90) is over its %.2f ms budget (15 %% of the %.2f ms refresh).\n"
-                      L"The full run happens every %.0f ms; the presents between keep the last fields and run only the pixel pass\n"
-                      L"(the picture stays corrected, the dimming follows with that delay). Released when the cost fits with 25 %% headroom.",
-                   r.p90Ms, r.budgetMs, r.refreshMs, r.spacingMs);
+        swprintf_s(b, L"The GPU is too slow to update the dimming model every frame, so it is updated every %.0f ms instead.\n"
+                      L"The picture stays corrected; the correction follows moving content with that delay.\n"
+                      L"Full rate resumes by itself once the GPU keeps up.\n"
+                      L"Details: %.2f ms of GPU time per full run (p90) against a %.2f ms budget (15 %% of the %.2f ms refresh); "
+                      L"released with 25 %% headroom.",
+                   r.spacingMs, r.p90Ms, r.budgetMs, r.refreshMs);
         break;
     case FaldCoreGovState::Forced:
-        swprintf_s(b, L"Forced (FaldCoreForce=1): no GPU budget. %.2f ms per full run (p90).", r.p90Ms);
+        swprintf_s(b, L"The GPU budget is switched off: the dimming model runs every frame, however long it takes.\n"
+                      L"Details: FaldCoreForce=1; %.2f ms per full run (p90).", r.p90Ms);
         break;
     case FaldCoreGovState::Running:
-        if (r.budgetMs > 0.0) swprintf_s(b, L"%.2f ms of GPU time per full run (p90), budget %.2f ms (15 %% of the refresh interval).", r.p90Ms, r.budgetMs);
+        if (r.budgetMs > 0.0)
+            swprintf_s(b, L"Runs at full rate within its GPU budget.\n"
+                          L"Details: %.2f ms of GPU time per full run (p90), budget %.2f ms (15 %% of the refresh interval).",
+                       r.p90Ms, r.budgetMs);
         break;
     default:
         break;
@@ -110,10 +241,16 @@ std::wstring FaldCoreGovExplain(const FaldCoreGovReport& r) {
     std::wstring s = b;
     if (r.convSo != 0u) {                      // the layer's variant / rule (dwm_hook_config.h DwmHookFaldCoreExtra)
         static const wchar_t* kTune[4] = { L"the measured policy", L"cached", L"tuning", L"tuned" };
-        wchar_t v[200] = {};
-        swprintf_s(v, L"%sConvolution: %u sub-offset%s per thread (%s). Core rule: %S%s.", s.empty() ? L"" : L"\n", r.convSo,
+        wchar_t v[220] = {};
+        swprintf_s(v, L"%sDetails: convolution %u sub-offset%s per thread (%s); core rule %S%s.", s.empty() ? L"" : L"\n", r.convSo,
                    r.convSo == 1u ? L"" : L"s", kTune[r.convTune < 4u ? r.convTune : 0u],
                    r.coreOn ? FaldCoreModeName(r.coreMode) : "C", r.coreOn ? L"" : L" (the core off)");
+        s += v;
+    }
+    if (r.twinDrops != 0u) {                   // dwm_hook_config.h DwmHookFaldCoreExtraTwinDrops (saturates at 7)
+        wchar_t v[180] = {};
+        swprintf_s(v, L"%sDetails: twin displays, %u%s concurrent borrow drop%s of the twin context since the last build.",
+                   s.empty() ? L"" : L"\n", r.twinDrops, r.twinDrops >= 7u ? L" or more" : L"", r.twinDrops == 1u ? L"" : L"s");
         s += v;
     }
     return s;

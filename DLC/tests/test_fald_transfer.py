@@ -89,12 +89,13 @@ def test_python_reference_constants_match_the_hlsl_source():
     # balancing word 35 (on) and 52-65 (its parameters), the panel clock (temporal mode 3, work guide C13) 66-71, the boost's
     # zone rule (C12b) 72-74 + word 75 = 0 (the flank fade's flags until 2026-11-12), the zone lattice's extent
     # (fractional pitch, docs/fald-fractional-pitch.md)
-    # 76/77 + two pads — FALD_CB_BYTES 320 = 80 words
+    # 76/77 + two pads, the zone statistic (FLD5, P10) 80-84 + three pads — FALD_CB_BYTES 352 = 88 words
     cb = re.search(r"cbuffer FaldCB : register\(b0\) \{(.*?)\n\};", src, re.S).group(1)
     fields = re.findall(r"(?:uint|float) (\w+);", cb)
-    assert len(fields) == 80 and fields[31] == "transfer" and fields[43] == "sdrGamma"
+    assert len(fields) == 88 and fields[31] == "transfer" and fields[43] == "sdrGamma"
     assert fields[72:76] == ["boostRule", "boostMeanGamma", "boostMeanThresh", "_pad75"]
     assert fields[76:80] == ["latW", "latH", "_pad78", "runMode"]   # word 79: the change-driven path's run mode (2026-10-22)
+    assert fields[80:88] == ["statKind", "ctxM0", "ctxGLit", "ctxFloor", "ctxEps", "_pad85", "_pad86", "_pad87"]
     assert fields[64:68] == ["starTargetSigma", "starKeepNits", "clkW0", "clkW1"]
     assert fields[68:72] == ["clkTrue0", "clkEst0", "clkTrue1", "clkEst1"]
     assert fields[44:48] == ["_pad44", "_pad45", "_pad46", "_pad47"]
@@ -102,31 +103,25 @@ def test_python_reference_constants_match_the_hlsl_source():
     assert fields[35] == "starOn" and fields[52:64] == ["starEven", "starRetired53", "starTargetGain", "starCapNits", "starStrength",
                                                         "starAreaLo", "starAreaHi", "starPeakHi", "starNbLo", "starNbHi",
                                                         "starReach", "starEvenReach"]
-    # ... and FillCB writes them at those words, uint where the HLSL says uint (the overlay's, src/fald.cpp) ...
-    cpp = (_SRC / "fald.cpp").read_text(encoding="utf-8")
-    assert "u[35] = r->starOn ? 1u : 0u;" in cpp
-    assert "f[52] = sc.even; f[53] = 0.0f; f[54] = sc.targetGain; f[55] = sc.capNits;" in cpp   # word 53: the retired lift
-    assert "f[56] = sc.strength; f[57] = sc.areaLo; f[58] = sc.areaHi; f[59] = sc.peakHi;" in cpp
-    assert "f[60] = sc.nbLo; f[61] = sc.nbHi; u[62] = sc.reach; u[63] = sc.evenReach;" in cpp
-    assert "f[64] = sc.targetSigma; f[65] = sc.keepNits;" in cpp
-    assert "f[66] = r->clkW[0]; f[67] = r->clkW[1];" in cpp
-    assert "f[68] = r->clkFactor[0]; f[69] = r->clkFactor[1]; f[70] = r->clkFactor[2]; f[71] = r->clkFactor[3];" in cpp
-    assert "u[75] = 0u;" in cpp and "u[46] = 0u; u[47] = 0u;" in cpp   # the retired words
+    # ... and the shared CB packer (shared/fald_d3d.h FaldFillCBWords) writes them at those words, uint where the HLSL says uint,
+    # and both hosts (src/fald.cpp and dwm_hook/hook_fald.cpp) delegate to it ...
+    d3d_h = (_SRC.parent / "shared" / "fald_d3d.h").read_text(encoding="utf-8")
+    assert "u[35] = in.starOn ? 1u : 0u;" in d3d_h
+    assert "f[52] = sc.even; f[53] = 0.0f; f[54] = sc.targetGain; f[55] = sc.capNits;" in d3d_h   # word 53: the retired lift
+    assert "f[56] = sc.strength; f[57] = sc.areaLo; f[58] = sc.areaHi; f[59] = sc.peakHi;" in d3d_h
+    assert "f[60] = sc.nbLo; f[61] = sc.nbHi; u[62] = sc.reach; u[63] = sc.evenReach;" in d3d_h
+    assert "f[64] = sc.targetSigma; f[65] = sc.keepNits;" in d3d_h
+    assert "f[66] = in.clkW[0]; f[67] = in.clkW[1];" in d3d_h
+    assert "f[68] = in.clkFactor[0]; f[69] = in.clkFactor[1]; f[70] = in.clkFactor[2]; f[71] = in.clkFactor[3];" in d3d_h
+    assert "u[75] = 0u;" in d3d_h and "u[46] = 0u; u[47] = 0u;" in d3d_h   # the retired words
     # words 44 / 45: the panel clock's run number and rest flags (2026-11-13, shared/fald_temporal.h "the clock at rest";
     # read by passes 1c-0 / 1c only, under those names — the cbuffer keeps _pad44 / _pad45)
-    assert "u[44] = r->clkRunSeq; u[45] = r->clkRestFlags;" in cpp
+    assert "u[44] = in.clkRunSeq; u[45] = in.clkRestFlags;" in d3d_h
     assert "#define clkRunSeq _pad44" in src and "#define clkRestFlags _pad45" in src
-    # ... and the DWM hook's (dwm_hook/hook_fald.cpp; its starfield settings come from the tuning tail `t`)
+    cpp = (_SRC / "fald.cpp").read_text(encoding="utf-8")
     hook = _HOOK.read_text(encoding="utf-8")
-    assert "u[35] = m->starOn ? 1u : 0u;" in hook
-    assert "f[52] = t.starEven; f[53] = 0.0f; f[54] = t.starTargetGain; f[55] = t.starCapNits;" in hook
-    assert "f[56] = t.starStrength; f[57] = t.starAreaLo; f[58] = t.starAreaHi; f[59] = t.starPeakHi;" in hook
-    assert "f[60] = t.starNbLo; f[61] = t.starNbHi; u[62] = t.starReach; u[63] = t.starEvenReach;" in hook
-    assert "f[64] = t.starTargetSigma; f[65] = t.starKeepNits;" in hook
-    assert "f[66] = m->clkW[0]; f[67] = m->clkW[1];" in hook
-    assert "f[68] = m->clkFactor[0]; f[69] = m->clkFactor[1]; f[70] = m->clkFactor[2]; f[71] = m->clkFactor[3];" in hook
-    assert "u[75] = 0u;" in hook and "u[46] = 0u; u[47] = 0u;" in hook   # the retired words
-    assert "u[44] = m->clkRunSeq; u[45] = m->clkRestFlags;" in hook
+    assert "FaldFillCBWords(in, words);" in cpp and "FaldUploadCBIfChanged(" in cpp
+    assert "FaldFillCBWords(in, words);" in hook and "FaldUploadCBIfChanged(" in hook
     decl = re.search(r"float starNbLo; float starNbHi; (\w+) starReach; (\w+) starEvenReach;", cb)
     assert decl.groups() == ("uint", "uint")
 
@@ -175,19 +170,19 @@ def test_starfield_defaults_and_smoothstep_constants_match_the_cpp_and_hlsl_sour
     x = np.linspace(-1.0, 3.0, 41)
     assert np.array_equal(gpuemu.star_smooth(0.5, 2.0, x), starfield._smoothstep(0.5, 2.0, x))
     assert np.array_equal(gpuemu.star_smooth(1.0, 1.0, x), starfield._smoothstep(1.0, 1.0, x))   # lo == hi: a step, no NaN
-    # the limits of the two reaches and the INI / pipe ranges
-    assert f"FALD_STAR_EVEN_REACH_MAX = {gpuemu.STAR_EVEN_REACH_MAX}" in fald_h and f"FALD_STAR_REACH_MAX = {gpuemu.STAR_REACH_MAX}" in fald_h
-    cpp = (_SRC / "fald.cpp").read_text(encoding="utf-8")
+    # the limits of the two reaches and the INI / pipe ranges (shared by overlay and hook in shared/fald_panel.h)
+    panel_h = (_SRC.parent / "shared" / "fald_panel.h").read_text(encoding="utf-8")
+    assert f"FALD_STAR_EVEN_REACH_MAX = {gpuemu.STAR_EVEN_REACH_MAX}" in panel_h and f"FALD_STAR_REACH_MAX = {gpuemu.STAR_REACH_MAX}" in panel_h
     assert (sp.even, sp.target_sigma, sp.keep_nits) == (0.8, 0.0, 100.0)             # the round-7 defaults: geometric mean + the absolute floor
     from dlc.desktoplut_mock import _FALD_STAR_DEFAULTS
     assert {k: float(v) for k, v in _FALD_STAR_DEFAULTS.items() if k != "enabled"} == \
         {f.name: float(getattr(sp, f.name)) for f in __import__("dataclasses").fields(sp)}
-    for line in ("s.even = clampF(s.even, 0.0f, 1.0f, 0.8f);", "s.targetSigma = clampF(s.targetSigma, 0.0f, 4.0f, 0.0f);",
-                 "s.keepNits = clampF(s.keepNits, 0.0f, 10000.0f, 100.0f);",
-                 "s.targetGain = clampF(s.targetGain, 0.05f, 2.0f, 1.0f);", "s.capNits = clampF(s.capNits, 0.0f, 10000.0f, 0.0f);",
-                 "s.strength = clampF(s.strength, 0.0f, 1.0f, 1.0f);", "s.nbLo = clampF(s.nbLo, 0.0f, 1.0f, 0.15f);",
-                 "s.nbHi = clampF(s.nbHi, 0.0f, 1.0f, 0.30f);"):
-        assert line in cpp, line
+    for line in ("even = clampF(even, 0.0f, 1.0f, 0.8f);", "targetSigma = clampF(targetSigma, 0.0f, 4.0f, 0.0f);",
+                 "keepNits = clampF(keepNits, 0.0f, 10000.0f, 100.0f);",
+                 "targetGain = clampF(targetGain, 0.05f, 2.0f, 1.0f);", "capNits = clampF(capNits, 0.0f, 10000.0f, 0.0f);",
+                 "strength = clampF(strength, 0.0f, 1.0f, 1.0f);", "nbLo = clampF(nbLo, 0.0f, 1.0f, 0.15f);",
+                 "nbHi = clampF(nbHi, 0.0f, 1.0f, 0.30f);"):
+        assert line in panel_h, line
 
 
 def test_scrgb_to_nits_gamma_equals_code_to_nits_of_the_composed_code():
@@ -297,15 +292,15 @@ def test_faldcb_offsets_reported_by_the_hlsl_compiler_match_fillcb():
     src = _SHADER.read_text(encoding="utf-8")
     src = re.sub(r'\)"\s*/\*.*?\*/\s*R"\(', "", src, flags=re.S)           # the seam between adjacent C++ literals
     part = lambda name: re.search(name + r' = R"\((.*?)\)";', src, re.S).group(1)
-    cpp = (_SRC / "fald.cpp").read_text(encoding="utf-8")
-    fill = re.search(r"static void FillCB\(.*?\n\}", cpp, re.S).group(0)
+    # Both hosts pack the 88-word CB through shared/fald_d3d.h FaldFillCBWords + FaldUploadCBIfChanged.
+    d3d_h = (_SRC.parent / "shared" / "fald_d3d.h").read_text(encoding="utf-8")
+    fill = re.search(r"inline void FaldFillCBWords\(.*?\n\}", d3d_h, re.S).group(0)
     written = {int(i): k for k, i in re.findall(r"\b([uf])\[(\d+)\]\s*=", fill)}     # word index -> 'u' (uint32) / 'f' (float)
     cb_bytes = int(re.search(r"FALD_CB_BYTES = (\d+);", _PANEL_H.read_text(encoding="utf-8")).group(1))
-    assert sorted(written) == list(range(cb_bytes // 4))                                # FillCB writes EVERY word, none twice as another type
-    # the DWM hook's FillCB fills the same cbuffer: every word, each as the same type as the overlay's
-    hook_fill = re.search(r"static void FillCB\(.*?\n\}", _HOOK.read_text(encoding="utf-8"), re.S).group(0)
-    hook_written = {int(i): k for k, i in re.findall(r"\b([uf])\[(\d+)\]\s*=", hook_fill)}
-    assert sorted(hook_written) == list(range(cb_bytes // 4)) and hook_written == written
+    assert sorted(written) == list(range(cb_bytes // 4))                                # FaldFillCBWords writes EVERY word, none twice as another type
+    for host_src in ((_SRC / "fald.cpp").read_text(encoding="utf-8"), _HOOK.read_text(encoding="utf-8")):
+        host_fill = re.search(r"static void FillCB\(.*?\n\}", host_src, re.S).group(0)
+        assert "FaldFillCBWords(in, words);" in host_fill and "FaldUploadCBIfChanged(" in host_fill
     # the word each HLSL name must sit at = where FillCB puts that quantity (semantic pairs, spot-checked by name)
     named = {"frameW": 0, "rows": 3, "roundIdx": 7, "curveN": 12, "white": 13, "area0": 15, "gainMin": 19, "driveFloor": 21,
              "debugMode": 24, "originX": 25, "blurDir": 27, "transfer": 31, "lumFadeLo": 32, "boostN": 34, "starOn": 35,
@@ -313,7 +308,8 @@ def test_faldcb_offsets_reported_by_the_hlsl_compiler_match_fillcb():
              "boostDimFrac": 51, "starEven": 52, "starCapNits": 55, "starStrength": 56, "starPeakHi": 59, "starNbLo": 60,
              "starReach": 62, "starEvenReach": 63, "starTargetSigma": 64, "starKeepNits": 65, "clkW0": 66, "clkW1": 67,
              "clkTrue0": 68, "clkEst0": 69, "clkTrue1": 70, "clkEst1": 71, "boostRule": 72, "boostMeanGamma": 73,
-             "boostMeanThresh": 74, "_pad75": 75, "latW": 76, "latH": 77, "_pad78": 78, "runMode": 79}
+             "boostMeanThresh": 74, "_pad75": 75, "latW": 76, "latH": 77, "_pad78": 78, "runMode": 79,
+             "statKind": 80, "ctxM0": 81, "ctxGLit": 82, "ctxFloor": 83, "ctxEps": 84, "_pad87": 87}
     for shader, target in (("g_faldPixelSource", "ps_5_0"), ("g_faldStatSource", "cs_5_0"), ("g_faldStarStatSource", "cs_5_0"),
                            ("g_faldStarPlanSource", "cs_5_0"), ("g_faldConvSource", "cs_5_0"), ("g_faldPanelClockSource", "cs_5_0"),
                            ("g_faldGainSource", "cs_5_0"), ("g_faldBlurSource", "cs_5_0"),    # the two-channel gain (C15)

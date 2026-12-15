@@ -1620,7 +1620,8 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 				FaldSetLiveSettings(faldMon, DwmHookFaldDebugMode(fpSnap->flags), DwmHookFaldPedMode(fpSnap->flags),
 					DwmHookFaldStar(fpSnap->flags) != 0,
 					fpSnap->hasTuning ? &fpSnap->tuning : NULL, monW, monH,
-					DwmHookFaldCoreForce(fpSnap->flags) != 0, DwmHookFaldCoreMode(fpSnap->flags));
+					DwmHookFaldCoreForce(fpSnap->flags) != 0, DwmHookFaldCoreMode(fpSnap->flags),
+					DwmHookFaldConvHint(fpSnap->flags));
 			}
 			// Feed this present's dirty rects into the layer's clean source. Until a full-frame
 			// composition has primed it, the layer stays off and this present takes the ordinary
@@ -1632,6 +1633,13 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 		}
 		else
 		{
+			// The layer is on for this display but its routing is a twin guess: refused, and said so to the host
+			// (hook_fald.h FaldReportRefusal: change-gated, never waits, no I/O). When switched off, clear any
+			// stale refusal published earlier so re-enabling does not flash an outdated fault.
+			if (fpSnap && DwmHookFaldEnabled(fpSnap->flags))
+				FaldReportRefusal(monLeft, monTop, colorMode == 1, DWM_HOOK_FALD_REFUSAL_TWIN_ROUTING);
+			else if (fpSnap && !DwmHookFaldEnabled(fpSnap->flags))
+				FaldReportRefusal(monLeft, monTop, colorMode == 1, DWM_HOOK_FALD_REFUSAL_NONE);
 			FaldMarkStale(monLeft, monTop);
 		}
 		FaldPollDumpRequest();   // heavily throttled inside; arms a one-shot field dump
@@ -1640,7 +1648,19 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 	{
 		// A non-FP16 present of this position (legacy SDR after an ACM/HDR switch): the layer never runs on it, and
 		// the FALD entries' copies / LED-lag state are void from here on.
+		if (index == 0 && fpSnap && DwmHookFaldEnabled(fpSnap->flags))
+			FaldReportRefusal(monLeft, monTop, false, DWM_HOOK_FALD_REFUSAL_LEGACY_SDR);
 		FaldMarkStale(monLeft, monTop);
+	}
+	// The layer's intermediate is made on demand (hook_fald.h FaldIntermediateRTV): only a present with a pass before the
+	// layer needs it — a LUT, the tone map or the live edit preview (a standing MHC stage never meets the layer: it is
+	// suppressed below while FALD is on). Without one the layer reads its clean copy directly. Could it not be made, the
+	// layer is off for this present (marked stale like any present it did not see; the failure is logged once and latched).
+	if (faldMon && (lut || tmEnabled || mhcPreviewOn) && !FaldIntermediateRTV(faldMon))
+	{
+		FaldReportRefusal(monLeft, monTop, colorMode == 1, DWM_HOOK_FALD_REFUSAL_BUILD_FAILED);
+		FaldMarkStale(monLeft, monTop);
+		faldMon = NULL;
 	}
 	const bool faldOn = (faldMon != NULL);
 
@@ -1716,7 +1736,8 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 
 	if (hasLutOrTonemap || faldOn) {
 	  renderTargetView = NULL;
-	  ID3D11RenderTargetView* faldRTV = faldOn ? FaldIntermediateRTV(faldMon) : NULL;
+	  // (no pass before the layer: no intermediate — the LUT pass draws nothing and the layer reads its clean copy)
+	  ID3D11RenderTargetView* faldRTV = (faldOn && hasLutOrTonemap) ? FaldIntermediateRTV(faldMon) : NULL;
 
 	  // RAII guard: saves DWM's Blend/RS/DS states, binds our explicit opaque/unscissored/no-depth defaults,
 	  // and unconditionally restores DWM's states and clears every binding we touched (including FALD t0..t52,
@@ -1730,10 +1751,20 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 		ID3D11RasterizerState* prevRS = NULL;
 		ID3D11DepthStencilState* prevDS = NULL;
 		UINT prevStencilRef = 0;
+		// DWM's viewports, scissor rects and primitive topology: the LUT pass and the FALD pixel pass set their own
+		// (RSSetViewports / IASetPrimitiveTopology / the partial path's scissors), so they are put back on every exit.
+		UINT prevNumViewports = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+		D3D11_VIEWPORT prevViewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+		UINT prevNumScissors = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+		D3D11_RECT prevScissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+		D3D11_PRIMITIVE_TOPOLOGY prevTopology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
 		RenderStateGuard(ID3D11DeviceContext* c, ID3D11RenderTargetView*& r) : ctx(c), rtv(r) {
 			ctx->OMGetBlendState(&prevBlend, prevBlendFactor, &prevSampleMask);
 			ctx->RSGetState(&prevRS);
 			ctx->OMGetDepthStencilState(&prevDS, &prevStencilRef);
+			ctx->RSGetViewports(&prevNumViewports, prevViewports);
+			ctx->RSGetScissorRects(&prevNumScissors, prevScissors);
+			ctx->IAGetPrimitiveTopology(&prevTopology);
 			const FLOAT zeroBlend[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 			if (defaultBlendState) ctx->OMSetBlendState(defaultBlendState, zeroBlend, 0xFFFFFFFFu);
 			if (defaultRasterizerState) ctx->RSSetState(defaultRasterizerState);
@@ -1767,6 +1798,9 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 			if (prevRS) prevRS->Release();
 			ctx->OMSetDepthStencilState(prevDS, prevStencilRef);
 			if (prevDS) prevDS->Release();
+			ctx->RSSetViewports(prevNumViewports, prevNumViewports ? prevViewports : NULL);
+			ctx->RSSetScissorRects(prevNumScissors, prevNumScissors ? prevScissors : NULL);
+			ctx->IASetPrimitiveTopology(prevTopology);
 			if (rtv) { rtv->Release(); rtv = NULL; }
 		}
 	  } stateGuard(deviceContext, renderTargetView);
@@ -2029,28 +2063,10 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 			// The intermediate is about to be read as a shader resource, so it must not still be
 			// bound as this context's render target.
 			deviceContext->OMSetRenderTargets(0, NULL, NULL);
-			if (!hasLutOrTonemap)
-			{
-				// Nothing to colour-correct before the layer: hand it the composed frame as it is.
-				// (Running the LUT pixel shader as a passthrough would add its dither, which the
-				// overlay path does not do either when no LUT and no tonemap are configured.)
-				if (faldPartial)
-				{
-					const LONG w = (LONG)newBackBufferDesc.Width, h = (LONG)newBackBufferDesc.Height;
-					for (int i = 0; i < numRects; i++)
-					{
-						const LONG l = rects[i].left > 0 ? rects[i].left : 0, t = rects[i].top > 0 ? rects[i].top : 0;
-						const LONG r = rects[i].right < w ? rects[i].right : w, b = rects[i].bottom < h ? rects[i].bottom : h;
-						if (r <= l || b <= t) continue;
-						D3D11_BOX box = { (UINT)l, (UINT)t, 0, (UINT)r, (UINT)b, 1 };
-						deviceContext->CopySubresourceRegion((ID3D11Resource*)FaldIntermediateTexture(faldMon), 0, (UINT)l, (UINT)t, 0,
-						                                     (ID3D11Resource*)FaldCleanTexture(faldMon), 0, &box);
-					}
-				}
-				else
-					deviceContext->CopyResource((ID3D11Resource*)FaldIntermediateTexture(faldMon),
-					                            (ID3D11Resource*)FaldCleanTexture(faldMon));
-			}
+			// Nothing to colour-correct before the layer (!hasLutOrTonemap): it reads the composed frame as it is, straight
+			// from its clean copy (FaldRun useCleanAsSource) — no copy into an intermediate, which would hold the same bytes.
+			// (Running the LUT pixel shader as a passthrough would add its dither, which the overlay path does not do either
+			// when no LUT and no tonemap are configured.)
 			// The passes write the back buffer themselves. If any step refuses, the intermediate
 			// still holds the frame that should have been shown, so copy it out rather than leave
 			// the back buffer with whatever it held before.
@@ -2068,10 +2084,12 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 				if (!((inLeft || inRight) && (inTop || inBottom))) newContent = true;
 			}
 			if (!FaldRun(faldMon, renderTargetView, newContent, faldLutPassKey,
-			             (peakSlot && peakArgsBuf) ? peakArgsBuf : NULL, PEAK_ARGS_MOVED_OFFSET))
+			             (peakSlot && peakArgsBuf) ? peakArgsBuf : NULL, PEAK_ARGS_MOVED_OFFSET, !hasLutOrTonemap))
 			{
-				deviceContext->CopyResource((ID3D11Resource*)backBuffer,
-				                            (ID3D11Resource*)FaldIntermediateTexture(faldMon));
+				// the frame that should have been shown: the pass's output, or with no pass the clean copy itself
+				ID3D11Texture2D* fallbackSrc = hasLutOrTonemap ? FaldIntermediateTexture(faldMon) : FaldCleanTexture(faldMon);
+				if (fallbackSrc)
+					deviceContext->CopyResource((ID3D11Resource*)backBuffer, (ID3D11Resource*)fallbackSrc);
 			}
 			renderTargetView->Release();
 			renderTargetView = NULL;

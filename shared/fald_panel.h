@@ -13,9 +13,10 @@
 #include <vector>
 
 // Constant-buffer size shared by the host's FillCB (src/fald.cpp), the hook's FillCB
-// (dwm_hook/hook_fald.cpp) and cbuffer FaldCB (shared/fald_shader.h): 80 words (76-79: the lattice extent + pads,
-// fractional zone pitch, docs/fald-fractional-pitch.md; words 0-75 are what the 304-byte buffer held).
-constexpr unsigned int FALD_CB_BYTES = 320;
+// (dwm_hook/hook_fald.cpp) and cbuffer FaldCB (shared/fald_shader.h): 88 words (76-79: the lattice extent + pads,
+// fractional zone pitch, docs/fald-fractional-pitch.md; words 0-75 are what the 304-byte buffer held; 80-87: the P10 zone
+// statistic of an FLD5 file + pads — words 0-79 are exactly what the 320-byte buffer held).
+constexpr unsigned int FALD_CB_BYTES = 352;
 
 // Zone lattice extent limit (docs/fald-fractional-pitch.md): a lattice is at most this many pixels on each axis. The
 // panel file's extent word (31) packs both axes in 16 bits each, and the shaders' integer zone math (2 * 512 * 65535)
@@ -43,6 +44,15 @@ constexpr float FALD_BOOST_STEP_MAX = 4.0f;
 // + camera observations; LIT-or-DIM miscounts 4 of them).
 constexpr uint32_t FALD_BOOST_RULE_DIM = 0;
 constexpr uint32_t FALD_BOOST_RULE_MEAN = 1;
+
+// The zone statistic (FLD5 panel files, words 42-46; DLC FaldParams.stat_kind, work guide P10; CB word 80). Every
+// FLD1-FLD4 file is the AREA law min(peak, sum_lit / A0). FLD5 = the CONTEXT statistic ("ctxpow"): the zone's background
+// unlocks its brightest pixel — m = geometric mean over ALL the zone's pixels of max(s, ctxEps), w = m / (ctxM0 + m),
+// gamma = ctxGLit + (1 - ctxGLit)(1 - w), stat = peak * min(1, sum_lit / (A0 * peak))^gamma, drive = max(DriveOf(stat),
+// ctxFloor * (1 - w) * DriveOf(peak)) (DLC gpuemu Emu._zone_drive_from_sums). An exe from before FLD5 refuses the magic.
+constexpr uint32_t FALD_MAGIC5 = 0x464C4435u;   // 'FLD5' (104-word header: FLD4 + the zone statistic words 42-46)
+constexpr uint32_t FALD_STAT_AREA = 0;
+constexpr uint32_t FALD_STAT_CTXPOW = 1;
 
 // Parsed panel parameter file.
 struct FaldPanelParams {
@@ -95,6 +105,10 @@ struct FaldPanelParams {
     uint32_t boostRule = FALD_BOOST_RULE_DIM;   // FALD_BOOST_RULE_*
     float boostMeanGamma = 0.62f, boostMeanThresh = 0.0693f;   // rule MEAN only (gamma in (0, 4], thresh > 0)
     bool hasBoost = false;                   // FLD4 file with a non-empty LUT
+    // The zone statistic (FLD5 words 42-46; FALD_STAT_*). The defaults = the area law of every FLD1-FLD4 file (the ctx
+    // words are then not read by the shaders); an FLD5 file always says FALD_STAT_CTXPOW with its four words.
+    uint32_t statKind = FALD_STAT_AREA;
+    float ctxM0 = 0.0f, ctxGLit = 0.0f, ctxFloor = 0.0f, ctxEps = 0.05f;
     std::vector<float> curve, kTrue, kEst;
 };
 
@@ -108,12 +122,12 @@ bool LoadFaldPanelParams(const std::wstring& path, FaldPanelParams& out, std::st
 // once (into its own array) and bounds every table copy by `bytes`: memory written concurrently can change the values
 // it copies, never what it reads.
 bool ParseFaldPanelParams(const void* data, size_t bytes, FaldPanelParams& out, std::string& err);
-// Cheap header peek: does the file at `path` carry a pedestal colour (FLD2/FLD3)? false for FLD1, unreadable or missing.
+// Cheap header peek: does the file at `path` carry a pedestal colour (FLD2, or FLD3-FLD5 with words 32-35 set)? false for FLD1, unreadable or missing.
 bool FaldPanelFileHasPedColour(const std::wstring& path);
 // Cheap header peek: the file's signal transfer (FALD_TRANSFER_PQ / FALD_TRANSFER_GAMMA) without loading the
 // tables. false when the file is unreadable or not a FALD panel file (then `transfer` is left untouched).
 bool FaldPanelFileTransfer(const std::wstring& path, uint32_t& transfer);
-// Cheap header peek: does the file carry a black-frame LED boost LUT (FLD4 with a step count 1..24)?
+// Cheap header peek: does the file carry a black-frame LED boost LUT (FLD4 / FLD5 with a step count 1..24)?
 bool FaldPanelFileHasBoost(const std::wstring& path);
 // The GPU looks the boost up by the integer zone COUNT (no float division on the GPU): step i applies from the first
 // count N with N / zonesTotal >= lo (DLC FaldModel.boost_of_fraction; the tolerance absorbs the float32 rounding of
@@ -160,3 +174,35 @@ uint32_t FaldZoneOfPixel(uint32_t local, uint32_t count, uint32_t extent);
 bool FaldLatticeFractional(const FaldPanelParams& p);
 // Size + last-write stamp of the params file (false when it cannot be read). Both paths rebuild on a change.
 bool FaldPanelFileStamp(const std::wstring& path, unsigned long long& size, unsigned long long& mtime);
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Starfield balancing's settings, clamped ONE way for both paths (src/fald.cpp FaldStarfieldClamp on the overlay's
+// settings, dwm_hook/hook_fald.cpp SanitizeTuning on the tuning tail the hook reads): every field into its documented
+// range (DLC StarfieldParams; the mock's validation uses the same limits), NaN -> the default, the smoothstep pairs kept
+// ordered (hi >= lo, also when hi was NaN), the reaches bounded (they size shader loops). Any value already in range is
+// returned unchanged, so valid settings give the same CB words as before on either path.
+// ---------------------------------------------------------------------------------------------------------------------
+constexpr unsigned int FALD_STAR_EVEN_REACH_MAX = 12;
+constexpr unsigned int FALD_STAR_REACH_MAX = 4;
+inline void FaldSanitizeStarfieldFields(float& even, float& targetGain, float& targetSigma,
+                                        float& keepNits, float& capNits, float& strength,
+                                        float& areaLo, float& areaHi, float& peakHi,
+                                        float& nbLo, float& nbHi,
+                                        unsigned int& reach, unsigned int& evenReach) {
+    auto clampF = [](float v, float lo, float hi, float dflt) { return (v != v) ? dflt : (v < lo ? lo : (v > hi ? hi : v)); };
+    even = clampF(even, 0.0f, 1.0f, 0.8f);
+    targetGain = clampF(targetGain, 0.05f, 2.0f, 1.0f);
+    targetSigma = clampF(targetSigma, 0.0f, 4.0f, 0.0f);
+    keepNits = clampF(keepNits, 0.0f, 10000.0f, 100.0f);
+    if (evenReach > FALD_STAR_EVEN_REACH_MAX) evenReach = FALD_STAR_EVEN_REACH_MAX;
+    capNits = clampF(capNits, 0.0f, 10000.0f, 0.0f);
+    strength = clampF(strength, 0.0f, 1.0f, 1.0f);
+    areaLo = clampF(areaLo, 0.0f, 1.0e6f, 40.0f);
+    areaHi = clampF(areaHi, 0.0f, 1.0e6f, 160.0f);
+    if (areaHi < areaLo) areaHi = areaLo;
+    peakHi = clampF(peakHi, 0.0f, 10000.0f, 0.0f);
+    if (reach > FALD_STAR_REACH_MAX) reach = FALD_STAR_REACH_MAX;
+    nbLo = clampF(nbLo, 0.0f, 1.0f, 0.15f);
+    nbHi = clampF(nbHi, 0.0f, 1.0f, 0.30f);
+    if (nbHi < nbLo) nbHi = nbLo;
+}

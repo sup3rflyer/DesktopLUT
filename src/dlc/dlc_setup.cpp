@@ -102,6 +102,48 @@ std::string CharacterizePrompt(const std::string& dlcName, bool hdr) {
            "No calibration run after it unless I ask.";
 }
 
+namespace {
+// Each string below is used verbatim in the FALD request and written so in the operator guide's FALD section.
+constexpr const char* kFaldHelp = "python -m dlc.stages.fald_profile --help";
+constexpr const char* kFaldPreflight = "--phase preflight";
+constexpr const char* kFaldZones = "--zones <cols>x<rows>";
+constexpr const char* kFaldDiagonal = "--diagonal-in <inch>";
+constexpr const char* kFaldRegister = "--phase register --run runs/<dir>";
+constexpr const char* kFaldPhasesA = "grid, drive, leak, rings, fit,";
+constexpr const char* kFaldPhasesB = "heldout, export, verify, restore";
+constexpr const char* kFaldSeam = "fald_profile:panel_class";
+}  // namespace
+
+const std::vector<std::string>& FaldProfilePromptFacts() {
+    static const std::vector<std::string> f{ kFaldHelp, kFaldPreflight, kFaldZones, kFaldDiagonal, kFaldRegister,
+                                             kFaldPhasesA, kFaldPhasesB, kFaldSeam };
+    return f;
+}
+
+std::string FaldProfilePrompt(const std::string& displayName, bool hdr) {
+    const std::string mode = ModeWord(hdr);
+    std::string s;
+    s += "Profile the local dimming of the display DesktopLUT calls \"" + displayName + "\" (" + mode +
+         ") with DLC, so DesktopLUT's FALD compensation can use it. Ask me before you start measuring.\n\n";
+    s += "- Only for a full-array local-dimming (mini-LED) LCD: not an OLED, not an edge-lit or standard LCD. If DLC "
+         "raises the " + std::string(kFaldSeam) + " seam, stop and tell me.\n";
+    if (!hdr)
+        s += "- SDR: the display must be in SDR with Windows Auto Color Management on (Settings > System > Display > "
+             "Color management); DesktopLUT's FALD does not run on legacy SDR.\n";
+    s += "- Read " + std::string(kFaldProfileDoc) + ", section \"" + std::string(kFaldProfileHeading).substr(3) +
+         "\", first. Profiling is a stage tool, one phase per call: " + kFaldHelp + ", then " + kFaldPreflight +
+         " with --mode " + mode + ", the panel's spec-sheet zone grid given explicitly as " + kFaldZones + " (ask me "
+         "for it, never guess) and " + kFaldDiagonal + ". If the display is not in DLC's profile yet, onboard it "
+         "first (the guide's sections 3 and 4).\n";
+    s += "- Then " + std::string(kFaldRegister) + ", then " + kFaldPhasesA + " " + kFaldPhasesB +
+         ": one judgment per phase, as the guide says.\n";
+    s += "- It needs my colorimeter on the screen: about 40 minutes of measurement plus the fit, then an on-panel "
+         "verify. Ship nothing the verify did not confirm; the exported .bin describes this one panel.\n";
+    s += "- At the end tell me the exported .bin's full path. I load it myself in DesktopLUT: PIPELINE > this display > " +
+         mode + " > + FALD > BROWSE.\n";
+    return s;
+}
+
 std::string OnboardCharacterizePrompt(const std::string& liveName, bool hdr) {
     return "Characterize the display DesktopLUT calls \"" + liveName + "\" (" + ModeWord(hdr) + ") with DLC. It is not "
            "in DLC's profile yet: onboard it first, then run its characterize flow (" + kCharacterizeFlow + " " +

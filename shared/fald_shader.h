@@ -121,8 +121,14 @@ cbuffer FaldCB : register(b0) {
                                                                     // runMode (shared/fald_change.h, the partial path): bits
                                                                     // 0-7 = 0 full sweep (a zone per group id) / 1 partial
                                                                     // (the zones of t38, the touched-zone list, and a change
-                                                                    // flag per moved value), bits 8-15 = the conv pass's
-                                                                    // sub-offsets per thread, bits 16-31 = the list's length
+                                                                    // flag per moved value), bits 8-14 = the conv pass's
+                                                                    // sub-offsets per thread, bit 15 = the conv pass skips
+                                                                    // t5 / t6 (FALD_RUN_SKIP_BFIELDS), bits 16-31 = the
+                                                                    // list's length
+    uint statKind; float ctxM0; float ctxGLit; float ctxFloor;      // the zone statistic (FLD5 words 42-46; fald_panel.h
+    float ctxEps; uint _pad85; uint _pad86; uint _pad87;            // FALD_STAT_*): 0 = the area law (FLD1-FLD4; the ctx
+                                                                    // words are then never read), 1 = P10 ctxpow (FaldCtxDrive);
+                                                                    // 85-87 = 0 always
 };
 Texture2D<float4> frameTex : register(t0);   // processed frame, scRGB linear BT.709, 1.0 = 80 nits
 Texture2D<float>  curveTex : register(t1);   // drive vs ln(nits), curveN x 1, linear in ln(nits)
@@ -191,13 +197,31 @@ float SrgbEotf(float V) {
     V = saturate(V);
     return (V <= 0.04045f) ? V / 12.92f : pow((V + 0.055f) / 1.055f, 2.4f);
 }
-
+// Non-finite frame components (a client can compose NaN / +-Inf into an FP16 back buffer): NaN and -Inf read as 0,
+// +Inf as the brightest code the panel shows (HDR: scRGB white / 80 = `white` nits; ACM SDR: 1.0). Tested on the BITS
+// (exponent all ones; integer ops, which no compiler folds the way it may fold x != x), and applied as a per-component
+// select: a finite component is returned as the very same value, so for finite frames every later instruction sees the
+// bits it saw before (the shipped hashes stay). Before this, +Inf reached the zone statistics in HDR and spread through
+// the kernels (Inf - Inf = NaN); SDR's saturate already mapped NaN to 0 and +Inf to 1, which this keeps exactly.
+float3 PanelFinite(float3 scrgb) {
+    const uint3 b = asuint(scrgb);
+    const bool3 nonFinite = (b & 0x7F800000u) == 0x7F800000u;
+    const bool3 posInf = b == 0x7F800000u;
+    const float top = (transfer == 1u) ? 1.0f : white / 80.0f;
+    float3 r;
+    r.x = nonFinite.x ? (posInf.x ? top : 0.0f) : scrgb.x;
+    r.y = nonFinite.y ? (posInf.y ? top : 0.0f) : scrgb.y;
+    r.z = nonFinite.z ? (posInf.z ? top : 0.0f) : scrgb.z;
+    return r;
+}
+)" /* the second seam of the common source (same 16380-byte cap) */ R"(
 // Per-channel "as-if-white" nits of the panel-bound signal. transfer 0 (HDR): the PQ code the panel
 // receives for a channel decodes to rec2020_c * 80 nits (Windows composes scRGB -> BT.2020 PQ).
 // transfer 1 (ACM SDR): the panel receives code = sRGB_OETF(scRGB_c) and shows white * code^sdrGamma
 // (values outside 0..1 are clipped by the composition; saturate mirrors that). The physical
 // contribution of channel c is w_c times this; the model works in as-if-white units throughout.
 float3 PanelNits(float3 scrgb) {
+    scrgb = PanelFinite(scrgb);   // NaN / +-Inf only; finite components pass bit for bit
     float3 nits;
     if (transfer == 1u) {
         float3 code = float3(SrgbOetf(scrgb.r), SrgbOetf(scrgb.g), SrgbOetf(scrgb.b));   // 0..1 by construction
@@ -409,7 +433,7 @@ float3 Correct(float3 img, float bTrue, float bEst, float2 gs) {
     }
     return max(u * ge, 0.0f);
 }
-)" /* the second seam of the common source (same 16380-byte cap) */ R"(
+)" /* the third seam of the common source (same 16380-byte cap) */ R"(
 // Zone sweeps — the statistic pass and starfield S0 (work guide C14). A zone's pixels k = 0 .. n - 1
 // (row-major inside the zone) are cut into slices of FALD_ZONE_SLICE_PX; each (zone, slice) is one 256-thread group
 // (SV_GroupID.xy = the zone, .z = the slice), so the sweep's parallelism is pixels / FALD_ZONE_SLICE_PX whatever the zone
@@ -426,8 +450,26 @@ static const uint FALD_ZONE_SLICE_PX = 4096u;
 struct ZonePart { float4 f; uint4 u; };
 uint ZoneSlices() { return (cellW * cellH + FALD_ZONE_SLICE_PX - 1u) / FALD_ZONE_SLICE_PX; }
 uint ZonePartIndex(uint cx, uint cy, uint s) { return (cy * cols + cx) * ZoneSlices() + s; }
+// statKind 1 only: the statistic pass's second record per slice (f.x = the slice's sum of ln max(s, ctxEps)), in the
+// buffer's second half (the hosts size it 2 x for an FLD5 file: FaldZonePartRecords). Starfield S0 carries it in u.w.
+uint ZoneCtxPartIndex(uint cx, uint cy, uint s) { return cols * rows * ZoneSlices() + ZonePartIndex(cx, cy, s); }
 
-)" /* the third seam: the always-on core KC5 (shared/fald_core2.h; off = coreFlags 0, CoreGain = identity). The hosts bind
+// The P10 zone statistic (statKind 1, FLD5; DLC gpuemu Emu._zone_drive_from_sums, op for op): peak / total = the floored
+// lit max / sum (as the area law), lnSum = sum over ALL the zone's n pixels of ln max(s, ctxEps), s = min(mc, white).
+// m = the geometric mean, w = m / (m0 + m), gamma = gLit + (1 - gLit)(1 - w), stat = peak min(1, total / (A0 peak))^gamma,
+// drive = max(DriveOf(stat), floor (1 - w) DriveOf(peak)); a zone without a lit pixel drives 0 (DriveOf(0)).
+float FaldCtxDrive(float peak, float total, float lnSum, uint n) {
+    const float m = exp(lnSum / (float)n);
+    const float w = m / (ctxM0 + m);
+    const float gam = ctxGLit + (1.0f - ctxGLit) * (1.0f - w);
+    const float frac = saturate(total / max(area0 * peak, 1e-9f));   // = min(1, .): total >= 0 (saturate: pow's base is >= 0)
+    const bool has = peak > 0.0f;
+    const float stat = has ? peak * pow(frac, gam) : 0.0f;
+    const float fl = has ? ctxFloor * (1.0f - w) * DriveOf(peak) : 0.0f;
+    return max(DriveOf(stat), fl);
+}
+
+)" /* the fourth seam: the always-on core KC5 (shared/fald_core2.h; off = coreFlags 0, CoreGain = identity). The hosts bind
       t48 per consumer: round 0's cap for the round-1 statistic (compute), round 1's for the pixel pass. */ R"(
 cbuffer FaldCoreCB : register(b3) {
     uint coreFlags; uint _corePad1; uint _corePad2; uint _corePad3;      // flags (fald_core_mode.h): bit 0 alpha, 3 the fine
@@ -516,6 +558,7 @@ groupshared float gPow[256];
 groupshared float gCMax[256];
 groupshared float gCSum[256];
 groupshared float gCLn[256];
+groupshared float gLnS[256];                                     // statKind 1: sum of ln max(s, ctxEps) (FaldCtxDrive)
 
 [numthreads(256, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
@@ -527,6 +570,8 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
     float m = 0.0f, sum = 0.0f;
     uint lit = 0, dim = 0;
     float powSum = 0.0f;
+    const bool ctxStat = statKind == 1u;                          // P10 (FLD5): every round's zones (FaldCtxDrive)
+    float lnS = 0.0f;
     const bool coreOn = roundIdx == 0 && (coreFlags & 3u) != 0u;   // core round 2: the source's zone statistics
     const bool coreNodes = coreOn && (coreFlags & 8u) != 0u && sub <= 16u;   // round 3: the per-node peaks too
     float cMax = 0.0f, cSum = 0.0f, cLn = 0.0f;
@@ -537,6 +582,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
         ZonePart q = zonePart[ZonePartIndex(cx, cy, s)];
         m = max(m, q.f.x); sum += q.f.y; powSum += q.f.z; lit += q.u.x; dim += q.u.y;
         if (coreOn) { cMax = max(cMax, q.f.w); cSum += asfloat(q.u.z); cLn += asfloat(q.u.w); }
+        [branch] if (ctxStat) lnS += zonePart[ZoneCtxPartIndex(cx, cy, s)].f.x;
     }
     if (coreNodes && tid.x < sub * sub) {                         // the zone's node peaks: the max over its slices' partials
         uint v = 0u;
@@ -562,6 +608,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
         float mc = max(img.r, max(img.g, img.b));
         float s = min(mc, white);
         if (s > driveFloor) { m = max(m, s); sum += s; }
+        [branch] if (ctxStat) lnS += log(max(s, ctxEps));
         if (coreOn) { cMax = max(cMax, s); cSum += mc; cLn += log(max(mc, 0.05f)); }
         if (coreNodes) {                                          // the pixel's NEAREST fine node, inside this zone
             const float tx = ((float)(px - originX) + 0.5f) * (float)(cols * sub) / (float)latW - 0.5f;
@@ -577,18 +624,26 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
         }
     }
 #endif
+    // The boost counts (lit, dim, powSum) are REDUCED only with a boost LUT (boostN: a CB word, the same branch for the
+    // whole group): without one every thread's are 0 / 0 / +0, so [0] already holds the sums the slice partial below
+    // writes, and nothing else reads them.
+    const bool boostSums = boostN != 0u;   // (named: DLC pins the count of the two boost gates)
     gMax[tid.x] = m; gSum[tid.x] = sum;
     gLit[tid.x] = lit; gDim[tid.x] = dim;
     gPow[tid.x] = powSum;
     if (coreOn) { gCMax[tid.x] = cMax; gCSum[tid.x] = cSum; gCLn[tid.x] = cLn; }
+    [branch] if (ctxStat) gLnS[tid.x] = lnS;
     GroupMemoryBarrierWithGroupSync();
     for (uint stride = 128; stride > 0; stride >>= 1) {
         if (tid.x < stride) {
             gMax[tid.x] = max(gMax[tid.x], gMax[tid.x + stride]);
             gSum[tid.x] += gSum[tid.x + stride];
-            gLit[tid.x] += gLit[tid.x + stride];
-            gDim[tid.x] += gDim[tid.x + stride];
-            gPow[tid.x] += gPow[tid.x + stride];
+            [branch] if (ctxStat) gLnS[tid.x] += gLnS[tid.x + stride];
+            if (boostSums) {
+                gLit[tid.x] += gLit[tid.x + stride];
+                gDim[tid.x] += gDim[tid.x + stride];
+                gPow[tid.x] += gPow[tid.x + stride];
+            }
             if (coreOn) {
                 gCMax[tid.x] = max(gCMax[tid.x], gCMax[tid.x + stride]);
                 gCSum[tid.x] += gCSum[tid.x + stride];
@@ -605,6 +660,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
             q.f = float4(gMax[0], gSum[0], gPow[0], coreOn ? gCMax[0] : 0.0f);
             q.u = uint4(gLit[0], gDim[0], coreOn ? asuint(gCSum[0]) : 0u, coreOn ? asuint(gCLn[0]) : 0u);
             zonePart[ZonePartIndex(cx, cy, gid.z)] = q;
+            if (ctxStat) { q.f = float4(gLnS[0], 0.0f, 0.0f, 0.0f); q.u = uint4(0u, 0u, 0u, 0u); zonePart[ZoneCtxPartIndex(cx, cy, gid.z)] = q; }
         }
         return;
     }
@@ -615,8 +671,12 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
         coreNodePeakOut[node] = gNodeMax[tid.x];
     }
     if (tid.x == 0) {
-        float stat = min(gMax[0], gSum[0] / area0);   // min(brightest lit px, sum lit nits*px^2 / A0)
-        float drive = DriveOf(stat);
+        float drive;
+        if (ctxStat) drive = FaldCtxDrive(gMax[0], gSum[0], gLnS[0], n);   // P10 (FLD5)
+        else {
+            float stat = min(gMax[0], gSum[0] / area0);   // min(brightest lit px, sum lit nits*px^2 / A0)
+            drive = DriveOf(stat);
+        }
         // the partial path (1 = touched list, 2 = full-lattice sweep inside a partial run): a drive that moved flags this round
         if (RunModePartial() != 0u && driveOut[uint2(cx, cy)] != drive) InterlockedOr(changeFlags[roundIdx], 1u);
         driveOut[uint2(cx, cy)] = drive;
@@ -726,6 +786,7 @@ groupshared float gMin[256];
 groupshared float gSumAll[256];
 groupshared uint gCount[256];
 groupshared uint gArg[256];
+groupshared float gLnS[256];                                     // statKind 1: sum of ln max(s, ctxEps) (FaldCtxDrive)
 
 // Position of the zone's brightest pixel: k = ly * zw + lx (zw x zh = the zone's own size). Ties: the pixel nearest the
 // zone border (largest key), then the first in row-major order — a total order, so the parallel reduction gives the same
@@ -751,12 +812,15 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
     uint n = zw * zh;
     float m = 0.0f, sum = 0.0f, mAll = -1.0f, mn = 3.0e38f, sumAll = 0.0f;
     uint count = 0, kAll = 0;
+    const bool ctxStat = statKind == 1u;                          // P10 (FLD5): the zone's drive of `solid`
+    float lnS = 0.0f;
 #ifdef FALD_ZONE_COMBINE
     for (uint s = tid.x; s < ZoneSlices(); s += 256) {            // the zone's slice partials, in order
         ZonePart q = zonePart[ZonePartIndex(cx, cy, s)];
         m = max(m, q.f.x); sum += q.f.y;
         if (StarBetter(mAll, kAll, q.f.z, q.u.x, zw, zh)) { mAll = q.f.z; kAll = q.u.x; }
         mn = min(mn, q.f.w); sumAll += asfloat(q.u.z); count += q.u.y;
+        [branch] if (ctxStat) lnS += asfloat(q.u.w);
     }
 #else
     uint kEnd = min(n, (gid.z + 1u) * FALD_ZONE_SLICE_PX);
@@ -770,10 +834,12 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
         if (s > driveFloor) { m = max(m, s); sum += s; }
         if (StarBetter(mAll, kAll, s, k, zw, zh)) { mAll = s; kAll = k; }
         mn = min(mn, s); sumAll += s; count++;
+        [branch] if (ctxStat) lnS += log(max(s, ctxEps));
     }
 #endif
     gMax[tid.x] = m; gSum[tid.x] = sum;
     gMaxAll[tid.x] = mAll; gArg[tid.x] = kAll; gMin[tid.x] = mn; gSumAll[tid.x] = sumAll; gCount[tid.x] = count;
+    [branch] if (ctxStat) gLnS[tid.x] = lnS;
     GroupMemoryBarrierWithGroupSync();
     for (uint stride = 128; stride > 0; stride >>= 1) {
         if (tid.x < stride) {
@@ -785,6 +851,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
             gMin[tid.x] = min(gMin[tid.x], gMin[tid.x + stride]);
             gSumAll[tid.x] += gSumAll[tid.x + stride];
             gCount[tid.x] += gCount[tid.x + stride];
+            [branch] if (ctxStat) gLnS[tid.x] += gLnS[tid.x + stride];
         }
         GroupMemoryBarrierWithGroupSync();
     }
@@ -794,6 +861,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
             ZonePart q;
             q.f = float4(gMax[0], gSum[0], gMaxAll[0], gMin[0]);
             q.u = uint4(gArg[0], gCount[0], asuint(gSumAll[0]), 0u);
+            if (ctxStat) q.u.w = asuint(gLnS[0]);                // statKind 1: the slice's ln sum (FaldCtxDrive)
             zonePart[ZonePartIndex(cx, cy, gid.z)] = q;
             return;
         }
@@ -808,7 +876,9 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
         float aEff = speck ? (sumAll0 - b * cnt) / max(span, 1e-12f) : 0.0f;
         float sparse = (has && speck) ? 1.0f - StarSmooth(starAreaLo, starAreaHi, aEff) : 0.0f;
         if (starPeakHi > 0.0f) sparse *= 1.0f - StarSmooth(starPeakHi, 2.0f * starPeakHi, peak);
-        float solid = has ? (1.0f - sparse) * DriveOf(min(peak, total / area0)) : 0.0f;
+        float solid;
+        if (ctxStat) solid = has ? (1.0f - sparse) * FaldCtxDrive(peak, total, gLnS[0], n) : 0.0f;   // P10 (FLD5)
+        else solid = has ? (1.0f - sparse) * DriveOf(min(peak, total / area0)) : 0.0f;
         float4 statV = float4(peak, (has && speck && aEff < starAreaHi) ? 1.0f : 0.0f, sparse, solid);
         float4 bgV = float4(log(max(b, 1e-12f)), (gCount[0] != 0u) ? (float)gArg[0] : 0.0f, total, aEff);
         // the partial path: a zone whose star statistic moved flags the starfield (its plan is then re-formed everywhere)
@@ -1018,6 +1088,9 @@ inline const char* g_faldConvSource = R"(
 #ifndef FALD_CONV_SO
 #define FALD_CONV_SO 1
 #endif
+// runMode bit 15 (= the C++ FALD_RUN_SKIP_BFIELDS below): write the packed fields (u2) only, not the single B_true /
+// B_est textures (u0 / u1) that nothing but the dumps and the tests read. Clear (every caller until 2026-12-15) = as ever.
+static const uint FALD_RUN_SKIP_BFIELDS = 0x8000u;
 RWTexture2D<float> bTrueOut : register(u0);
 RWTexture2D<float> bEstOut  : register(u1);
 RWTexture2D<float4> fieldsOut : register(u2);   // the two with their flat response: (B_true, flat, B_est, flat) = t39
@@ -1087,10 +1160,104 @@ void ConvRow(Texture2D<float> dmap, Buffer<float> kt, Buffer<float4> kt4, int cx
 #endif
 }
 
+// The group's drive texels, staged once in groupshared memory (2026-12-15, bit for bit ConvRow: the same taps, the same
+// order, the same adds — only where the drive is read from changed). A group's 64 cells lie on the rows cyLo .. cyHi; a
+// map with row reach R reads only the BAND of rows cyLo - R .. cyHi + R (clamped to the lattice), stored row-major from
+// its first row (gDrive[(sy - band row 0) * cols + sx]). The true map's band is staged, used, then the estimate map's in
+// the same array (the true loop is finished before the estimate loop starts). A band of more than FALD_CONV_LDS_FLOATS
+// texels (a huge lattice / reach) runs ConvRow on the textures instead — the decision is the GROUP's (from the group id
+// and the CB only), so every barrier is reached by all its threads.
+// Zero drives: DriveOf returns +0 below driveFloor, the accumulators start at +0, and the panel file's kernel taps are
+// finite (ParseFaldPanelParams refuses any other): a tap with d == 0 adds d * k = +-0, which leaves any sum that is not -0
+// unchanged, and a sum that starts at +0 is never -0 (x + y = 0 exactly rounds to +0). A block of taps whose drives are all
+// zero is therefore skipped — its kernel loads and multiply-adds — and a block with any non-zero drive runs exactly as
+// ConvRow's, so the fields are the same bits.
+#define FALD_CONV_LDS_FLOATS 4096
+groupshared float gDrive[FALD_CONV_LDS_FLOATS];
+// ConvRow over gDrive: o = the band offset of (cx, sy) = rowOff + cx; the drive of tap i sits at o - i.
+void ConvRowLds(int o, Buffer<float> kt, Buffer<float4> kt4, uint rowHead, int RC, int i0, int i1, inout float acc[FALD_CONV_SO]) {
+    float4 head = kt4[rowHead >> 2];
+    i0 = max(i0, asint(head.x) - RC); i1 = min(i1, asint(head.y) - RC);
+    uint rowBase = rowHead + 4u;
+    int i = i0;
+#if FALD_CONV_SO == 1
+    uint kb = rowBase + (uint)RC;
+    [loop] for (; i + 3 <= i1; i += 4) {
+        float d0 = gDrive[o - i], d1 = gDrive[o - i - 1], d2 = gDrive[o - i - 2], d3 = gDrive[o - i - 3];
+        [branch] if (d0 != 0.0f || d1 != 0.0f || d2 != 0.0f || d3 != 0.0f) {
+            float k0 = kt[kb + (uint)i], k1 = kt[kb + (uint)(i + 1)], k2 = kt[kb + (uint)(i + 2)], k3 = kt[kb + (uint)(i + 3)];
+            acc[0] += d0 * k0; acc[0] += d1 * k1; acc[0] += d2 * k2; acc[0] += d3 * k3;
+        }
+    }
+    [loop] for (; i <= i1; i++) {
+        float d = gDrive[o - i];
+        [branch] if (d != 0.0f) acc[0] += d * kt[kb + (uint)i];
+    }
+#elif FALD_CONV_SO == 2
+    if (i <= i1 && (((uint)(i + RC)) & 1u) != 0u) {
+        float d = gDrive[o - i];
+        [branch] if (d != 0.0f) {
+            float4 k = kt4[(rowBase + 2u * (uint)(i + RC)) >> 2];
+            acc[0] += d * k.z; acc[1] += d * k.w;
+        }
+        i++;
+    }
+    [loop] for (; i + 1 <= i1; i += 2) {
+        float d0 = gDrive[o - i], d1 = gDrive[o - i - 1];
+        [branch] if (d0 != 0.0f || d1 != 0.0f) {
+            float4 k = kt4[(rowBase + 2u * (uint)(i + RC)) >> 2];
+            acc[0] += d0 * k.x; acc[1] += d0 * k.y; acc[0] += d1 * k.z; acc[1] += d1 * k.w;
+        }
+    }
+    if (i <= i1) {
+        float d = gDrive[o - i];
+        [branch] if (d != 0.0f) {
+            float4 k = kt4[(rowBase + 2u * (uint)(i + RC)) >> 2];
+            acc[0] += d * k.x; acc[1] += d * k.y;
+        }
+    }
+#elif FALD_CONV_SO == 4
+    [loop] for (; i + 1 <= i1; i += 2) {
+        float d0 = gDrive[o - i], d1 = gDrive[o - i - 1];
+        [branch] if (d0 != 0.0f || d1 != 0.0f) {
+            uint q = (rowBase + 4u * (uint)(i + RC)) >> 2;
+            float4 ka = kt4[q], kb = kt4[q + 1u];
+            acc[0] += d0 * ka.x; acc[1] += d0 * ka.y; acc[2] += d0 * ka.z; acc[3] += d0 * ka.w;
+            acc[0] += d1 * kb.x; acc[1] += d1 * kb.y; acc[2] += d1 * kb.z; acc[3] += d1 * kb.w;
+        }
+    }
+    if (i <= i1) {
+        float d = gDrive[o - i];
+        [branch] if (d != 0.0f) {
+            float4 k = kt4[(rowBase + 4u * (uint)(i + RC)) >> 2];
+            acc[0] += d * k.x; acc[1] += d * k.y; acc[2] += d * k.z; acc[3] += d * k.w;
+        }
+    }
+#else
+    [loop] for (; i <= i1; i++) {
+        float d = gDrive[o - i];
+        [branch] if (d != 0.0f) {
+            uint q = (rowBase + 8u * (uint)(i + RC)) >> 2;
+            float4 ka = kt4[q], kb = kt4[q + 1u];
+            acc[0] += d * ka.x; acc[1] += d * ka.y; acc[2] += d * ka.z; acc[3] += d * ka.w;
+            acc[4] += d * kb.x; acc[5] += d * kb.y; acc[6] += d * kb.z; acc[7] += d * kb.w;
+        }
+    }
+#endif
+}
+// The band of map rows a group with cell rows cyLo .. cyHi reads at row reach R: its first row and its texel count.
+void ConvBand(int cyLo, int cyHi, int R, out int sy0, out uint n) {
+    sy0 = max(cyLo - R, 0);
+    n = (uint)(min(cyHi + R, (int)rows - 1) - sy0 + 1) * cols;
+}
+void ConvStage(Texture2D<float> dmap, int sy0, uint n, uint t) {
+    for (uint k = t; k < n; k += 64u) gDrive[k] = dmap.Load(int3((int)(k % cols), sy0 + (int)(k / cols), 0));
+}
+
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
     uint cell = gid.x * 64u + tid.x;
-    if (cell >= cols * rows) return;
+    const bool active = cell < cols * rows;             // the grid's tail stages with the group, then stays idle
     uint g = gid.y;                                     // the sub-offset group: so = g * FALD_CONV_SO + s
     int cx = (int)(cell % cols), cy = (int)(cell / cols);
 
@@ -1102,15 +1269,37 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
     int j0 = max(-RR, cy - (int)rows + 1), j1 = min(RR, cy);
     float accT[FALD_CONV_SO], accE[FALD_CONV_SO];
     [unroll] for (uint s0 = 0; s0 < FALD_CONV_SO; s0++) { accT[s0] = 0.0f; accE[s0] = 0.0f; }
-    [loop] for (int j = j0; j <= j1; j++)
-        ConvRow(driveTex, kTrue, kTrue4, cx, cy - j, (g * Ht + (uint)(j + RR)) * strideT, RC, i0, i1, accT);
     int EC = (int)reachEstC, ER = (int)reachEstR;
     uint We = 2 * reachEstC + 1, He = 2 * reachEstR + 1;
     uint strideE = 4u + ((We * FALD_CONV_SO + 3u) & ~3u);
     int e0 = max(-EC, cx - (int)cols + 1), e1 = min(EC, cx);
     int f0 = max(-ER, cy - (int)rows + 1), f1 = min(ER, cy);
-    [loop] for (int j2 = f0; j2 <= f1; j2++)
-        ConvRow(driveEstTex, kEst, kEst4, cx, cy - j2, (g * He + (uint)(j2 + ER)) * strideE, EC, e0, e1, accE);
+    // the group's cell rows and the two bands (from the group id and the CB only: the same for every thread)
+    const int cyLo = (int)((gid.x * 64u) / cols), cyHi = (int)(min(gid.x * 64u + 63u, cols * rows - 1u) / cols);
+    int syT, syE; uint nT, nE;
+    ConvBand(cyLo, cyHi, RR, syT, nT);
+    ConvBand(cyLo, cyHi, ER, syE, nE);
+    [branch] if (nT <= FALD_CONV_LDS_FLOATS && nE <= FALD_CONV_LDS_FLOATS) {
+        ConvStage(driveTex, syT, nT, tid.x);
+        GroupMemoryBarrierWithGroupSync();
+        [branch] if (active) {
+            [loop] for (int j = j0; j <= j1; j++)
+                ConvRowLds((cy - j - syT) * (int)cols + cx, kTrue, kTrue4, (g * Ht + (uint)(j + RR)) * strideT, RC, i0, i1, accT);
+        }
+        GroupMemoryBarrierWithGroupSync();               // every thread is done with the true band before it is replaced
+        ConvStage(driveEstTex, syE, nE, tid.x);
+        GroupMemoryBarrierWithGroupSync();
+        [branch] if (active) {
+            [loop] for (int j2 = f0; j2 <= f1; j2++)
+                ConvRowLds((cy - j2 - syE) * (int)cols + cx, kEst, kEst4, (g * He + (uint)(j2 + ER)) * strideE, EC, e0, e1, accE);
+        }
+    } else if (active) {
+        [loop] for (int j = j0; j <= j1; j++)
+            ConvRow(driveTex, kTrue, kTrue4, cx, cy - j, (g * Ht + (uint)(j + RR)) * strideT, RC, i0, i1, accT);
+        [loop] for (int j2 = f0; j2 <= f1; j2++)
+            ConvRow(driveEstTex, kEst, kEst4, cx, cy - j2, (g * He + (uint)(j2 + ER)) * strideE, EC, e0, e1, accE);
+    }
+    if (cell >= cols * rows) return;
     if (boostN != 0u) {
         float b = boostTex.Load(int3(0, 0, 0));
         [unroll] for (uint s1 = 0; s1 < FALD_CONV_SO; s1++) accT[s1] *= b;
@@ -1119,8 +1308,10 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
         uint so = g * FALD_CONV_SO + s2;
         if (so < sub * sub) {                           // (the last group of a sub * sub not divisible by S)
             uint fx = (uint)cx * sub + so % sub, fy = (uint)cy * sub + so / sub;
-            bTrueOut[uint2(fx, fy)] = accT[s2];
-            bEstOut[uint2(fx, fy)] = accE[s2];
+            if ((runMode & FALD_RUN_SKIP_BFIELDS) == 0u) {   // (the two single fields: dumps and tests only, see the flag)
+                bTrueOut[uint2(fx, fy)] = accT[s2];
+                bEstOut[uint2(fx, fy)] = accE[s2];
+            }
             fieldsOut[uint2(fx, fy)] = float4(accT[s2], flatTrueTex.Load(int3(fx, fy, 0)), accE[s2], flatEstTex.Load(int3(fx, fy, 0)));
         }
     }
@@ -1132,6 +1323,11 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
 // dispatch FaldConvGroupsX(cols, rows) x FaldConvGroups(sub, S) groups; the loader's limits (cols, rows <= 512, sub <= 16)
 // keep that inside D3D11's 65535 groups per dimension (<= 4096 x 256).
 static const unsigned int FALD_CONV_THREADS = 64u;
+// runMode (CB word 79) bit 15: the conv pass writes only the packed fields (t39 / u2), not bTrueTex / bEstTex (t5 / t6).
+// OR it into the word (fald_change.h FaldRunModeWord leaves it clear) only on a run where nothing reads t5 / t6 — no
+// dump, no test readback. Bits 0-7 = the path, 8-14 = the conv's sub-offsets per thread (1..8), 16-31 = the list's length
+// (the decide pass masks bit 15 off the sub-offsets).
+static const unsigned int FALD_RUN_SKIP_BFIELDS = 0x8000u;
 inline unsigned int FaldConvGroupsX(unsigned int cols, unsigned int rows) {
     return (cols * rows + FALD_CONV_THREADS - 1u) / FALD_CONV_THREADS;
 }
@@ -1158,6 +1354,11 @@ static const unsigned int FALD_ZONE_SLICES_MAX = 65535u;  // D3D11_CS_DISPATCH_M
 inline const char* g_faldZoneCombineDefine = "#define FALD_ZONE_COMBINE 1\n";
 inline unsigned int FaldZoneSlices(unsigned int cellW, unsigned int cellH) {
     return (cellW * cellH + FALD_ZONE_SLICE_PX - 1u) / FALD_ZONE_SLICE_PX;
+}
+// The partial buffer's records: one per (zone, slice); an FLD5 file (statKind FALD_STAT_CTXPOW) a second half of as many
+// (the HLSL's ZoneCtxPartIndex: the statistic pass's per-slice ln sum). Every FLD1-FLD4 file: the buffer it always had.
+inline unsigned int FaldZonePartRecords(unsigned int zones, unsigned int slices, bool ctxStat) {
+    return zones * slices * (ctxStat ? 2u : 1u);
 }
 
 // Pass 1c (temporal mode 3 "panel clock" only; rules in fald.h above FALD_TEMPORAL_PANEL, reference DLC
@@ -1312,7 +1513,7 @@ RWByteAddressBuffer lateArgs : register(u7);             // ... and the LATE one
 
 [numthreads(1, 1, 1)]
 void main() {
-    uint mode = runMode & 0xFFu, so = (runMode >> 8) & 0xFFu, nList = runMode >> 16;
+    uint mode = runMode & 0xFFu, so = (runMode >> 8) & 0x7Fu, nList = runMode >> 16;   // (bit 15: FALD_RUN_SKIP_BFIELDS)
     if (boostN != 0u && roundIdx < 2u) {                                 // this round's boost from the persistent count
         uint count = boostCount[roundIdx];
         float b = 1.0f;
@@ -1393,11 +1594,12 @@ void main() {
 // clamp(x + k, 0, W - 1) read (a replicated edge row's horizontal sum is the edge row's). R = ceil(3 sigma) <=
 // FALD_GAIN_BLUR_RMAX only (the groupshared limit); a larger sigma runs the three passes (the hosts decide at build:
 // FaldGainBlurFused). gainSmoothFine <= 0: the gain itself (the blur passes copied it).
-static const int FALD_GAIN_BLUR_RMAX = 20;                                     // 56 x 56 + 56 x 16 float2 = 32256 bytes
+static const int FALD_GAIN_BLUR_RMAX = 20;    // 56 x 56 + 56 x 16 float2 + 41 float weights = 32420 bytes (D3D11: 32768)
 inline const char* g_faldGainBlurSource = R"(
 RWTexture2D<float2> gainBlurOut : register(u0);
 groupshared float2 gG[56 * 56];   // the gain over the tile + apron (row-major, 56 wide)
 groupshared float2 gH[56 * 16];   // its horizontal blur on the tile's 16 columns, apron rows included
+groupshared float gBlurW[41];     // the Gaussian's weight of tap k at [k + R] (2 RMAX + 1): 32420 bytes in all, < 32768
 
 [numthreads(16, 16, 1)]
 void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
@@ -1406,6 +1608,11 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
     int span = 16 + 2 * R;
     int x0 = (int)gid.x * 16 - R, y0 = (int)gid.y * 16 - R;              // the apron's origin on the fine grid
     uint t = tid.y * 16u + tid.x;
+    // the taps' weights, once per group (the passes' expression, the same float for every k), read by both sums below
+    if (R > 0 && t < (uint)(2 * R + 1)) {
+        int k = (int)t - R;
+        gBlurW[t] = exp(-0.5f * (float)(k * k) / (gainSmoothFine * gainSmoothFine));
+    }
     // the gain of every apron texel, at the clamped coordinate (= the blur passes' clamped loads of pass 2b's texture)
     for (uint e = t; e < (uint)(span * span); e += 256u) {
         int ax = (int)(e % (uint)span), ay = (int)(e / (uint)span);
@@ -1427,7 +1634,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
         float2 acc = float2(0.0f, 0.0f);
         float wsum = 0.0f;
         for (int k = -R; k <= R; k++) {
-            float w = exp(-0.5f * (float)(k * k) / (gainSmoothFine * gainSmoothFine));
+            float w = gBlurW[k + R];
             acc += w * gG[ry * 56 + cx + R + k]; wsum += w;
         }
         gH[ry * 16 + cx] = acc / wsum;
@@ -1439,7 +1646,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
     float2 acc2 = float2(0.0f, 0.0f);
     float wsum2 = 0.0f;
     for (int k2 = -R; k2 <= R; k2++) {
-        float w2 = exp(-0.5f * (float)(k2 * k2) / (gainSmoothFine * gainSmoothFine));
+        float w2 = gBlurW[k2 + R];
         acc2 += w2 * gH[((int)tid.y + R + k2) * 16 + (int)tid.x]; wsum2 += w2;
     }
     gainBlurOut[uint2(ox, oy)] = acc2 / wsum2;

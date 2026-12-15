@@ -89,6 +89,15 @@ TEST_CASE("ui_model: FALD exists only with a panel file and only runs on FP16 ba
     auto off = BuildPixelPath(ms, Mode::AcmSdr, Mode::AcmSdr, Running());
     CHECK(Get(off, StageId::Fald).light == Light::Off);
     CHECK(Get(off, StageId::Fald).dimmed);
+
+    // Enabled with a refusal (missing file, bad lattice, untrusted twin routing): Fault light.
+    ms.sdrColorCorrection.fald.enabled = true;
+    PathRuntime refused = Running();
+    refused.faldRefusal[0] = 1;
+    CHECK(Get(BuildPixelPath(ms, Mode::AcmSdr, Mode::AcmSdr, refused), StageId::Fald).light == Light::Fault);
+    // Switched off ignores any stale refusal.
+    ms.sdrColorCorrection.fald.enabled = false;
+    CHECK(Get(BuildPixelPath(ms, Mode::AcmSdr, Mode::AcmSdr, refused), StageId::Fald).light == Light::Off);
 }
 
 TEST_CASE("ui_model: the Pipeline page offers FALD in its place until a mode has a panel file") {
@@ -213,7 +222,7 @@ TEST_CASE("ui_model: live layers follow Suspend and the engine; faults only for 
     // The same, viewed from the other mode (the display is in SDR): what would run, no fault.
     CHECK(Get(BuildPixelPath(ms, Mode::HDR, Mode::SDR, rt), StageId::Lut3D).light == Light::Configured);
     // The overlay thread died in hook mode and waits for its auto-restart (isRunning false): the resident hook still
-    // draws tone mapping and the cube; FALD, which the overlay draws, is down.
+    // draws tone mapping, the cube and FALD (FALD runs inside the hook), so none of them is a fault.
     rt = PathRuntime{};
     rt.hookMode = true;
     rt.hookActive = true;
@@ -222,7 +231,18 @@ TEST_CASE("ui_model: live layers follow Suspend and the engine; faults only for 
     auto restarting = BuildPixelPath(ms, Mode::HDR, Mode::HDR, rt);
     CHECK(Get(restarting, StageId::Lut3D).light == Light::Configured);
     CHECK(Get(restarting, StageId::ToneMap).light == Light::Configured);
-    CHECK(Get(restarting, StageId::Fald).light == Light::Fault);
+    CHECK(Get(restarting, StageId::Fald).light == Light::Configured);
+    // Hook mode with the hook gone: FALD is down with the cube, even while the overlay thread runs.
+    rt = Running();
+    rt.hookMode = true;
+    rt.hookActive = false;
+    auto hookGone = BuildPixelPath(ms, Mode::HDR, Mode::HDR, rt);
+    CHECK(Get(hookGone, StageId::Fald).light == Light::Fault);
+    CHECK(Get(hookGone, StageId::Lut3D).light == Light::Fault);
+    // Overlay mode: FALD follows the overlay thread.
+    rt = PathRuntime{};
+    CHECK(Get(BuildPixelPath(ms, Mode::HDR, Mode::HDR, rt), StageId::Fald).light == Light::Fault);
+    CHECK(Get(BuildPixelPath(ms, Mode::HDR, Mode::HDR, Running()), StageId::Fald).light == Light::Configured);
     ms.hdrColorCorrection.fald = FaldSettings();
     // Not running at all (and not suspended): a fault too.
     CHECK(Get(BuildPixelPath(ms, Mode::HDR, Mode::HDR, PathRuntime{}), StageId::ToneMap).light == Light::Fault);
@@ -412,4 +432,33 @@ TEST_CASE("tone map: DISPLAY PEAK says where its value came from") {
     CHECK(has(DisplayPeakTip(1450.0f, 0.0f), "The panel declares no HDR peak."));
     // Every form first says what the value does.
     CHECK(has(DisplayPeakTip(1600.0f, 1600.0f), "The brightest the tone map lets highlights go"));
+}
+
+// The FALD inspector's DETAILS row (fald_core_status.h FaldPanelFileSummary): the grid, the transfer, the zone
+// statistic, then only the optional terms the file carries.
+TEST_CASE("ui: a FALD panel file's summary names its grid, mode, statistic and optional terms") {
+    FaldPanelParams p;
+    p.cols = 48; p.rows = 48;
+    p.transfer = FALD_TRANSFER_PQ;
+    CHECK(FaldPanelFileSummary(p) == L"48x48 zones \u00B7 HDR (PQ) \u00B7 area");   // an FLD1-FLD3 HDR file
+    p.statKind = FALD_STAT_CTXPOW;   // FLD5
+    p.hasBoost = true; p.boostN = 3;
+    CHECK(FaldPanelFileSummary(p) == L"48x48 zones \u00B7 HDR (PQ) \u00B7 context \u00B7 boost");
+    p.boostN = 0;                    // a boost flag without steps is no boost
+    p.hasPedColour = true;
+    CHECK(FaldPanelFileSummary(p) == L"48x48 zones \u00B7 HDR (PQ) \u00B7 context \u00B7 colour pedestal");
+    FaldPanelParams s;
+    s.cols = 32; s.rows = 18;
+    s.transfer = FALD_TRANSFER_GAMMA;
+    s.sdrGamma = 2.2f;
+    CHECK(FaldPanelFileSummary(s) == L"32x18 zones \u00B7 SDR (gamma 2.20) \u00B7 area");
+    s.sdrGamma = 0.0f;               // not measured
+    CHECK(FaldPanelFileSummary(s) == L"32x18 zones \u00B7 SDR (gamma) \u00B7 area");
+    // A file that does not exist gives no summary (and the refusal says why).
+    std::wstring why, summary = L"stale";
+    wchar_t tmp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmp);
+    const std::wstring missing = std::wstring(tmp) + L"desktoplut_no_such_panel_" + std::to_wstring(GetCurrentProcessId()) + L".bin";
+    CHECK(FaldPanelFileRefusal(missing, true, 0, 0, &why, &summary) == DWM_HOOK_FALD_REFUSAL_NO_FILE);
+    CHECK(summary.empty());
 }

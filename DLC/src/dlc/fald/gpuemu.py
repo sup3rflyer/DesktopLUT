@@ -7,7 +7,10 @@ Origin: the 2026-09-15 SDR verification (work guide: "GPU = Python is proven at 
 ``fald_dump``). Kept in the tree so the temporal drive state (:class:`GpuDriveState`, pass 1b; the panel-clock mode
 3 :class:`GpuPanelDriveState`, pass 1c — reference :mod:`dlc.fald.paneltime`) and later
 shader changes have an offline GPU-order reference next to the model-side one (:mod:`dlc.fald.temporal`).
-White-pedestal mode only (pedMode 0).
+Both pedestal modes: pedMode 0 (white, one common factor) and pedMode 1 (``ped_mode=1`` with a file that carries a
+leak colour: the HLSL PedestalTerm's split — the white part under the correction's fade, the colour part a1 - a0 at
+chromaGain under the B_est fade x its own pixel-luminance fade chromaLo..chromaHi; the CB words 36-42 as FillCB
+writes them, tmin * m_c in float32).
 
 Black-frame LED boost (FLD4 panel files, work guide C12): the statistic pass also writes each zone's NON-BLACK flag
 (full-resolution pixel counts — the model's :meth:`FaldModel.active_zone_fraction` counts scale-5 raster pixels, so
@@ -443,7 +446,14 @@ class Emu:
         self.tmin = float(o["tmin"])
         self.sigma = float(f32(o["gainSmoothCells"]) * f32(o["sub"]))
         self.pedMode = 1 if (ped_mode == 1 and o["hasPedColour"]) else 0
-        assert self.pedMode == 0, "channel pedestal mode not emulated"
+        # CB words 36-42 (src/fald.cpp FillCB): tminR/G/B = tmin * the file's leak colour (float32), the colour part's
+        # strength and its own pixel-luminance fade (-1 = follow lumFade; 0 / 0 = none)
+        ped_rgb = o.get("pedRGB", (1.0, 1.0, 1.0))
+        self.tminRGB = np.array([float(f32(f32(o["tmin"]) * f32(m))) for m in ped_rgb], dtype=np.float64)
+        self.chromaGain = float(o.get("chromaGain", 1.0))
+        clo, chi = float(o.get("chromaLo", -1.0)), float(o.get("chromaHi", -1.0))
+        self.chromaLo = self.lumLo if clo < 0.0 else clo
+        self.chromaHi = self.lumHi if chi < 0.0 else chi
         # black-frame LED boost (CB word 34 boostN + words 48-51); 0 = no LUT in the file: the passes below are skipped
         self.boostN = int(o.get("boostN", 0)) if o.get("hasBoost") else 0
         self.litNits, self.litFrac = f32(o.get("boostLitNits", 0.35)), f32(o.get("boostLitFrac", 0.0))
@@ -893,7 +903,7 @@ class Emu:
         hp = np.pad(h, ((R, R), (0, 0)), mode="edge")
         return sum(k[i] * hp[i: i + g.shape[0]] for i in range(2 * R + 1))
 
-    # ---- Correct (white pedestal mode; C10/C11 one-scale ceiling rule)
+    # ---- Correct (both pedestal modes; C10/C11 one-scale ceiling rule)
     def correct(self, img, bT, bE, gain, bEc=None):
         """HLSL Correct; ``bEc`` = the pixel's sampled ceiling estimate (gainTex .y, C15) — None = the per-pixel ``bE``
         (the rule before C15, kept for offline A/B only)."""
@@ -902,21 +912,26 @@ class Emu:
         maxc = img.max(axis=0)
         s = np.minimum(maxc, W)
         bT = np.maximum(bT, 0.0)
-        wfade = smoothstep(self.fadeLo, self.fadeHi, bE)
+        wbest = smoothstep(self.fadeLo, self.fadeHi, bE)
+        wfade = wbest
         if self.lumHi > self.lumLo:
             wlum = smoothstep(self.lumLo, self.lumHi, maxc)
             gain = 1.0 + (gain - 1.0) * wlum
             wfade = wfade * wlum
+        drive = self.drive_of(s).astype(np.float64)
         # PedestalAdjust mode 0
-        pedRef = W * self.drive_of(s).astype(np.float64) * self.tmin
+        pedRef = W * drive * self.tmin
         ped = W * bT * self.tmin
         delta = pedRef - ped                          # same on all channels
         f = np.ones_like(delta)
         neg = delta < 0
         for c in range(3):
             f = np.where(neg, np.minimum(f, img[c] / np.where(neg, -delta, 1.0)), f)
-        term = delta * f * wfade                      # PedestalTerm mode 0
-        u = img + term[None]
+        if self.pedMode != 1:
+            term = (delta * f * wfade)[None]          # PedestalTerm mode 0
+        else:
+            term = self.pedestal_term_channel(img, drive, bT, wbest, wfade, maxc, delta * f)
+        u = img + term
         m = u.max(axis=0)
         cap = W * np.maximum(bEc, 1e-9)
         C = np.minimum(W, cap / KNEE_CAP_TRUST) if KNEE_CAP_TRUST > 0 else np.full_like(cap, W)
@@ -925,6 +940,22 @@ class Emu:
         K = np.where(a > KNEE_START * C, C * (KNEE_START + (1.0 - KNEE_START) * t / (1.0 + t)), a)
         ge = np.where((gain > 1.0) & (m > 1e-9), np.maximum(m, K) / np.where(m > 1e-9, m, 1.0), gain)
         return np.maximum(u * ge[None], 0.0), wfade
+
+    def pedestal_term_channel(self, img, drive, bT, wbest, wfade, maxc, a0):
+        """HLSL PedestalTerm mode 1 (pedMode 1, the UI's PEDESTAL COLOUR): ``a0`` = PedestalAdjust mode 0 (the white rule,
+        common factor: (h, w), the same on all channels), a1 = PedestalAdjust mode 1 (tminV = tmin * the leak colour, each
+        channel floored at -img on its own); the white part keeps the correction's fade ``wfade``, the COLOUR part a1 - a0
+        runs at chromaGain under the B_est fade ``wbest`` x smoothstep(chromaLo, chromaHi, maxc) (when chromaHi > chromaLo).
+        Returns (3, h, w)."""
+        W = self.white
+        tv = self.tminRGB[:, None, None]
+        delta1 = W * drive[None] * tv - W * bT[None] * tv          # pedRef - ped, per channel (HLSL order)
+        a1 = np.maximum(delta1, -img)
+        wchroma = wbest
+        if self.chromaHi > self.chromaLo:
+            wchroma = wchroma * smoothstep(self.chromaLo, self.chromaHi, maxc)
+        a0v = a0[None]
+        return a0v * wfade[None] + (a1 - a0v) * self.chromaGain * wchroma[None]
 
     def fields(self, drive_true, drive_est=None, boost=None):
         """``boost``: the round's LED boost (float32) — multiplies B_true only, as the conv pass does when the file

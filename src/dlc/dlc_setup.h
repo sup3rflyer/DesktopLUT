@@ -47,4 +47,14 @@ constexpr const char* kCharacterizeDoc = "DLC/docs/operator-guide.md";
 std::string CharacterizePrompt(const std::string& dlcName, bool hdr);
 std::string OnboardCharacterizePrompt(const std::string& liveName, bool hdr);
 
+// ---- FALD: the + FALD empty state's PROFILE WITH YOUR ASSISTANT request (UTF-8) ---------------------------------
+// Profiling a mini-LED panel's local dimming is DLC's fald_profile stage tool (one phase per call), as the operator
+// guide's FALD section gives it. `displayName`: DesktopLUT's name for the display; `hdr`: the mode the panel file is
+// for (a file belongs to the mode it was profiled in). The exported .bin is loaded in DesktopLUT by the user.
+constexpr const char* kFaldProfileDoc = "DLC/docs/operator-guide.md";
+constexpr const char* kFaldProfileHeading = "## 15. FALD panel profiling";   // the guide's section (checked by the test)
+// The commands, phases and seam the request names, each as the guide writes it (tests/test_dlc.cpp checks both ways).
+const std::vector<std::string>& FaldProfilePromptFacts();
+std::string FaldProfilePrompt(const std::string& displayName, bool hdr);
+
 }  // namespace dlc

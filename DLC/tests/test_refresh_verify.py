@@ -50,6 +50,12 @@ def _calib(tmp_path: Path, name: str, *, residual=0.0, trim_on=True, model_kw=No
         from dlc.simulation import write_identity_cube
         ctrl.set_3dlut(0, "HDR", str(write_identity_cube(tmp_path / f"{name}_daily.cube", size=17)))
     if layers_on and controller is None:
+        if "fald" in layers_on:
+            from dlc.fald.export import export_panel_params
+            from dlc.fald.model import FaldModel, FaldParams
+            pf = tmp_path / f"{name}_fald_hdr.bin"
+            export_panel_params(FaldModel(FaldParams(width=160, height=160, cols=4, rows=4, transfer="pq")), pf)
+            ctrl.call("runtime.set_fald_params", {"monitor": 0, "mode": "HDR", "params_path": str(pf)})
         ctrl.set_layers(0, "HDR", **{n: True for n in layers_on})
 
     def hz():

@@ -113,6 +113,8 @@ std::atomic<bool> g_hotkeyAnalysisEnabled{ true }; // Enable Win+Shift+X hotkey
 std::atomic<char> g_hotkeyGammaKey{ 'G' };         // Key for gamma toggle
 std::atomic<char> g_hotkeyHdrKey{ 'Z' };           // Key for HDR toggle
 std::atomic<char> g_hotkeyAnalysisKey{ 'X' };      // Key for analysis toggle
+std::atomic<bool> g_hotkeyFaldEnabled{ false };    // Enable Win+Shift+F hotkey (opt-in)
+std::atomic<char> g_hotkeyFaldKey{ 'F' };          // Key for the FALD A/B toggle
 std::atomic<bool> g_startMinimized{ false };       // Start minimized to tray
 std::wstring g_dlcFolder;                          // [UI] DlcFolder (GUI thread)
 std::wstring g_dlcFolderLast;                      // [UI] DlcFolderLast (GUI thread)

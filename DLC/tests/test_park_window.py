@@ -325,6 +325,45 @@ def test_dip_window_mismatch_fires_and_a_match_or_unstamped_dip_does_not(tmp_pat
     assert legacy.stage_preflight().digest["patch_window_size"]["seam"] is False
 
 
+def _fald_on(calib: Calibration, on: bool = True) -> None:
+    calib.controller.client.transport.server.state.layers["0:SDR"] = {
+        "tonemap": False, "desktop_gamma": False, "white_balance": False, "grayscale": False, "fald": on}
+
+
+def test_fald_layer_on_with_a_window_on_black_is_the_boost_mismatch_seam(tmp_path: Path):
+    """Audit 2 #3 (2026-12): the FALD layer corrects toward a uniform full-field reference (boost 1) and divides out the
+    panel's window-on-black LED boost; an MHC calibrated on a 10 % window absorbs that boost and the layer removes it a
+    second time. With the layer ON in the user's stack a windowed patch is a seam (recommend proceed: a judgment)."""
+    c = _calib(tmp_path, "fald_win", report=TEN)
+    _fald_on(c)
+    with pytest.raises(AdjudicationRequired) as exc:
+        c.stage_preflight()
+    req = exc.value.request
+    assert req.key == "preflight:patch-window" and req.recommendation == "proceed"
+    assert [r["code"] for r in req.digest["reasons"]] == ["fald_window_boost_mismatch"]
+    assert req.digest["fald_layer_on"] is True and req.digest["local_dimming"] is True
+    assert "--patch-size 100" in req.question and "full field" in req.question
+    assert "patch_window_area_pct" not in req.question   # setting the profile window does not clear a FALD-only seam
+    # the captured stack wins over the live one (the run switches the layer off after capturing it)
+    c2 = _calib(tmp_path, "fald_win_cap", report=TEN)
+    c2.calib["viewing_layers"] = {"captured": True, "before": {"fald": True}, "disabled": ["fald"]}
+    assert [r["code"] for r in c2._patch_window_size_check()["reasons"]] == ["fald_window_boost_mismatch"]
+
+
+@pytest.mark.parametrize("tech,report,fald,advisory", [
+    ("mini-LED IPS", FULL, True, False),      # full field: the layer's own reference — nothing to say
+    ("White-LED IPS", TEN, False, False),     # a global-backlight LCD: no zone boost, no layer
+    ("mini-LED IPS", TEN, False, True),       # local dimming, layer off: an advisory only, no seam
+])
+def test_fald_window_boost_quiet_or_advisory(tmp_path: Path, tech, report, fald, advisory):
+    c = _calib(tmp_path, "fald_q", tech=tech, report=report)
+    _fald_on(c, fald)
+    out = c.stage_preflight()                 # MappingAdjudicator({}): ANY seam would raise
+    ws = out.digest["patch_window_size"]
+    assert ws["seam"] is False and ws["reasons"] == []
+    assert [a["code"] for a in ws.get("advisories") or []] == (["fald_window_boost_mismatch"] if advisory else [])
+
+
 def test_dip_record_round_trips_the_window_and_old_records_load():
     dip = DisplayInstrumentProfile(display="X", mode="HDR", patch_window_area_pct=9.9225)
     assert DisplayInstrumentProfile.from_dict(dip.as_dict()).patch_window_area_pct == 9.9225

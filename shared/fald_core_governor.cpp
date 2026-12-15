@@ -48,10 +48,14 @@ void FaldCoreGovernor::SetRefreshMs(double ms) {
 void FaldCoreGovernor::Restart() {
     nSamples_ = headSamples_ = 0;
     nIntervals_ = headIntervals_ = 0;
+    ClearGaps();
     haveLastFrame_ = false;
     haveLastFull_ = false;
+    lastGapMs_ = -1.0;
+    lastFullSpacingMs_ = 0.0;
     hardRun_ = 0;
     spacingMs_ = capP90Us_ = 0.0;
+    haveStateChange_ = false;   // a fresh measure: no dwell
     const FaldCoreGovState s = !enabled_ ? FaldCoreGovState::Off
                              : forced_ ? FaldCoreGovState::Forced
                                        : FaldCoreGovState::Running;
@@ -76,6 +80,19 @@ double FaldCoreGovernor::P90() const {
     return v[k];
 }
 
+// the mean (not the median: the GPU share is a sum over time) of the full-run gaps, never less than a refresh interval
+double FaldCoreGovernor::DemandIntervalMs() const {
+    if (nGaps_ < kMinGaps) return refreshMs_;
+    double sum = 0.0;
+    for (unsigned int i = 0; i < nGaps_; i++) sum += gaps_[i];
+    const double mean = sum / (double)nGaps_;
+    return mean > refreshMs_ ? mean : refreshMs_;
+}
+
+double FaldCoreGovernor::DutyP90() const {
+    return P90() * (refreshMs_ / DemandIntervalMs());
+}
+
 // the wall time between full runs that keeps the average GPU share at the budget: p90 every p90 / share
 double FaldCoreGovernor::SpacingFor(double p90Us) const {
     double s = (p90Us / 1000.0) / kBudgetShare;
@@ -84,12 +101,39 @@ double FaldCoreGovernor::SpacingFor(double p90Us) const {
     return s;
 }
 
+void FaldCoreGovernor::NoteClock(double nowMs) {
+    if (!(nowMs == nowMs)) return;   // NaN
+    if (!haveClock_ || nowMs > clockMs_) clockMs_ = nowMs;
+    haveClock_ = true;
+}
+
+void FaldCoreGovernor::MarkStateChange() {
+    stateChangeMs_ = clockMs_;
+    haveStateChange_ = haveClock_;
+}
+
+bool FaldCoreGovernor::DwellPassed() const {
+    if (!haveStateChange_ || !haveClock_) return true;   // no clock passed (or a fresh measure): no dwell
+    return clockMs_ - stateChangeMs_ >= kMinDwellMs;
+}
+
 void FaldCoreGovernor::Cap(double p90Us) {
     capP90Us_ = p90Us;
     spacingMs_ = SpacingFor(p90Us);
-    nSamples_ = headSamples_ = 0;   // the release looks at the capped full runs
+    nSamples_ = headSamples_ = 0;   // the release looks at the capped full runs ...
+    ClearGaps();                    // ... and at the capped gaps
     hardRun_ = 0;
-    if (state_ != FaldCoreGovState::Capped) { state_ = FaldCoreGovState::Capped; Bump(); }
+    if (state_ != FaldCoreGovState::Capped) { state_ = FaldCoreGovState::Capped; MarkStateChange(); Bump(); }
+}
+
+void FaldCoreGovernor::Release() {
+    nSamples_ = headSamples_ = 0;   // the cap decision looks at the uncapped full runs and gaps
+    ClearGaps();
+    hardRun_ = 0;
+    spacingMs_ = capP90Us_ = 0.0;
+    state_ = FaldCoreGovState::Running;
+    MarkStateChange();
+    Bump();
 }
 
 bool FaldCoreGovernor::FullAllowed(double nowMs) const {
@@ -99,13 +143,37 @@ bool FaldCoreGovernor::FullAllowed(double nowMs) const {
     return nowMs - lastFullMs_ >= spacingMs_ - 0.5 * refreshMs_;
 }
 
+// The gap before this full run feeds the demand interval. Capped, a gap the spacing bound (the run came within a refresh
+// interval of the first present the spacing let through: shorter than the larger spacing of the two runs plus one refresh)
+// says nothing about how sparse the demand is: it counts as one refresh interval (full demand), so the cap's own
+// throttling can never make the demand look sparse and release it. Only gaps clearly past the spacing are the demand's.
 void FaldCoreGovernor::OnFullRun(double nowMs) {
+    NoteClock(nowMs);
+    const double curSpacing = state_ == FaldCoreGovState::Capped ? spacingMs_ : 0.0;
+    if (haveLastFull_) {
+        double gap = nowMs - lastFullMs_;
+        if (!(gap >= 0.0)) gap = 0.0;
+        if (gap > kMaxIntervalMs) gap = kMaxIntervalMs;
+        lastGapMs_ = gap;
+        double rec = gap;
+        if (state_ == FaldCoreGovState::Capped) {
+            const double bound = std::max(curSpacing, lastFullSpacingMs_) + refreshMs_;
+            if (gap < bound) rec = refreshMs_;
+        }
+        if (state_ != FaldCoreGovState::Off) {
+            gaps_[headGaps_] = rec;
+            headGaps_ = (headGaps_ + 1u) % kWindow;
+            if (nGaps_ < kWindow) nGaps_++;
+        }
+    }
     lastFullMs_ = nowMs;
     haveLastFull_ = true;
+    lastFullSpacingMs_ = curSpacing;
 }
 
 void FaldCoreGovernor::OnContentFrame(double nowMs) {
     if (!enabled_) return;
+    NoteClock(nowMs);
     if (haveLastFrame_) {
         double d = nowMs - lastFrameMs_;
         if (!(d >= 0.0)) d = 0.0;
@@ -127,24 +195,23 @@ void FaldCoreGovernor::OnSample(double coreUs) {
     if (state_ == FaldCoreGovState::Forced) return;
     const double budget = BudgetUs();
     if (state_ == FaldCoreGovState::Running) {
-        hardRun_ = (coreUs > refreshMs_ * 1000.0) ? hardRun_ + 1u : 0u;
+        // the stutter guard: a run longer than a refresh interval at an active cadence (the gap before the latest full run
+        // no longer than kHardRunGapFactor refreshes or run lengths; unknown = active) — no dwell, no window needed.
+        // The sample is a few runs older than that gap (the ring's readback); under a sustained overload they agree.
+        const bool overrun = coreUs > refreshMs_ * 1000.0;
+        const double activeGap = kHardRunGapFactor * std::max(refreshMs_, coreUs / 1000.0);
+        const bool active = lastGapMs_ < 0.0 || lastGapMs_ <= activeGap;
+        hardRun_ = (overrun && active) ? hardRun_ + 1u : 0u;
         if (hardRun_ >= kHardRun) { Cap(std::max(P90(), coreUs)); return; }
-        if (nSamples_ < kMinSamples) return;
+        if (nSamples_ < kMinSamples || !DwellPassed()) return;
         const double p = P90();
-        if (p > budget) Cap(p);
+        if (p * (refreshMs_ / DemandIntervalMs()) > budget) Cap(p);
         return;
     }
-    // capped: the spacing follows the measured full runs; released with headroom
+    // capped: the spacing follows the measured full runs (the raw p90); released with headroom on the duty-adjusted p90
     if (nSamples_ < kMinSamples) return;
     const double p = P90();
-    if (p * kReleaseMargin <= budget) {
-        nSamples_ = headSamples_ = 0;
-        hardRun_ = 0;
-        spacingMs_ = capP90Us_ = 0.0;
-        state_ = FaldCoreGovState::Running;
-        Bump();
-        return;
-    }
+    if (DwellPassed() && p * (refreshMs_ / DemandIntervalMs()) * kReleaseMargin <= budget) { Release(); return; }
     capP90Us_ = p;
     spacingMs_ = SpacingFor(p);
 }
@@ -157,6 +224,7 @@ FaldCoreGovernorStatus FaldCoreGovernor::Status() const {
     s.samples = nSamples_;
     s.generation = generation_;
     s.contentMs = MedianIntervalMs();
+    s.demandMs = DemandIntervalMs();
     if (state_ == FaldCoreGovState::Capped) {
         s.p90Us = nSamples_ >= kMinSamples ? P90() : capP90Us_;
         s.spacingMs = spacingMs_;
@@ -193,6 +261,7 @@ void FaldCoreTimingRelease(FaldCoreTiming* t) {
         for (int k = 0; k < FaldCoreTiming::kStamps; k++)
             if (t->ts[i][k]) { t->ts[i][k]->Release(); t->ts[i][k] = nullptr; }
         t->inFlight[i] = false;
+        t->open[i] = false;
         t->owner[i] = nullptr;
     }
     t->head = 0;
@@ -221,8 +290,8 @@ unsigned int FaldCoreTimingCollect(FaldCoreTiming* t, ID3D11DeviceContext* ctx, 
         if (!ordered) continue;
         const double toUs = 1e6 / (double)dj.Frequency;
         FaldCoreTimingSample smp;
-        smp.coreUs = (double)((v[1] - v[0]) + (v[3] - v[2]) + (v[5] - v[4]) + (v[7] - v[6])) * toUs;
-        smp.totalUs = (double)(v[7] - v[0]) * toUs;
+        smp.totalUs = (double)(v[2] - v[0]) * toUs;
+        smp.coreUs = smp.totalUs;   // the flank fade's pairs are gone: the core is the whole run
         smp.starUs = (double)(v[1] - v[0]) * toUs;
         smp.owner = owner;
         if (n < maxOut && out) out[n] = smp;
@@ -235,21 +304,35 @@ int FaldCoreTimingBegin(FaldCoreTiming* t, ID3D11DeviceContext* ctx, void* owner
     if (!t || !ctx || !t->ok) return -1;
     const int i = (int)(t->head % (unsigned int)FaldCoreTiming::kSlots);
     if (t->inFlight[i]) return -1;
+    if (t->open[i]) ctx->End(t->dj[i]);   // a run that never reached End: close its disjoint query (never read)
     t->head++;
     t->owner[i] = owner;
+    t->open[i] = true;
     ctx->Begin(t->dj[i]);
     ctx->End(t->ts[i][0]);
     return i;
 }
 
+static bool FaldCoreTimingSlotOk(const FaldCoreTiming* t, ID3D11DeviceContext* ctx, int slot) {
+    return t && ctx && t->ok && slot >= 0 && slot < FaldCoreTiming::kSlots && t->open[slot];
+}
+
 void FaldCoreTimingStamp(FaldCoreTiming* t, ID3D11DeviceContext* ctx, int slot, int k) {
-    if (!t || !ctx || slot < 0 || k <= 0 || k >= FaldCoreTiming::kStamps - 1) return;
-    ctx->End(t->ts[slot][k]);
+    if (k != 1 || !FaldCoreTimingSlotOk(t, ctx, slot)) return;   // k = 2 .. 6: the old layout's empty pairs
+    ctx->End(t->ts[slot][1]);
 }
 
 void FaldCoreTimingEnd(FaldCoreTiming* t, ID3D11DeviceContext* ctx, int slot) {
-    if (!t || !ctx || slot < 0) return;
+    if (!FaldCoreTimingSlotOk(t, ctx, slot)) return;
     ctx->End(t->ts[slot][FaldCoreTiming::kStamps - 1]);
     ctx->End(t->dj[slot]);
+    t->open[slot] = false;
     t->inFlight[slot] = true;
+}
+
+void FaldCoreTimingCancel(FaldCoreTiming* t, ID3D11DeviceContext* ctx, int slot) {
+    if (!FaldCoreTimingSlotOk(t, ctx, slot)) return;
+    ctx->End(t->dj[slot]);
+    t->open[slot] = false;
+    t->owner[slot] = nullptr;
 }

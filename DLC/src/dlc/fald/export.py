@@ -74,11 +74,16 @@ word 48 may be 0 = no boost) with the zone-statistic words in the FLD3 block's r
   word 46  f: stat_ctx_eps (nit, 1e-4 <= eps <= 10)   word 47  reserved (0; refused otherwise); word 42 must be 1
   (kind 1: m = exp(mean over the zone's pixels of ln max(s, eps)), w = m / (m0 + m), gamma = g_lit + (1 - g_lit)(1 - w),
    stat = peak · min(1, Σ_lit / (A0 · peak))^gamma, drive = max(drive_of(stat), floor · (1 - w) · drive_of(peak)))
-An exe from before the P10 shader refuses the FLD5 magic — deliberately: it would run the area statistic under a fit
-whose kernels and corrections assume the context statistic.
-The C++ reader is LoadFaldPanelParams (src/fald.cpp; tests/test_fald.cpp); words 26-30 are optional —
-zero means 'loader default' so older files stay loadable; an FLD1 file loads with m = (1, 1, 1).
-Keep the two in step when adding a word (the work guide forbids a header word without a C++ test).
+The DesktopLUT runtime runs it (shaders: FaldCtxDrive in shared/fald_shader.h, CB words 80-84) since 2026-12-15. An exe
+from before that refuses the FLD5 magic — deliberately: it would run the area statistic under a fit whose kernels and
+corrections assume the context statistic.
+The C++ reader is ParseFaldPanelParams / LoadFaldPanelParams (shared/fald_panel.cpp — the one reader the overlay and
+the DWM hook both run; tests/test_fald.cpp, tests/test_fald_live.cpp) and its Python mirror is
+:func:`dlc.fald.panelfile.read_panel_file`; words 26-30 are optional — zero means 'loader default' so older files stay
+loadable; an FLD1 file loads with m = (1, 1, 1). Keep the three in step when adding a word (the work guide forbids a
+header word without a C++ test). Every file (FLD1-FLD5, all runtime files) this module writes is checked before it lands: every
+header float and table entry finite, then the bytes read back with ``read_panel_file(..., strict_runtime=True)`` (the
+C++ refusals) from a temporary file that replaces the target only when the read-back passes.
   then: curve[curve_n]                                  drive vs ln(nits), linear in ln(nits)
   then: k_true[sub][sub][2*reach_true_r+1][2*reach_true_c+1]   index order (oy, ox, j, i)
   then: k_est [sub][sub][2*reach_est_r+1][2*reach_est_c+1]
@@ -87,6 +92,7 @@ Kernel index i (columns) / j (rows) = sample cell minus source cell, as in the r
 """
 from __future__ import annotations
 
+import os
 import struct
 from pathlib import Path
 from typing import Optional
@@ -260,9 +266,9 @@ def export_panel_params(model: FaldModel, path: Path, gain_clip=(0.25, 4.0), fra
     v2 = p.tmin_rgb is not None
     v3 = p.transfer == "gamma"                       # an SDR/ACM fit always carries its transfer (FLD3)
     v5 = p.stat_kind == "ctxpow"                     # the P10 context statistic: FLD5 (the FLD4 layout + words 42-46)
-    if v5 and require_runtime_compat:
-        raise ValueError("stat_kind='ctxpow' (FLD5) is experimental and not supported by the DesktopLUT C++ runtime "
-                         "(FLD1-FLD4 only); pass allow_experimental_fld5 / require_runtime_compat=False for offline studies")
+    # (require_runtime_compat: every format this writes is a runtime format since FLD5 runs in the shaders, 2026-12-15;
+    # the argument stays for callers, and every file is read back with the C++ refusals either way)
+    del require_runtime_compat
     v4 = len(p.boost_lut) > 0 or v5                  # a fit with a black-frame LED boost LUT: FLD4 (the long header + the block)
     if v3 and not (1.0 <= float(p.sdr_gamma) <= 4.0):
         raise ValueError(f"sdr_gamma {p.sdr_gamma!r} outside the loader's 1..4 gate")
@@ -292,9 +298,10 @@ def export_panel_params(model: FaldModel, path: Path, gain_clip=(0.25, 4.0), fra
     if v4:
         buf += boost
         assert len(buf) == 104 * 4
+    _check_finite(floats, p, kt, ke, curve, v2, v5)            # before anything is written
     buf += curve.tobytes() + np.ascontiguousarray(kt).tobytes() + np.ascontiguousarray(ke).tobytes()
-    Path(path).write_bytes(buf)
     fmt = "FLD5" if v5 else ("FLD4" if v4 else ("FLD3" if v3 else ("FLD2" if v2 else "FLD1")))
+    self_check = _write_checked(Path(path), buf, runtime=True)
     return {"path": str(path), "bytes": len(buf), "k_true_shape": kt.shape, "k_est_shape": ke.shape,
             "curve_n": len(curve), "header_ints": header, "header_floats": floats,
             "format": fmt, "header_bytes": {"FLD1": 128, "FLD2": 160, "FLD3": 192, "FLD4": 416, "FLD5": 416}[fmt],
@@ -307,7 +314,58 @@ def export_panel_params(model: FaldModel, path: Path, gain_clip=(0.25, 4.0), fra
             # the model canvas it was fitted on and the A0 written (converted to frame px² when the two differ)
             "lattice": {"frame_px": [fw, fh], "canvas_px": [int(p.width), int(p.height)],
                         "header_cell_px": [cells_w, cells_h], "extent_word": extent_word,
-                        "fractional": extent_word != 0, "area0_px2": float(np.float32(area0))}}
+                        "fractional": extent_word != 0, "area0_px2": float(np.float32(area0))},
+            # the read-back of the written bytes: "strict_runtime" = read_panel_file(strict_runtime=True) accepted them
+            # (what the C++ runtime accepts) — every format, FLD5 included
+            "self_check": self_check}
+
+
+def _check_finite(floats, p: FaldParams, kt: np.ndarray, ke: np.ndarray, curve: np.ndarray, v2: bool,
+                  v5: bool = False) -> None:
+    """Every float the file will store must be finite (the C++ reader refuses a non-finite header word or table entry —
+    found only when the owner loads the file). Judged on the float32 values written. Raises ValueError naming it."""
+    names = ("white_nits", "tmin", "area0", "w_r", "w_g", "w_b", "gain_min", "gain_max", "drive_floor_nits",
+             "curve_log_min", "curve_log_max", "est_phase_px", "est_phase_py")
+    extra = [("fade_lo", p.fade_lo), ("fade_hi", p.fade_hi), ("gain_smooth_cells", p.gain_smooth_cells),
+             ("lum_fade_lo", p.lum_fade_lo), ("lum_fade_hi", p.lum_fade_hi)]
+    if v2:
+        extra += [(f"tmin_rgb[{i}]", x) for i, x in enumerate(p.tmin_rgb)] + [("ped_chroma_gain", p.ped_chroma_gain)]
+        if p.ped_chroma_lum_fade is not None:
+            clo, chi = p.chroma_lum_fade()
+            extra += [("ped_chroma_lum_fade[0]", clo), ("ped_chroma_lum_fade[1]", chi)]
+    if v5:                                             # FLD5 words 43-46 (stat_ctx_words gates their ranges too)
+        extra += [("stat_ctx_m0", p.stat_ctx_m0), ("stat_ctx_g_lit", p.stat_ctx_g_lit),
+                  ("stat_ctx_floor", p.stat_ctx_floor), ("stat_ctx_eps", p.stat_ctx_eps)]
+    for name, value in list(zip(names, floats)) + extra:
+        if not np.isfinite(np.float32(value)):
+            raise ValueError(f"panel file header word {name} = {value!r} is not a finite float32 (the C++ loader refuses it)")
+    for name, table in (("drive curve", curve), ("k_true", kt), ("k_est", ke)):
+        bad = ~np.isfinite(np.asarray(table, dtype=np.float32))
+        if bool(np.any(bad)):
+            raise ValueError(f"{int(bad.sum())} non-finite entr{'y' if int(bad.sum()) == 1 else 'ies'} in the {name} table "
+                             "(the C++ loader refuses the file)")
+
+
+def _write_checked(path: Path, buf: bytes, *, runtime: bool) -> str:
+    """Write ``buf`` to ``path`` through a temporary file beside it. A runtime file (FLD1-FLD5) is first read back with
+    the C++ refusals (``read_panel_file(..., strict_runtime=True)``) and must also hold the same bytes: a file the
+    runtime would refuse never replaces ``path`` (ValueError, the temporary removed)."""
+    from .panelfile import read_panel_file
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(buf)
+    try:
+        if runtime:
+            try:
+                o = read_panel_file(tmp, strict_runtime=True)
+            except ValueError as e:
+                raise ValueError(f"the exported panel file fails its runtime read-back: {e}") from e
+            if int(o["file_bytes"]) != len(buf) or tmp.read_bytes() != buf:
+                raise ValueError("the exported panel file does not read back as the bytes written")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return "strict_runtime" if runtime else "skipped"
 
 
 def main(argv=None):
@@ -319,7 +377,7 @@ def main(argv=None):
     ap.add_argument("--gain-min", type=float, default=0.25)
     ap.add_argument("--gain-max", type=float, default=4.0)
     ap.add_argument("--allow-experimental-fld5", action="store_true",
-                    help="Allow exporting experimental FLD5 (ctxpow) files not supported by DesktopLUT C++ runtime")
+                    help="(no effect since 2026-12-15: FLD5 / ctxpow is a runtime format; kept for old command lines)")
     a = ap.parse_args(argv)
     model = FaldModel(load_fitted_params(a.fit_json))
     info = export_panel_params(model, a.out_bin, (a.gain_min, a.gain_max),

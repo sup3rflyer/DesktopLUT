@@ -149,8 +149,13 @@ def sim_seed(s: hc.ProbeSession) -> None:
         return
     ctl.set_primaries(s.monitor, s.mode, {"rx": 0.692, "ry": 0.307, "gx": 0.232, "gy": 0.700, "bx": 0.152, "by": 0.051})
     ctl.set_white(s.monitor, s.mode, 0.3127, 0.3290)
+    import struct
     ctl.apply_mhc(s.monitor, s.mode)
     ctl.set_3dlut(s.monitor, s.mode, str(write_identity_cube(s.root / "sim_production.cube", size=17)))
+    panel = s.root / f"sim_fald_{s.mode.lower()}.bin"
+    panel.write_bytes(struct.pack("<I", 0x464C4431) + bytes(31 * 4) if s.mode == "HDR"
+                      else struct.pack("<I", 0x464C4433) + bytes(39 * 4) + struct.pack("<If", 1, 2.27) + bytes(6 * 4))
+    ctl.call("runtime.set_fald_params", {"monitor": s.monitor, "mode": s.mode, "params_path": str(panel)})
     ctl.set_layers(s.monitor, s.mode, fald=True)
 
 

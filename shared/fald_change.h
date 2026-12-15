@@ -25,8 +25,13 @@ struct FaldChangeRect { int left, top, right, bottom; };   // half-open, frame p
 // latW x latH, cols x rows zones, the shaders' ZoneOfPixel rounding). Deduplicated, ascending. `maxZones` caps the
 // list: more touched zones than that returns false (take the full path: a long list costs more than it saves).
 // Degenerate / empty rects touch nothing; a rect entirely outside the lattice touches nothing.
+// Allocation: none for a lattice of up to FALD_TOUCHED_STACK_ZONES zones (the marks live on the stack) beyond `out`'s own
+// growth (clear() keeps its capacity: reserve it once at build); a larger lattice marks in `scratch` when given (assign
+// keeps its capacity), else in a vector of its own. The result does not depend on which.
+#define FALD_TOUCHED_STACK_ZONES 8192u
 bool FaldTouchedZones(const FaldChangeRect* rects, int numRects, unsigned int originX, unsigned int originY, unsigned int latW,
-                      unsigned int latH, unsigned int cols, unsigned int rows, unsigned int maxZones, std::vector<uint32_t>& out);
+                      unsigned int latH, unsigned int cols, unsigned int rows, unsigned int maxZones, std::vector<uint32_t>& out,
+                      std::vector<uint8_t>* scratch = nullptr);
 
 // The partial path's preconditions besides the rects, as the host knows them before the run.
 struct FaldChangeInputs {

@@ -852,15 +852,17 @@ def test_hlsl_star_passes_mirror_the_reference():
     assert c.index("if (!partial) RunStar(r);") < c.index("if (!partial) RunStat(r, 0);")
     assert "r->starOn ? r->starPlanSRV : nullptr" in c and "r->starOn ? r->starPlan2SRV : nullptr" in c and "FALD_SRV_SLOTS = 24" in c   # t0..t23 (t20-t23: the fade stack)
     h = (_SRC / "fald.h").read_text(encoding="utf-8")
-    assert "FALD_CB_BYTES = 320" in (_SHARED / "fald_panel.h").read_text(encoding="utf-8")        # 80 words since the lattice extent (fractional pitch, 2026-10-19)
-    assert f"FALD_STAR_EVEN_REACH_MAX = {gpuemu.STAR_EVEN_REACH_MAX}" in h and f"FALD_STAR_REACH_MAX = {gpuemu.STAR_REACH_MAX}" in h
+    panel_h = (_SHARED / "fald_panel.h").read_text(encoding="utf-8")
+    assert "FALD_CB_BYTES = 352" in panel_h        # 88 words since the P10 statistic (FLD5, 2026-12-15)
+    assert f"FALD_STAR_EVEN_REACH_MAX = {gpuemu.STAR_EVEN_REACH_MAX}" in panel_h and f"FALD_STAR_REACH_MAX = {gpuemu.STAR_REACH_MAX}" in panel_h
     # ... and the DWM hook (acb94f5): the same order, the same t15 / t18 bindings, the same reach limits
     hk = _HOOK.read_text(encoding="utf-8")
     hrun = hk[hk.index("bool FaldRun("):]
     assert hrun.index("if (!partial) RunStar(m);") < hrun.index("if (!partial) RunStat(m, 0);")   # (the full path's calls)
     assert "m->starOn ? m->starPlanSRV : nullptr" in hk and "m->starOn ? m->starPlan2SRV : nullptr" in hk
-    assert f"if (t.starReach > {gpuemu.STAR_REACH_MAX}u) t.starReach = {gpuemu.STAR_REACH_MAX}u;" in hk
-    assert f"if (t.starEvenReach > {gpuemu.STAR_EVEN_REACH_MAX}u) t.starEvenReach = {gpuemu.STAR_EVEN_REACH_MAX}u;" in hk
+    assert "FaldSanitizeStarfieldFields(" in c and "FaldSanitizeStarfieldFields(" in hk
+    assert "if (reach > FALD_STAR_REACH_MAX) reach = FALD_STAR_REACH_MAX;" in panel_h
+    assert "if (evenReach > FALD_STAR_EVEN_REACH_MAX) evenReach = FALD_STAR_EVEN_REACH_MAX;" in panel_h
 
 
 def test_every_reference_parameter_reaches_the_emulator():

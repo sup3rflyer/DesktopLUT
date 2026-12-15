@@ -2219,3 +2219,83 @@ TEST_CASE("IniWriteBatch: the saved file is byte-identical to unbatched writes")
     CHECK(direct.find("FaldGlowFill") == std::string::npos);
     CHECK(direct.find("UserKeptKey=kept") != std::string::npos);
 }
+
+// The FALD A/B hotkey: an INI from before it gets it OFF with the key F (nobody gets a new global hotkey), and a
+// user's choice survives a restart.
+TEST_CASE("LoadSettings/SaveSettings: [General] HotkeyFaldEnabled / HotkeyFaldKey default off + F and round-trip") {
+    AppIniGuard guard;
+    if (!guard.usable) { MESSAGE("skipped: an INI already exists next to the test executable"); return; }
+    const wchar_t* ini = guard.path.c_str();
+    g_gui.monitors.clear();
+    g_gui.monitorSettings.clear();
+    g_gui.parkedSettings.clear();
+    WritePrivateProfileStringW(L"General", L"StartMinimized", L"false", ini);   // an INI without either key
+    g_hotkeyFaldEnabled = true;
+    g_hotkeyFaldKey = 'Q';
+    LoadSettings();
+    CHECK(g_hotkeyFaldEnabled.load() == false);
+    CHECK(g_hotkeyFaldKey.load() == 'F');
+    CHECK(g_hotkeyHdrKey.load() == 'Z');   // the other hotkeys keep their own defaults
+    // The defaults are written as such.
+    SaveSettings();
+    wchar_t buf[16] = {};
+    GetPrivateProfileStringW(L"General", L"HotkeyFaldEnabled", L"<absent>", buf, 16, ini);
+    CHECK(std::wstring(buf) == L"false");
+    GetPrivateProfileStringW(L"General", L"HotkeyFaldKey", L"<absent>", buf, 16, ini);
+    CHECK(std::wstring(buf) == L"F");
+    // A non-default choice round-trips.
+    g_hotkeyFaldEnabled = true;
+    g_hotkeyFaldKey = 'J';
+    SaveSettings();
+    g_hotkeyFaldEnabled = false;
+    g_hotkeyFaldKey = 'F';
+    LoadSettings();
+    CHECK(g_hotkeyFaldEnabled.load() == true);
+    CHECK(g_hotkeyFaldKey.load() == 'J');
+    // A key that is no letter falls back to F; a lower-case letter is taken in upper case.
+    WritePrivateProfileStringW(L"General", L"HotkeyFaldKey", L"7", ini);
+    LoadSettings();
+    CHECK(g_hotkeyFaldKey.load() == 'F');
+    WritePrivateProfileStringW(L"General", L"HotkeyFaldKey", L"k", ini);
+    LoadSettings();
+    CHECK(g_hotkeyFaldKey.load() == 'K');
+    g_hotkeyFaldEnabled = false;
+    g_hotkeyFaldKey = 'F';
+}
+
+TEST_CASE("FALD hotkey: toggles only on an FP16 live display with a panel file, never during a calibration") {
+    using act::FaldHotkey;
+    CHECK(act::DecideFaldHotkey(true, false, true, true, true) == FaldHotkey::Toggle);
+    CHECK(act::DecideFaldHotkey(true, false, true, true, false) == FaldHotkey::NoPanelFile);
+    CHECK(act::DecideFaldHotkey(true, false, true, false, true) == FaldHotkey::LegacySdr);
+    CHECK(act::DecideFaldHotkey(true, false, false, false, true) == FaldHotkey::ModeUnknown);
+    CHECK(act::DecideFaldHotkey(true, true, true, true, true) == FaldHotkey::Ignore);
+    CHECK(act::DecideFaldHotkey(true, true, true, false, false) == FaldHotkey::Ignore);
+    CHECK(act::DecideFaldHotkey(false, false, true, true, true) == FaldHotkey::Ignore);
+}
+
+TEST_CASE("FALD KEEP COPY: what counts as inside fald_panels, and the copy's file name") {
+    const std::wstring folder = L"C:\\Tools\\DesktopLUT\\fald_panels";
+    CHECK(act::IsPathInFolder(L"C:\\Tools\\DesktopLUT\\fald_panels\\pa32_hdr.bin", folder));
+    CHECK(act::IsPathInFolder(L"c:/tools/desktoplut/FALD_PANELS/pa32_hdr.bin", folder));          // case, separators
+    CHECK(act::IsPathInFolder(L"C:\\Tools\\DesktopLUT\\x\\..\\fald_panels\\.\\a.bin", folder));     // . and ..
+    CHECK_FALSE(act::IsPathInFolder(L"C:\\Tools\\DesktopLUT\\fald_panels_old\\a.bin", folder));     // a sibling
+    CHECK_FALSE(act::IsPathInFolder(L"C:\\Tools\\DesktopLUT\\fald_panels", folder));                // the folder itself
+    CHECK_FALSE(act::IsPathInFolder(L"C:\\Tools\\DesktopLUT\\fald_panels\\..\\a.bin", folder));     // walks out
+    CHECK_FALSE(act::IsPathInFolder(L"H:\\Projects\\DesktopLUT\\DLC\\results\\a.bin", folder));
+    CHECK_FALSE(act::IsPathInFolder(L"", folder));
+    CHECK_FALSE(act::IsPathInFolder(L"C:\\a.bin", L""));
+    // The folder sits next to DesktopLUT.ini (the portable layout).
+    const std::wstring ini = GetIniPath();
+    const std::wstring local = act::FaldPanelsFolder();
+    CHECK(local == ini.substr(0, ini.find_last_of(L"\\/") + 1) + L"fald_panels");
+    CHECK(act::IsFaldPanelFileLocal(local + L"\\a.bin"));
+    CHECK_FALSE(act::IsFaldPanelFileLocal(ini));
+    // The copy keeps the file's own name; characters Windows refuses become '_'.
+    CHECK(act::FaldPanelLocalFileName(L"H:\\DLC\\results\\fald_profile_pa32_HDR_2026-12-01\\pa32_HDR.bin") == L"pa32_HDR.bin");
+    CHECK(act::FaldPanelLocalFileName(L"D:/x/y/panel v2.bin") == L"panel v2.bin");
+    CHECK(act::FaldPanelLocalFileName(std::wstring(L"weird") + L'\x01' + L"name.bin") == L"weird_name.bin");
+    CHECK(act::FaldPanelLocalFileName(L"C:\\x\\name.bin. ") == L"name.bin");
+    CHECK(act::FaldPanelLocalFileName(L"C:\\x\\") == L"fald_panel.bin");
+    CHECK(act::FaldPanelLocalFileName(L"") == L"fald_panel.bin");
+}
