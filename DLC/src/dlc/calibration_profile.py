@@ -140,13 +140,118 @@ class ProbeMatchSpec:
 DEFAULT_DRIFT_HEADROOM = 2.0
 
 
+# Panel classes (oled-plan O-F1). ``panel.emission`` says where the light comes from, which decides the
+# defaults a run picks for a panel it has not measured yet (patch window, idle park, soak policy, load model):
+#   backlight_local  — an LCD whose backlight dims per zone (mini-LED / FALD);
+#   backlight_global — an LCD with one backlight level for the whole screen (edge-lit, no local dimming);
+#   oled             — self-emissive pixels (WOLED, QD-OLED, …): burn-in / retention, and most run ABL.
+# ``panel.subpixel``: ``rgb`` or ``rgbw`` (WOLED's white subpixel adds light the three primaries do not
+# sum to). Unknown stays unknown — a measurement decides it, never a guess here.
+PANEL_EMISSION_CLASSES: tuple[str, ...] = ("backlight_local", "backlight_global", "oled")
+PANEL_SUBPIXEL_LAYOUTS: tuple[str, ...] = ("rgb", "rgbw")
+
+
 @dataclass(frozen=True)
 class PanelInfo:
     tech: Optional[str] = None
     bit_depth: int = 10
     backlight_zones: Optional[int] = None
     resolution: Optional[str] = None
-    hdr_peak_nits: Optional[float] = None
+    hdr_peak_nits: Optional[float] = None   # informational: nothing reads it (characterize measures the peak)
+    # O-F1 panel class. ``None`` = not stated: the public helpers below infer it from ``tech`` /
+    # ``backlight_zones`` (and say so), exactly as the substring tests did before the schema existed.
+    emission: Optional[str] = None          # one of PANEL_EMISSION_CLASSES
+    subpixel: Optional[str] = None          # one of PANEL_SUBPIXEL_LAYOUTS
+    abl: Optional[bool] = None              # the panel dims large bright areas (automatic brightness limiter)
+
+
+def _tech_words(panel: "PanelInfo") -> set[str]:
+    """``panel.tech`` as lower-case words ("White-LED IPS" → {"white", "led", "ips", "white-led"}), so a
+    class test matches a whole word, never a fragment of another one ("va" inside "nova")."""
+    import re
+    text = str(panel.tech or "").lower()
+    words = set(re.findall(r"[a-z0-9]+", text))
+    words.update(re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)+", text))
+    return words
+
+
+def panel_class(display: "DisplayConfig") -> dict[str, Any]:
+    """The display's panel class with where each value came from, for a digest stamp (O-F1: every value
+    is overridable and stamped). ``{"emission": ..., "subpixel": ..., "abl": ...,
+    "source": {"emission": "profile"|"inferred"|"unknown", ...}}``.
+
+    Inference (used only when the profile does not state a value):
+      * emission — ``tech`` naming OLED → ``oled``; a zone count > 1 or ``tech`` naming mini-LED / FALD /
+        local dimming → ``backlight_local``; ``tech`` naming an LCD family (LCD, IPS, VA, TN, LED) →
+        ``backlight_global``; otherwise unknown (``None``).
+      * subpixel — ``tech`` naming WOLED / WRGB → ``rgbw``; ``tech`` naming QD-OLED → ``rgb``; any LCD
+        class → ``rgb``; otherwise unknown.
+      * abl — emission ``oled`` → ``True`` (every OLED on the market limits large bright areas); anything
+        else → ``None`` (unknown: many mini-LED panels also limit a full-field HDR white — a measurement,
+        ``peak_by_window``, decides, not this table).
+    """
+    panel = display.panel
+    words = _tech_words(panel)
+    src: dict[str, str] = {}
+
+    emission = panel.emission
+    if emission is not None:
+        src["emission"] = "profile"
+    else:
+        zones = panel.backlight_zones
+        try:
+            zones_n = int(zones) if zones is not None else 0
+        except (TypeError, ValueError):
+            zones_n = 0
+        if any("oled" in w for w in words):        # OLED, WOLED, QD-OLED, AMOLED, QDOLED
+            emission = "oled"
+        elif zones_n > 1 or words & {"mini", "miniled", "mini-led", "fald", "local"}:
+            emission = "backlight_local"
+        elif words & {"lcd", "ips", "va", "tn", "led", "ads", "pls"}:
+            emission = "backlight_global"
+        src["emission"] = "inferred" if emission is not None else "unknown"
+
+    subpixel = panel.subpixel
+    if subpixel is not None:
+        src["subpixel"] = "profile"
+    else:
+        if words & {"woled", "wrgb", "w-oled"}:
+            subpixel = "rgbw"
+        elif words & {"qd-oled", "qdoled"} or emission in ("backlight_local", "backlight_global"):
+            subpixel = "rgb"
+        src["subpixel"] = "inferred" if subpixel is not None else "unknown"
+
+    abl = panel.abl
+    if abl is not None:
+        src["abl"] = "profile"
+    else:
+        abl = True if emission == "oled" else None
+        src["abl"] = "inferred" if abl is not None else "unknown"
+
+    return {"emission": emission, "subpixel": subpixel, "abl": abl, "source": src}
+
+
+def panel_emission_class(display: "DisplayConfig") -> Optional[str]:
+    """The display's emission class (one of :data:`PANEL_EMISSION_CLASSES`), or ``None`` when neither the
+    profile states it nor ``tech`` / ``backlight_zones`` imply it. See :func:`panel_class`."""
+    return panel_class(display)["emission"]
+
+
+def _panel_choice(panel: dict[str, Any], key: str, allowed: tuple[str, ...]) -> Optional[str]:
+    raw = panel.get(key)
+    if raw is None:
+        return None
+    v = str(raw).strip().lower().replace("-", "_")
+    if v not in allowed:
+        raise ValueError(f"panel.{key} must be one of {', '.join(allowed)} (or absent), got {raw!r}")
+    return v
+
+
+def _panel_abl(panel: dict[str, Any]) -> Optional[bool]:
+    raw = panel.get("abl")
+    if raw is None or isinstance(raw, bool):
+        return raw
+    raise ValueError(f"panel.abl must be true or false (or absent), got {raw!r}")
 
 
 # Valid idle-park levels (see DisplayConfig.idle_park).
@@ -177,12 +282,12 @@ class DisplayConfig:
 
     @property
     def is_emissive(self) -> bool:
-        """True for a self-emissive panel — ``panel.tech`` names OLED (WOLED, QD-OLED, …),
-        case-insensitive. Emissive panels burn in / retain a static patch and most run ABL (a
+        """True for a self-emissive panel — ``panel.emission: oled``, or, when the profile does not state
+        the emission class, ``panel.tech`` names OLED (WOLED, QD-OLED, …), case-insensitive. Emissive panels burn in / retain a static patch and most run ABL (a
         full-field patch is dimmed by the panel's power limiter), so idle parking and the patch
         window are treated differently for them. An unknown tech is NOT emissive (today's default
         path — mini-LED / white-LED LCDs — stays unchanged)."""
-        return "oled" in str(self.panel.tech or "").lower()
+        return panel_emission_class(self) == "oled"
 
     @property
     def idle_park(self) -> str:
@@ -832,6 +937,9 @@ def _display_config(raw: dict[str, Any]) -> DisplayConfig:
             backlight_zones=panel.get("backlight_zones"),
             resolution=panel.get("resolution"),
             hdr_peak_nits=panel.get("hdr_peak_nits"),
+            emission=_panel_choice(panel, "emission", PANEL_EMISSION_CLASSES),
+            subpixel=_panel_choice(panel, "subpixel", PANEL_SUBPIXEL_LAYOUTS),
+            abl=_panel_abl(panel),
         ),
         sdr_target=raw.get("sdr_target"),
         hdr_target=raw.get("hdr_target"),

@@ -24,11 +24,14 @@ displays:
     desktoplut_monitor: 0             # DesktopLUT's monitor index (shown in its GUI / `windows.query_monitors`)
     argyll_display: 1                 # Argyll's 1-based display number (dispwin -?? lists them)
     panel:
-      tech: mini-LED IPS              # free text; include "OLED" for any OLED (enables OLED safety defaults)
+      tech: mini-LED IPS              # free text (informational once `emission` is set)
+      emission: backlight_local       # backlight_local (mini-LED / FALD) | backlight_global (one backlight) | oled.
+                                      #   Picks the defaults for a panel DLC has not measured yet (idle park, patch
+                                      #   window, …). Absent = inferred from `tech` (a word containing "OLED" → oled)
+      subpixel: rgb                   # rgb | rgbw (WOLED's white subpixel). Absent = inferred, else unknown
       backlight_zones: 1152           # local-dimming zone count (FALD only)
       bit_depth: 10                   # the LINK depth DLC drives (DP: usually 10; HDMI 2.0 4K60: often 8)
-      resolution: 3840x2160
-      hdr_peak_nits: 1000             # rough spec-sheet peak; characterize measures the real one
+      resolution: 3840x2160           # informational
     sdr_target: srgb_g22_120
     hdr_target: rec2020_pq
     probe_match:                      # recipe for --flow build-correction (Argyll ccxxmake), needs a spectrometer
@@ -49,6 +52,7 @@ displays:
     argyll_display: 2
     panel:
       tech: White-LED IPS
+      emission: backlight_global      # edge-lit: one backlight level for the whole screen
       bit_depth: 8
       resolution: 2560x1440
     sdr_target: srgb_g22_120
@@ -68,10 +72,12 @@ displays:
     desktoplut_monitor: 2
     argyll_display: 3
     panel:
-      tech: WOLED                     # contains "OLED" → black idle park + window checks
+      tech: WOLED
+      emission: oled                  # → black idle park + patch-window checks
+      subpixel: rgbw                  # WOLED; a QD-OLED is rgb
+      abl: true                       # dims large bright areas (absent on an OLED = true)
       bit_depth: 10
       resolution: 3840x2160
-      hdr_peak_nits: 650
     patch_window_area_pct: 10         # ABL: measure through a ~10 % AREA window. The daemon's --patch-size is a
                                       #   LINEAR % of the short side: p = 100·sqrt(A/100 · long/short) →
                                       #   16:9 = 42, 16:10 = 40, 21:9 = 49, 32:9 = 60. Start it with that and
@@ -99,7 +105,9 @@ targets:
       method: numeric                 # numeric D65 (0.3127, 0.3290)
     white_luminance_nits: 120         # set the OSD to land near this; DLC asks at the brightness seams
 
-  # HDR: Rec.2020 container, PQ, D65. The peak is MEASURED (characterize); this value is only a fallback.
+  # HDR: Rec.2020 container, PQ, D65. DLC calibrates to the panel's MEASURED sustained peak (characterize);
+  # before characterize has run it uses a 1600-nit placeholder and flags it ungrounded. `peak_luminance_nits`
+  # is the VIEWING peak for DesktopLUT's tone map: the calibration does not read it.
   rec2020_pq:
     colorspace: Rec.2020
     transfer: { type: pq }
@@ -110,7 +118,8 @@ targets:
     colorspace: Rec.2020
     transfer: { type: pq }
     white: { intent: D65, method: numeric }
-    peak_luminance_nits: 650          # OLED peak depends on the window size — measure it at your patch window
+    peak_luminance_nits: 650          # viewing peak (not read by the calibration); an OLED's peak depends on the
+                                      #   window size — characterize measures it at your patch window
 
 quality:                              # advisory ΔE targets shown at the verify seam — you decide acceptance
   avg_de2000: 1.5

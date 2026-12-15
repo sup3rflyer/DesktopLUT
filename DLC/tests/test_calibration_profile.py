@@ -466,3 +466,57 @@ def test_target_oog_mapping_profile_key_defaults_to_vertex_and_reaches_the_engin
     assert p.engine_target("srgb_g22").oog_mapping == "vertex"
     p.targets["rec2020_pq"] = replace(p.targets["rec2020_pq"], oog_mapping="chroma-clip")
     assert p.engine_target("rec2020_pq").oog_mapping == "chroma-clip"
+
+
+# --- O-F1: panel-class schema (oled-plan-2026-10-16) -------------------------------------------------
+
+
+def _display_from(panel: dict, **extra) -> "cp.DisplayConfig":
+    return cp._display_config({"name": "D", "desktoplut_monitor": 0, "panel": panel, **extra})
+
+
+@pytest.mark.parametrize("panel, emission, subpixel, abl", [
+    ({"tech": "mini-LED IPS", "backlight_zones": 2304}, "backlight_local", "rgb", None),
+    ({"tech": "IPS", "backlight_zones": 1152}, "backlight_local", "rgb", None),
+    ({"tech": "White-LED IPS"}, "backlight_global", "rgb", None),
+    ({"tech": "WOLED"}, "oled", "rgbw", True),
+    ({"tech": "QD-OLED"}, "oled", "rgb", True),
+    ({"tech": "Nova panel"}, None, None, None),          # "va" inside a word is not VA
+    ({}, None, None, None),
+])
+def test_panel_class_inferred_when_the_profile_is_silent(panel, emission, subpixel, abl):
+    d = _display_from(panel)
+    pc = cp.panel_class(d)
+    assert (pc["emission"], pc["subpixel"], pc["abl"]) == (emission, subpixel, abl)
+    assert cp.panel_emission_class(d) == emission
+    assert pc["source"]["emission"] == ("inferred" if emission else "unknown")
+    assert d.is_emissive is (emission == "oled")
+
+
+def test_panel_class_stated_values_win_and_are_stamped_as_profile():
+    # A stated class overrides what tech implies, both ways; the stamp says it came from the profile.
+    d = _display_from({"tech": "OLED", "emission": "backlight_global", "subpixel": "rgb", "abl": False})
+    pc = cp.panel_class(d)
+    assert pc == {"emission": "backlight_global", "subpixel": "rgb", "abl": False,
+                  "source": {"emission": "profile", "subpixel": "profile", "abl": "profile"}}
+    assert d.is_emissive is False and d.idle_park == "mid"
+    d = _display_from({"tech": "some panel", "emission": "OLED"})       # case-insensitive
+    assert d.is_emissive is True and d.idle_park == "black"
+    assert cp.panel_class(d)["abl"] is True and cp.panel_class(d)["source"]["abl"] == "inferred"
+    assert cp.panel_emission_class(_display_from({"emission": "backlight-local"})) == "backlight_local"
+
+
+@pytest.mark.parametrize("panel", [{"emission": "plasma"}, {"subpixel": "pentile"}, {"abl": "yes"}])
+def test_panel_class_refuses_an_unknown_value(panel):
+    with pytest.raises(ValueError, match=r"panel\.(emission|subpixel|abl)"):
+        _display_from(panel)
+
+
+def test_example_profile_parses_with_the_panel_class_schema():
+    example = Path(__file__).resolve().parents[1] / "calibration_profile.example.yaml"
+    prof = cp.load_profile(example)
+    classes = [cp.panel_emission_class(d) for d in prof.displays]
+    assert classes == ["backlight_local", "backlight_global", "oled"]
+    assert [d.is_emissive for d in prof.displays] == [False, False, True]
+    # N9 / A2: the example no longer asks for the dead per-panel peak.
+    assert "hdr_peak_nits" not in example.read_text(encoding="utf-8")
