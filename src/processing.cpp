@@ -22,6 +22,8 @@
 #include "gui_mhc.h"
 #include "whitelist.h"
 #include "dwm_inject.h"
+#include "dwm_etw_monitor.h"
+#include "desktoplut_ipc_server.h" // IsCalibrationSessionActive
 #include "dwmcore_scan.h"
 #include "fald_core_status.h"   // FaldCoreGovLayersStopped
 #include "actions/notify.h"
@@ -1148,6 +1150,32 @@ bool AnyMonitorNeedsProcessing() {
     return false;
 }
 
+static bool AnyDesktopGammaConfiguredLocked();
+
+// `settingsLockHeld`: the caller holds g_monitorSettingsMutex (it is not recursive; two of the three callers do).
+static bool AnyDwmHookExtraModuleActive(bool settingsLockHeld) {
+    // Suppress CP5 viewing/diagnostic modules while a DLC calibration session is active so neutral runs
+    // don't keep the hook resident purely for warmth/deband/analysis.
+    if (IsCalibrationSessionActive()) return false;
+    const float db = g_dwmHookDebandStrength.load();
+    const float wk = g_dwmHookWarmthKelvin.load();
+    const int am = g_dwmHookAnalysisMode.load();
+    // Deband only runs on FP16 displays (HDR or ACM SDR): never inject DwmHook.dll purely for deband on
+    // a Legacy SDR-only desktop (otherwise the DLL sees zero active work and self-unloads).
+    const bool debandNeeded = (std::isfinite(db) && db > 0.0f && AnyDxgiMonitorFp16());
+    const bool warmthNeeded = (std::isfinite(wk) && wk > 0.0f && std::fabs(wk - 6500.0f) >= 1.0f);
+    const bool analysisNeeded = (am >= 1 && am <= 3);
+    // SDR Gamma 2.2 through the hook (H2/H3): the DLL must stay resident both while opted in (so
+    // CreatePixelShader is armed for a fresh D3D11 device on Win+Ctrl+Shift+B, even when MHC Desktop Gamma
+    // is currently active and will step aside automatically once spliced) AND while a splice is active on
+    // the current dwm.exe (so SyncSdrGammaStateForDevice observes a same-PID device reset and clears the
+    // kernel marker for live-revert). Standalone SDR Gamma skips DirectFlip/OverlayTestMode patches in dllmain.
+    (void)settingsLockHeld;
+    const bool sdrGammaNeeded =
+        (g_dwmHookSdrGamma22.load() || IsDwmSdrGammaSplicedForCurrentDwm()) && AnyDxgiMonitorHdr();
+    return debandNeeded || warmthNeeded || analysisNeeded || sdrGammaNeeded;
+}
+
 std::vector<DwmHookMonitorLUT> DesiredDwmHookStagingSet() {
     std::vector<DwmHookMonitorLUT> set;
     std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
@@ -1176,8 +1204,9 @@ std::vector<DwmHookMonitorLUT> DesiredDwmHookStagingSet() {
     // the shared memory, so it is listed only when no display has hook work: a hook that is resident for another
     // display serves it as it is, without a re-injection.
     if (set.empty() && g_dwmHookMode.load()) {
+        const bool extraModules = AnyDwmHookExtraModuleActive(/*settingsLockHeld=*/true);
         for (size_t i = 0; i < g_gui.monitorSettings.size() && i < g_gui.monitors.size(); i++) {
-            if (!MhcFallbackWantsLiveLayers((int)i)) continue;
+            if (!extraModules && !MhcFallbackWantsLiveLayers((int)i)) continue;
             MONITORINFO mi = { sizeof(mi) };
             if (!GetMonitorInfo(g_gui.monitors[i], &mi)) continue;
             DwmHookMonitorLUT lut;   // no files: the position alone
@@ -1214,10 +1243,12 @@ static std::vector<int> WantedPipelineMonitorsLocked() {
     for (const auto& ms : g_gui.monitorSettings) needs.push_back(MonitorNeedsProcessing(ms));
     const int forceMon = g_previewForceMonitor.load(std::memory_order_acquire);
     if (forceMon >= 0 && forceMon < (int)needs.size()) needs[(size_t)forceMon] = true;
-    // A display whose MHC calibration the DWM hook applies (mhc_fallback.h): the hook is its live layer.
-    if (g_dwmHookMode.load())
+    // A display whose MHC calibration or CP5 in-DWM display module the DWM hook applies: the hook is its live layer.
+    if (g_dwmHookMode.load()) {
+        const bool extraModules = AnyDwmHookExtraModuleActive(/*settingsLockHeld=*/true);
         for (size_t i = 0; i < needs.size(); i++)
-            if (MhcFallbackWantsLiveLayers((int)i)) needs[i] = true;
+            if (extraModules || MhcFallbackWantsLiveLayers((int)i)) needs[i] = true;
+    }
     return PipelineMonitorIndices(needs, AnyDesktopGammaConfiguredLocked(), g_analysisEnabled.load());
 }
 
@@ -1265,6 +1296,7 @@ void RestartLiveLayers() {
 
 bool AnyMonitorHasCorrections() {
     if (g_userDesktopGammaMode.load()) return true;   // desktop gamma is a global setting
+    if (g_dwmHookMode.load() && AnyDwmHookExtraModuleActive(/*settingsLockHeld=*/false)) return true;
     std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
     for (const auto& ms : g_gui.monitorSettings) {
         if (MonitorNeedsProcessing(ms) || ms.sdrMHC.enabled || ms.hdrMHC.enabled ||
@@ -1298,6 +1330,8 @@ void GuiThreadMhcStartPass() {
 
 static void StartProcessingImpl() {
     if (g_gui.isRunning) return;
+    // Bump watchdog epoch so any stale background re-injection from a prior session cannot interfere.
+    InvalidateDwmWatchdogReinject(false);
 
     // Ensure any previous thread is joined before creating a new one
     // This handles the case where the thread exited (e.g., watchdog timeout)
@@ -1405,6 +1439,10 @@ static void StartProcessingImpl() {
             std::wcout << L"[DWM Hook] Hook already resident with this staging set — not re-injecting" << std::endl;
             UpdateDwmHookSharedConfig();
         } else if (!dwmMonitors.empty()) {
+            // SDR gamma 2.2 through the hook, switched live (dwm_inject.h PlanCp4LiveStep): the HDR MHC profiles'
+            // desktop-gamma variants step aside BEFORE the DLL attaches, because a DLL that can evict live splices on
+            // its first present — the flag it reads at its attach must already be the right one.
+            Cp4LivePrepareForStart();
             const auto injectStart = std::chrono::steady_clock::now();
             std::wstring err = InjectDwmHook(dwmMonitors, &stagingWarning);
             if (!s_firstStart.done) s_firstStart.injectMs = MsSince(injectStart);
@@ -1432,11 +1470,14 @@ static void StartProcessingImpl() {
                 g_dwmHookStartError = err;
                 // wParam 1: the pre-flight refused (dwmcore_scan.h), or the hook folder could not be secured
                 // (dwm_hook_staging.h) — a retry would refuse again: fall back at once.
-                const WPARAM noRetry = (!DwmHookPreflightCheck().ok || DwmHookStagingRefused()) ? 1 : 0;
+                const WPARAM noRetry = (DwmHookLivePreflightFailed() || DwmHookStagingRefused()) ? 1 : 0;
                 if (g_gui.hwndMain) PostMessage(g_gui.hwndMain, WM_DWMHOOK_START_FAILED, noRetry, 0);
                 return;
             }
         }
+
+        // Note: ETW present-mode monitoring (dwm_etw_monitor) is strictly opt-in so normal 24/7
+        // operation runs with zero kernel ETW overhead. StopProcessing tears it down if it was enabled.
 
         // Check if overlay is also needed (corrections or analysis configured)
         bool needOverlay = HasActiveShaderCorrections();
@@ -1509,6 +1550,8 @@ static void StartProcessingImpl() {
         if (g_gui.hwndMain)
             SetTimer(g_gui.hwndMain, DWM_HOOK_WATCHDOG_TIMER_ID, DWM_HOOK_WATCHDOG_INTERVAL_MS, nullptr);
 
+        // The SDR gamma live switch: a stop's "off" ends here (also for the start that kept a resident hook).
+        Cp4LiveNoteStarted();
         return;
     }
 
@@ -1575,11 +1618,26 @@ void StopProcessing() {
 
 static void StopProcessingImpl() {
     FaldTrace("StopProcessing: enter");
+    // Cancel and join any in-flight background watchdog re-injection before tearing down live layers.
+    InvalidateDwmWatchdogReinject(true);
+    StopDwmEtwMonitor();
     FaldCoreGovLayersStopped();   // every FALD governor stops with the live layers: a rate-cap warning is over
     // Cancel any pending auto-restart (user explicitly wants stopped)
     g_gui.restartRetryCount = 0;
     if (g_gui.hwndMain) KillTimer(g_gui.hwndMain, RESTART_TIMER_ID);
     g_startDeferredByAbandoned = false;   // and a start deferred behind a stuck thread: stopped means stopped
+    // The hook's live-delivery verdict polling and any pending / shown full-screen recompose end with the live layers
+    // (both paths below: running or not, the hook is ejected). A recompose requested just before the stop used to
+    // fire 150 ms after it — a topmost flash over a desktop nothing shades any more — and the verdict timer kept
+    // polling deliveries the teardown had already dropped. A new injection asks for its own recompose.
+    CancelHookVerdictPollsAndRecompose();
+
+    // SDR gamma 2.2 switched live through the hook: before the DLL is ejected (both paths below) its spliced shaders
+    // are evicted, so nothing of DesktopLUT's stays in dwm.exe's shader cache — the flag is withdrawn, DWM composes,
+    // and the DLL's answer is waited for (400 ms at most; a miss leaves the splice marker set, which keeps the HDR MHC
+    // variants' desktop gamma out: never both). Not when the session ends: its dwm.exe ends with it.
+    if (g_sessionEnding.load()) Cp4LiveBeginStop();
+    else DisengageCp4LiveSync(g_gui.hwndMain, 400);
 
     if (!g_gui.isRunning) {
         // Not running, but a thread that exited on its own may still be unjoined: join it now

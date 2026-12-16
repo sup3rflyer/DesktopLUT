@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <mutex>
 
 #pragma comment(lib, "winmm.lib")
 #pragma comment(lib, "avrt.lib")
@@ -211,6 +212,9 @@ void InitFramePacer(FramePacer* fp) {
     fp->lastFrameTargetQpc = now.QuadPart;
 }
 
+// Forward declaration for cleanup/reset paths
+static void ClearDCompTargetStats();
+
 // ============================================================================
 // CleanupFramePacer
 // ============================================================================
@@ -235,6 +239,7 @@ void CleanupFramePacer(FramePacer* fp) {
         fp->logFile = nullptr;
         std::cout << "Frame pacer: CSV log closed" << std::endl;
     }
+    ClearDCompTargetStats();
 }
 
 // ============================================================================
@@ -356,8 +361,71 @@ static void RecordJitter(FramePacer* fp, float jitterMs) {
 }
 
 // ============================================================================
-// QueryDCompFrameStats — ground-truth frame period and frame ID tracking
+// QueryDCompFrameStats — ground-truth frame period, frame ID, and per-target refreshCount
 // ============================================================================
+
+namespace {
+struct DCompTargetRefreshEntry {
+    LUID adapterLuid = {};
+    UINT vidPnSourceId = 0;
+    UINT vidPnTargetId = 0;
+    uint32_t lastRawRefresh32 = 0;
+    uint64_t refreshCount64 = 0;
+    uint64_t vblankDuration = 0;
+    int64_t sampleQpc = 0;
+};
+std::atomic<int> g_dcompTargetStatsConsumers{ 0 };
+std::mutex g_dcompTargetStatsMutex;
+constexpr int kMaxDCompTargetStats = 16;
+DCompTargetRefreshEntry g_dcompTargetStats[kMaxDCompTargetStats] = {};
+int g_dcompTargetStatsCount = 0;
+}  // namespace
+
+static void ClearDCompTargetStats() {
+    std::lock_guard<std::mutex> lk(g_dcompTargetStatsMutex);
+    g_dcompTargetStatsCount = 0;
+}
+
+void RegisterDCompTargetStatsConsumer() {
+    g_dcompTargetStatsConsumers.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void UnregisterDCompTargetStatsConsumer() {
+    const int prev = g_dcompTargetStatsConsumers.fetch_sub(1, std::memory_order_acq_rel);
+    if (prev <= 1) {
+        if (prev < 1) g_dcompTargetStatsConsumers.store(0, std::memory_order_release);
+        ClearDCompTargetStats();
+    }
+}
+
+bool GetDCompTargetRefreshCount(LUID displayAdapterLuid, UINT vidPnSourceId, UINT vidPnTargetId,
+                                uint64_t& outRefreshCount, uint64_t& outVblankDuration,
+                                bool matchAnyTarget) {
+    LARGE_INTEGER nowQpc = {}, freq = {};
+    QueryPerformanceCounter(&nowQpc);
+    QueryPerformanceFrequency(&freq);
+    const int64_t maxAgeQpc = (freq.QuadPart > 0) ? (freq.QuadPart * 2) : 0; // stale after 2 s (e.g. unplugged target)
+    std::lock_guard<std::mutex> lk(g_dcompTargetStatsMutex);
+    for (int i = 0; i < g_dcompTargetStatsCount; i++) {
+        const auto& e = g_dcompTargetStats[i];
+        if (e.adapterLuid.LowPart == displayAdapterLuid.LowPart &&
+            e.adapterLuid.HighPart == displayAdapterLuid.HighPart &&
+            e.vidPnSourceId == vidPnSourceId &&
+            (matchAnyTarget || e.vidPnTargetId == vidPnTargetId)) {
+            if (maxAgeQpc > 0 && (e.sampleQpc <= 0 || (nowQpc.QuadPart - e.sampleQpc) > maxAgeQpc))
+                return false;
+            outRefreshCount = e.refreshCount64;
+            outVblankDuration = e.vblankDuration;
+            return true;
+        }
+    }
+    return false;
+}
+
+int GetDCompTargetStatsCount() {
+    std::lock_guard<std::mutex> lk(g_dcompTargetStatsMutex);
+    return g_dcompTargetStatsCount;
+}
 
 static void QueryDCompFrameStats(FramePacer* fp) {
     if (!fp->hasDCompStats) return;
@@ -366,9 +434,71 @@ static void QueryDCompFrameStats(FramePacer* fp) {
     HRESULT hr = g_pfnDCompGetFrameId(COMPOSITION_FRAME_ID_COMPLETED, &completedId);
     if (FAILED(hr) || completedId == 0) return;
 
+    // Default hot path passes 0 targets so frame-drop detection never incurs per-target DComp overhead
+    // and can never be skipped by a target-list query failure.
     COMPOSITION_FRAME_STATS frameStats = {};
     hr = g_pfnDCompGetStatistics(completedId, &frameStats, 0, nullptr, nullptr);
     if (FAILED(hr)) return;
+
+    // Opt-in per-display hardware scanout refreshCount & vblankDuration (active only when a consumer registered).
+    if (g_pfnDCompGetTargetStatistics != nullptr &&
+        g_dcompTargetStatsConsumers.load(std::memory_order_acquire) > 0) {
+        COMPOSITION_TARGET_ID targets[kMaxDCompTargetStats] = {};
+        UINT targetCount = 0;
+        COMPOSITION_FRAME_STATS unusedStats = {};
+        if (SUCCEEDED(g_pfnDCompGetStatistics(completedId, &unusedStats, (UINT)kMaxDCompTargetStats,
+                                              targets, &targetCount)) && targetCount > 0) {
+            const UINT count = (targetCount > (UINT)kMaxDCompTargetStats) ? (UINT)kMaxDCompTargetStats : targetCount;
+            LARGE_INTEGER nowQpc = {};
+            QueryPerformanceCounter(&nowQpc);
+            std::lock_guard<std::mutex> lk(g_dcompTargetStatsMutex);
+            for (UINT i = 0; i < count; i++) {
+                COMPOSITION_TARGET_STATS tStats = {};
+                if (FAILED(g_pfnDCompGetTargetStatistics(completedId, &targets[i], &tStats))) continue;
+                // An unpresented target can report presentedStats.refreshCount == 0; fall back to completedStats.
+                const uint32_t raw32 = tStats.presentedStats.refreshCount != 0
+                                     ? tStats.presentedStats.refreshCount
+                                     : tStats.completedStats.refreshCount;
+                if (raw32 == 0) continue;
+
+                // Update existing entry (unwrapping 32-bit UINT refreshCount monotonically to 64-bit) or append.
+                int idx = -1;
+                for (int j = 0; j < g_dcompTargetStatsCount; j++) {
+                    const auto& e = g_dcompTargetStats[j];
+                    if (e.adapterLuid.LowPart == targets[i].displayAdapterLuid.LowPart &&
+                        e.adapterLuid.HighPart == targets[i].displayAdapterLuid.HighPart &&
+                        e.vidPnSourceId == targets[i].vidPnSourceId &&
+                        e.vidPnTargetId == targets[i].vidPnTargetId) {
+                        idx = j;
+                        break;
+                    }
+                }
+                if (idx < 0 && g_dcompTargetStatsCount < kMaxDCompTargetStats) {
+                    idx = g_dcompTargetStatsCount++;
+                    auto& e = g_dcompTargetStats[idx];
+                    e.adapterLuid = targets[i].displayAdapterLuid;
+                    e.vidPnSourceId = targets[i].vidPnSourceId;
+                    e.vidPnTargetId = targets[i].vidPnTargetId;
+                    e.lastRawRefresh32 = raw32;
+                    e.refreshCount64 = raw32;
+                    e.vblankDuration = tStats.vblankDuration;
+                    e.sampleQpc = nowQpc.QuadPart;
+                } else if (idx >= 0) {
+                    auto& e = g_dcompTargetStats[idx];
+                    const uint32_t delta32 = raw32 - e.lastRawRefresh32;
+                    // Guard against counter resets or presentedStats->completedStats fallback stepping backwards
+                    // (which would otherwise look like a ~4.29B wrap or over-count if rebased). Real 32-bit wrap
+                    // has small positive delta32.
+                    if (delta32 <= 0x7FFFFFFFu) {
+                        e.lastRawRefresh32 = raw32;
+                        e.refreshCount64 += (uint64_t)delta32;
+                    }
+                    e.vblankDuration = tStats.vblankDuration;
+                    e.sampleQpc = nowQpc.QuadPart;
+                }
+            }
+        }
+    }
 
     // Detect DWM frame drops via frame ID gaps
     fp->dcompFrameDropThisCycle = (fp->lastCompletedFrameId > 0 && completedId > fp->lastCompletedFrameId + 1);
@@ -891,6 +1021,7 @@ void ResetFramePacerState(FramePacer* fp, const char* reason) {
     fp->consecutiveBlockingFallbacks = 0;
     fp->lastCompletedFrameId = 0;
     fp->dcompFrameDropThisCycle = false;
+    ClearDCompTargetStats();
     if (fp->cadenceLockState == CadenceLockState::Locked) {
         fp->cadenceLockState = CadenceLockState::Unlocked;
         fp->compositionOffsetMs = fp->shadowEmaOffset;

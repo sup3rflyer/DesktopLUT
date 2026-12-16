@@ -93,7 +93,9 @@ bool DisplayShowsMode(int mon, bool hdr) {
 bool MhcPreviewDisplayShowsMode(int mon, bool hdr) { return DisplayShowsMode(mon, hdr); }
 
 bool MhcPreviewUsesHook() {
-    return g_dwmHookMode.load() && g_gui.isRunning && IsDwmHookActive();
+    // A hook attached for SDR gamma 2.2 alone skips composition-forcing patches, so a fullscreen patch window
+    // would flip natively uncalibrated if the live edit tried to draw through the hook. Fall back to the overlay.
+    return g_dwmHookMode.load() && g_gui.isRunning && IsDwmHookActive() && DwmHookHasCompositionPatches();
 }
 
 bool MhcEditorNeedsOverlay() {

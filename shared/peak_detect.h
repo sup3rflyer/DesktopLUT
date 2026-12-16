@@ -22,6 +22,7 @@
 #pragma once
 
 #include <d3d11.h>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -47,9 +48,29 @@ struct PeakParams {
     float fallRate = PEAK_FALL_RATE;
     float maxRisePerFrame = PEAK_MAX_RISE_PER_FRAME;
     float maxFallPerFrame = PEAK_MAX_FALL_PER_FRAME;
-    float padding[2] = { 0.0f, 0.0f };
+    float floorPQ = 0.0f;          // optional (0 = disabled): PS's pqSourcePeak floor; moved ignores steps below floor
+    uint32_t rectVertCount = 0u;   // optional: vertex count for the complementary not-moved rect batch draw at offset 16
 };
 static_assert(sizeof(PeakParams) == 32, "PeakParams must match the 32-byte HLSL cbuffer");
+
+// Refresh-rate-independent temporal smoothing parameters (CP4): scales the 60 Hz reference EMA constants
+// (PEAK_RISE_RATE, PEAK_FALL_RATE) and nits/frame slews by elapsed wall-clock `dtSec` so dynamic tonemapping
+// has identical physical rise/fall time on 24/48/60/120/240/480 Hz continuous cadences.
+// Static desktop idle gaps (`dtSec > 0.10` s, i.e. < 10 Hz) are NOT treated as convergence time for a brand-new
+// frame: they return the exact 1-frame (60 Hz) defaults so opening/closing an HDR window after sitting idle never
+// causes a multi-frame brightness snap.
+inline PeakParams PeakParamsForDt(double dtSec, double refHz = 60.0) {
+    PeakParams p{};
+    if (!(dtSec > 0.0) || !(refHz > 0.0) || dtSec > 0.10) return p;
+    double frames = dtSec * refHz;
+    if (frames < 0.05) frames = 0.05;
+    if (frames > 2.5) frames = 2.5;
+    p.riseRate = static_cast<float>(1.0 - std::pow(1.0 - (double)PEAK_RISE_RATE, frames));
+    p.fallRate = static_cast<float>(1.0 - std::pow(1.0 - (double)PEAK_FALL_RATE, frames));
+    p.maxRisePerFrame = static_cast<float>((double)PEAK_MAX_RISE_PER_FRAME * frames);
+    p.maxFallPerFrame = static_cast<float>((double)PEAK_MAX_FALL_PER_FRAME * frames);
+    return p;
+}
 
 inline const char* g_peakReduceCSSource = R"(
 Texture2D<float4> inputTexture : register(t0);
@@ -62,7 +83,8 @@ cbuffer PeakParams : register(b0) {
     float fallRate;
     float maxRisePerFrame;
     float maxFallPerFrame;
-    float2 _padding;
+    float floorPQ;
+    uint rectVertCount;
 };
 
 #define PEAK_STRIDE 4
@@ -111,7 +133,8 @@ cbuffer PeakParams : register(b0) {
     float fallRate;         // Exponential fall rate (e.g., 0.05)
     float maxRisePerFrame;  // Slew limit for rise (nits/frame, e.g., 100)
     float maxFallPerFrame;  // Slew limit for fall (nits/frame, e.g., 50)
-    float2 _padding;
+    float floorPQ;          // PS's pqSourcePeak floor (0 = compare raw PQ directly)
+    uint rectVertCount;     // vertex count for complementary not-moved rect draw at byte offset 16
 };
 
 // Dispatch with (1, 1, 1) groups after the reduction pass
@@ -158,22 +181,28 @@ void main() {
     float Ym = pow(Y, 0.1593017578125f);
     float newPQ = pow((0.8359375f + 18.8515625f * Ym) / (1.0f + 18.6875f * Ym), 78.84375f);
     peakOutput[uint2(0, 0)] = newPQ;
-    // Did the value the pixel shader reads MOVE this frame? The tone-map pass is then a different function of every
-    // pixel, so a change-driven caller (the FALD layer's partial path, shared/fald_change.h) must redraw the whole frame
-    // through it and treat every zone as changed; when it stands, the pass is the same function as last frame and only
-    // the dirty rects need drawing. Written as DrawInstancedIndirect arguments for the pass's full-frame quad (4 vertices
-    // of a strip; instance count 1 = draw it, 0 = nothing) — the caller also copies the instance count into the layer's
-    // change flags. Decided on the GPU, bit for bit, with no readback: the first frame after a reset (prevPQ <= 0) moved.
-    peakArgs.Store4(0, uint4(4u, (newPQ != prevPQ) ? 1u : 0u, 0u, 0u));
+    // Did the EFFECTIVE value the pixel shader reads (max(peak, floorPQ)) MOVE this frame?
+    // When both prevPQ and newPQ sit at or below floorPQ, the PS reads the identical floorPQ both frames, so
+    // full-frame redraws and full FALD sweeps would change zero pixels. With floorPQ == 0 (overlay / tests), this
+    // reduces identically to (newPQ != prevPQ). The first frame after a reset (prevPQ <= 0) always reports moved.
+    // Slot 0 (offset 0):  full-frame strip quad (4 vertices; instance 1 iff moved).
+    // Slot 1 (offset 16): complementary dirty-rect draw (rectVertCount vertices; instance 1 iff NOT moved), so a
+    //                     moved frame never double-shades dirty rects on top of its full-frame pass.
+    float effPrev = (prevPQ <= 0.0f) ? 0.0f : max(prevPQ, floorPQ);
+    float effNew  = max(newPQ, floorPQ);
+    uint moved = (prevPQ <= 0.0f || effNew != effPrev) ? 1u : 0u;
+    peakArgs.Store4(0, uint4(4u, moved, 0u, 0u));
+    peakArgs.Store4(16, uint4(rectVertCount, moved != 0u ? 0u : 1u, 0u, 0u));
 }
 )";
 
-// The smoothing pass's draw-argument buffer (peakArgs above, u2): 16 bytes, raw, usable as DrawInstancedIndirect
-// arguments and as a copy source. Starts as "draw" (instance count 1): nothing reads it before the pass writes it.
+// The smoothing pass's draw-argument buffer (peakArgs above, u2): 32 bytes (two 16-byte DrawInstancedIndirect slots),
+// raw, usable as DrawInstancedIndirect arguments and as a copy source. Starts as "moved = 1".
+constexpr unsigned PEAK_ARGS_BYTES = 32;
 inline HRESULT CreatePeakArgsBuffer(ID3D11Device* dev, ID3D11Buffer** buf, ID3D11UnorderedAccessView** uav) {
-    const uint32_t init[4] = { 4u, 1u, 0u, 0u };
+    const uint32_t init[8] = { 4u, 1u, 0u, 0u, 0u, 0u, 0u, 0u };
     D3D11_BUFFER_DESC bd = {};
-    bd.ByteWidth = 16;
+    bd.ByteWidth = PEAK_ARGS_BYTES;
     bd.Usage = D3D11_USAGE_DEFAULT;
     bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
     bd.MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS | D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
@@ -185,7 +214,7 @@ inline HRESULT CreatePeakArgsBuffer(ID3D11Device* dev, ID3D11Buffer** buf, ID3D1
         D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
         ud.Format = DXGI_FORMAT_R32_TYPELESS;
         ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-        ud.Buffer.NumElements = 4;
+        ud.Buffer.NumElements = 8;
         ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
         hr = dev->CreateUnorderedAccessView(*buf, &ud, uav);
     }
@@ -195,8 +224,9 @@ inline HRESULT CreatePeakArgsBuffer(ID3D11Device* dev, ID3D11Buffer** buf, ID3D1
     }
     return hr;
 }
-// The byte offset of the instance count inside the arguments (what the FALD layer copies into its change flags).
+// Byte offsets inside peakArgs: [4] = moved flag (FALD change flags), [16] = complementary not-moved rect draw args.
 constexpr unsigned PEAK_ARGS_MOVED_OFFSET = 4;
+constexpr unsigned PEAK_ARGS_RECTS_OFFSET = 16;
 
 // 1x1 R32_UINT raw-max texture + UAV, cleared to zero (the smoothing pass reads, then resets it).
 // On failure nothing is left allocated.
@@ -276,7 +306,8 @@ inline int AcquirePeakSlot(PeakSlotKey* keys, int count, int left, int top,
 // shared by every monitor, so a per-monitor "dimensions changed" skip would reduce one monitor's
 // frame with another monitor's size. Leaves no CS state bound (the hook runs on DWM's context).
 // argsUAV: the smoothing pass's draw-argument buffer (CreatePeakArgsBuffer; null = not wanted).
-inline void DispatchPeakDetection(ID3D11DeviceContext* dc,
+// Returns false if Map(peakCB) fails so callers can skip stale indirect draw arguments.
+inline bool DispatchPeakDetection(ID3D11DeviceContext* dc,
                                   ID3D11ComputeShader* reduceCS, ID3D11ComputeShader* smoothCS,
                                   ID3D11Buffer* peakCB, ID3D11ShaderResourceView* frameSRV,
                                   ID3D11UnorderedAccessView* peakUAV, ID3D11UnorderedAccessView* rawUAV,
@@ -287,7 +318,7 @@ inline void DispatchPeakDetection(ID3D11DeviceContext* dc,
     params.frameWidth = width;
     params.frameHeight = height;
     D3D11_MAPPED_SUBRESOURCE mapped;
-    if (FAILED(dc->Map(peakCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+    if (FAILED(dc->Map(peakCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
     memcpy(mapped.pData, &params, sizeof(params));
     dc->Unmap(peakCB, 0);
 
@@ -307,4 +338,5 @@ inline void DispatchPeakDetection(ID3D11DeviceContext* dc,
     ID3D11Buffer* nullCB = nullptr;
     dc->CSSetConstantBuffers(0, 1, &nullCB);
     dc->CSSetShader(nullptr, nullptr, 0);
+    return true;
 }

@@ -12,6 +12,7 @@
 #include "gui.h"
 #include "gui_mhc.h"
 #include "dwm_inject.h"   // IsDwmHookActive
+#include "whitelist.h"    // IsMonitorVrrPassthrough
 #include "settings.h"
 #include <dxgi1_6.h>
 #include <algorithm>
@@ -172,6 +173,14 @@ void ReconcileWindowsToneMap(const char* why, bool reapply) {
     const bool hold = !g_exiting && (IsCalibrationOrLiveEditActive() || g_mhcEditDialogOpen.load() ||
                                      g_monitorSettingsPins > 0);
 
+    // Selective iFlip as it is in effect, not the switch alone: a resident DLL that reported its selective-iFlip hooks
+    // missing composes and tone maps a "passthrough" monitor like any other, and Auto must keep reporting 10000 nits
+    // there (the panel's peak under DesktopLUT's own tone map = highlights clipped by the app first). With no hook
+    // resident (a restart of the live layers) the switch decides, as it always did: intent, so a restart never flips
+    // the report (IsDwmHookSelectiveIFlipExpected). Read once, before the settings lock (with the switch on it opens
+    // a kernel object).
+    const bool selectiveIFlipInEffect = IsDwmHookSelectiveIFlipExpected();
+
     std::vector<Entry> entries;
     {
         std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
@@ -180,14 +189,20 @@ void ReconcileWindowsToneMap(const char* why, bool reapply) {
             MonitorSettings& ms = g_gui.monitorSettings[i];
             Entry e;
             e.index = (int)i;
+            e.hmon = i < g_gui.monitors.size() ? g_gui.monitors[i] : nullptr;
+            bool hookVrrBypassHere = false;
+            if (e.hmon && selectiveIFlipInEffect) {
+                MONITORINFO mi = { sizeof(mi) };
+                if (GetMonitorInfoW(e.hmon, &mi) && IsMonitorVrrPassthrough(mi.rcMonitor.left, mi.rcMonitor.top))
+                    hookVrrBypassHere = true;
+            }
             e.want = WindowsToneMapReportsMax(ms.windowsToneMap,
-                                              ToneMapTakesFullRange(ms.hdrColorCorrection.tonemap) && !engineOff,
+                                              ToneMapTakesFullRange(ms.hdrColorCorrection.tonemap) && !engineOff && !hookVrrBypassHere,
                                               suspended, g_exiting);
             ms.hdrMHC.reportPeakMax = e.want;   // a re-bake installs the variant that says so (ComputeMhcPermutation)
             e.installed = ms.hdrMHC.enabled && !ms.hdrMHC.profileName.empty();
             e.preview = !ms.hdrMHC.previewScanoutName.empty();
             e.perm = ms.hdrMHC.activePerm;
-            e.hmon = i < g_gui.monitors.size() ? g_gui.monitors[i] : nullptr;
             entries.push_back(e);
         }
     }

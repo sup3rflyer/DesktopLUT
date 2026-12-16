@@ -19,6 +19,7 @@
 #include "mhc.h"
 #include "mhc_store.h"   // SnapshotMhcStores: one snapshot per burst stage
 #include "dwm_inject.h"
+#include "dwm_etw_monitor.h"
 #include "dwm_hook_build.h"
 #include "analysis.h"
 #include "desktoplut_ipc_server.h"
@@ -27,6 +28,7 @@
 #include "actions/actions.h"
 #include "actions/notify.h"
 #include "actions/reconcile.h"
+#include "whitelist.h"   // IsMonitorVrrPassthrough: the recompose window keeps off a game's monitor
 #include "ui/ui_window.h"
 #include "../resource.h"
 #include <commctrl.h>
@@ -287,6 +289,34 @@ static void PostFaldPanelFailure(const DwmHookFaldPanelNotice& n) {
     notify::PostCondition(notify::Sev::Warning, -1, L"fald", key.c_str(), n.text);
 }
 
+static void SyncActiveLutPathAtPos(int left, int top, bool hdr, const std::wstring& path) {
+    // Keep g_gui.activeSettings in sync with live swaps so a subsequent WM_DISPLAYCHANGE / refresh-rate switch does
+    // not mistake the live-swapped cube for an unapplied setting change. Written when the delivery is SENT (the
+    // injected set names the new cube from that moment too), and put back to what the hook still holds when the
+    // delivery fails (HandleFaldPanelVerdicts).
+    std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+    for (size_t i = 0; i < g_gui.monitors.size() && i < g_gui.monitorSettings.size(); i++) {
+        MONITORINFO mi = { sizeof(mi) };
+        if (GetMonitorInfo(g_gui.monitors[i], &mi) && mi.rcMonitor.left == left && mi.rcMonitor.top == top) {
+            const int slot = g_gui.monitorSettings[i].slot;
+            for (auto& actMs : g_gui.activeSettings) {
+                // slot -1 = "no [Display<slot>] section yet": every such entry carries it, so matching on it wrote
+                // this display's cube into the FIRST slotless display's active settings. Those go by index below.
+                if (slot >= 0 && actMs.slot == slot) {
+                    if (hdr) actMs.hdrPath = path;
+                    else     actMs.sdrPath = path;
+                    return;
+                }
+            }
+            if (i < g_gui.activeSettings.size()) {
+                if (hdr) g_gui.activeSettings[i].hdrPath = path;
+                else     g_gui.activeSettings[i].sdrPath = path;
+            }
+            break;
+        }
+    }
+}
+
 static void HandleFaldPanelVerdicts(HWND hwnd, bool watchdogTick) {
     std::vector<DwmHookFaldPanelNotice> notices;
     bool recompose = false;
@@ -300,12 +330,34 @@ static void HandleFaldPanelVerdicts(HWND hwnd, bool watchdogTick) {
             SetStatus(n.text.c_str());
         }
     }
+
+    std::vector<DwmHookLutNotice> lutNotices;
+    bool lutRecompose = false;
+    CheckDwmHookLutVerdicts(watchdogTick, &lutNotices, &lutRecompose);
+    if (lutRecompose) recompose = true;
+    for (const DwmHookLutNotice& ln : lutNotices) {
+        if (ln.kind == DwmHookLutNotice::Kind::Confirmed) {
+            SyncActiveLutPathAtPos(ln.left, ln.top, ln.hdr, ln.path);
+            SetStatus(ln.cleared ? L"3D LUT cleared live in the DWM hook" : L"3D LUT swapped live in the DWM hook");
+        } else {
+            // Refused or never answered: the hook still holds the previous cube. The active settings were written
+            // optimistically when the delivery was sent (LutFileChangedLive) — put them back, so the reconcile sees
+            // the setting as not applied and the owed re-injection really stages the new cube.
+            SyncActiveLutPathAtPos(ln.left, ln.top, ln.hdr, ln.prevPath);
+            SetStatus(ln.text.c_str());
+        }
+    }
+
     if (recompose) RequestFaldFullRecompose();   // a static desktop presents nothing: the DLL never sees the delivery
     if (DwmHookFaldPanelFallbackOwed() && !act::LiveLayersBusy() && TakeDwmHookFaldPanelFallback()) {
         std::cout << "[FALD] live panel delivery failed: re-injecting the DWM hook with the current file staged" << std::endl;
         FaldPanelFileChangedReinject();
+    } else if (DwmHookLutFallbackOwed() && !act::LiveLayersBusy() && TakeDwmHookLutFallback()) {
+        std::cout << "[DWM Hook] live 3D LUT delivery failed/unacked: re-injecting the DWM hook" << std::endl;
+        RestartLiveLayers();
     }
-    const bool more = DwmHookFaldPanelVerdictPending() || DwmHookFaldPanelFallbackOwed();
+    const bool more = DwmHookFaldPanelVerdictPending() || DwmHookFaldPanelFallbackOwed() ||
+                      DwmHookLutVerdictPending() || DwmHookLutFallbackOwed();
     if (!watchdogTick && (!more || --g_faldPanelVerdictPolls <= 0)) KillTimer(hwnd, FALD_PANEL_VERDICT_TIMER_ID);
 }
 
@@ -336,6 +388,34 @@ bool FaldPanelFileChangedLive(int mon, bool hdr, uint32_t* gen) {
     return false;
 }
 
+bool LutFileChangedLive(int mon, bool hdr, uint32_t* gen) {
+    if (gen) *gen = 0;
+    if (!g_gui.isRunning || !g_dwmHookMode.load()) return false;
+    if (mon < 0 || mon >= (int)g_gui.monitors.size() || mon >= (int)g_gui.monitorSettings.size()) return false;
+    std::wstring path;
+    {
+        std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+        const MonitorSettings& ms = g_gui.monitorSettings[mon];
+        path = hdr ? ms.hdrPath : ms.sdrPath;
+    }
+    MONITORINFO mi = { sizeof(mi) };
+    if (!GetMonitorInfo(g_gui.monitors[mon], &mi)) return false;
+    std::wstring why;
+    if (DeliverDwmHookLutLive(mi.rcMonitor.left, mi.rcMonitor.top, hdr, path, &why, gen)) {
+        SetStatus(path.empty() ? L"3D LUT clear sent to the DWM hook" : L"3D LUT sent to the DWM hook");
+        // The active settings name the new cube from now on, like the injected set does (the delivery records it
+        // there): a display change before the hook's answer must not read the swap as an unapplied setting and
+        // re-inject under the pending delivery. A failed delivery puts both back (HandleFaldPanelVerdicts).
+        SyncActiveLutPathAtPos(mi.rcMonitor.left, mi.rcMonitor.top, hdr, path);
+        StartFaldPanelVerdictPolls();
+        // (No recompose request here: publishing the new generation changed the render hash, and
+        // UpdateDwmHookSharedConfigLocked asked for the one full-screen composition already.)
+        return true;
+    }
+    std::wcout << L"[DWM Hook] 3D LUT not delivered live (" << why << L"): falling back to re-injection" << std::endl;
+    return false;
+}
+
 // A FALD panel file was set / changed / re-set and could not be delivered live (FaldPanelFileChangedLive). The DWM
 // hook then reads it at injection (staged beside the .cube files): a re-injection — the same Stop + Start a .cube
 // change uses. (The overlay path rebuilds from the path / reloadSeq by itself.) GUI thread.
@@ -358,18 +438,52 @@ bool FaldPanelFileChangedReinject() {
 // ---------------------------------------------------------------------------------------------
 static HWND g_faldRecomposeWnd = nullptr;
 static int g_faldRecomposeStage = 0;   // 0 = idle/armed, 1 = window shown
-static bool g_desktopRecomposePending = false;   // requested and not finished (the window not yet hidden again)
+// requested and not finished (the window not yet hidden again). Written on the GUI thread only; atomic because the
+// calibration pipe's worker reads it (DesktopRecomposePending) while it waits out a live 3D LUT swap's flash.
+static std::atomic<bool> g_desktopRecomposePending{ false };
 static bool g_desktopRecomposeRerun = false;     // requested again after the window went up: one more round
+static bool g_faldRecomposeRgnSet = false;       // the window carries a region (some monitor was in VRR passthrough)
 
-bool DesktopRecomposePending() { return g_desktopRecomposePending; }
+bool DesktopRecomposePending() { return g_desktopRecomposePending.load(std::memory_order_acquire); }
+
+std::vector<RECT> SelectRecomposeMonitorRects(const std::vector<RECT>& monitorRects, const std::vector<bool>& vrrBypass) {
+    std::vector<RECT> out;
+    out.reserve(monitorRects.size());
+    for (size_t i = 0; i < monitorRects.size(); i++) {
+        if (i < vrrBypass.size() && vrrBypass[i]) continue;   // a game owns it in independent flip: nothing over it
+        out.push_back(monitorRects[i]);
+    }
+    return out;
+}
+
+static BOOL CALLBACK CollectRecomposeMonitorRect(HMONITOR, HDC, LPRECT rc, LPARAM lp) {
+    reinterpret_cast<std::vector<RECT>*>(lp)->push_back(*rc);
+    return TRUE;
+}
+
+void CancelHookVerdictPollsAndRecompose() {
+    if (!g_gui.hwndMain) return;
+    // Timers and the recompose window belong to the hub window's thread. (StopProcessing runs there; anything else
+    // leaves them to run out, which they do within a few hundred milliseconds.)
+    if (GetWindowThreadProcessId(g_gui.hwndMain, nullptr) != GetCurrentThreadId()) return;
+    KillTimer(g_gui.hwndMain, FALD_PANEL_VERDICT_TIMER_ID);
+    g_faldPanelVerdictPolls = 0;
+    KillTimer(g_gui.hwndMain, FALD_RECOMPOSE_TIMER_ID);
+    if (g_faldRecomposeWnd && g_faldRecomposeStage == 1) ShowWindow(g_faldRecomposeWnd, SW_HIDE);
+    g_faldRecomposeStage = 0;
+    g_desktopRecomposeRerun = false;
+    g_desktopRecomposePending.store(false, std::memory_order_release);
+}
 
 // Any mode: one full-screen composition, so Desktop Duplication delivers a fresh frame of a static desktop
 // (the analysis readout on enable) and the hook re-renders it (a setting it renders changed).
-void RequestDesktopRecompose() {
+static void FaldRecomposeTick(HWND hwnd);
+
+void RequestDesktopRecompose(bool immediate) {
     if (!g_gui.hwndMain) return;
     // SetTimer needs the window's own thread: from anywhere else (the pipe, the hook's prime requests) post it there.
     if (GetWindowThreadProcessId(g_gui.hwndMain, nullptr) != GetCurrentThreadId()) {
-        PostMessage(g_gui.hwndMain, WM_FALD_RECOMPOSE, 1, 0);
+        PostMessage(g_gui.hwndMain, WM_FALD_RECOMPOSE, immediate ? 2 : 1, 0);
         return;
     }
     // Already running: a request before the window goes up is covered by it; one after it went up gets one more
@@ -377,11 +491,19 @@ void RequestDesktopRecompose() {
     // live-edit fader — of any recomposition, and could hold the topmost window up for the whole stream.)
     if (g_desktopRecomposePending) {
         if (g_faldRecomposeStage == 1) g_desktopRecomposeRerun = true;
+        else if (immediate) FaldRecomposeTick(g_gui.hwndMain);   // waiting out the delay below: up now instead
         return;
     }
     g_faldRecomposeStage = 0;
     g_desktopRecomposePending = true;
     g_desktopRecomposeRerun = false;
+    if (immediate) {
+        // The SDR gamma live switch: the shared config is already written (one seqlock write, no attach to wait
+        // for), and every frame until the hook's next present shows the old shaders. The window goes up now; its
+        // tick arms the timer that takes it down.
+        FaldRecomposeTick(g_gui.hwndMain);
+        return;
+    }
     // Short delay: the hook reads the new flags at the top of the next present; give the shared
     // config (and a re-injection's attach) a moment to land before the composition that primes.
     SetTimer(g_gui.hwndMain, FALD_RECOMPOSE_TIMER_ID, 150, nullptr);
@@ -409,13 +531,83 @@ static void FaldRecomposeTick(HWND hwnd) {
         }
         if (!g_faldRecomposeWnd) {
             KillTimer(hwnd, FALD_RECOMPOSE_TIMER_ID);
-            g_desktopRecomposePending = g_desktopRecomposeRerun = false;
+            g_desktopRecomposeRerun = false;
+            g_desktopRecomposePending = false;
             return;
         }
-        SetWindowPos(g_faldRecomposeWnd, HWND_TOPMOST,
-                     GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
-                     GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN),
-                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        // Selective iFlip: a monitor in VRR passthrough belongs to a whitelisted game in independent flip. A topmost
+        // window over it — even this click-through, 1/255-alpha one, even for 100 ms — puts the game back into DWM
+        // composition and drops G-Sync. So the window keeps off those monitors: it covers the bounding box of the
+        // others and carries a region of exactly their rects; with every monitor in passthrough it is not shown at all
+        // (the hook shades nothing there, so there is nothing to recompose for). The usual case — no monitor in
+        // passthrough — stays one plain rectangle over the virtual screen, no region.
+        // Only where selective iFlip is in effect, not on the switch alone: a resident DLL that reported its
+        // selective-iFlip hooks missing composes and shades every monitor, a "passthrough" one included, and that
+        // monitor needs the recomposition like the others. With no hook resident (an injection under way) the switch
+        // still decides: the window keeps off a game's monitor (IsDwmHookSelectiveIFlipExpected).
+        std::vector<RECT> showRects;
+        bool anyVrr = false;
+        if (IsDwmHookSelectiveIFlipExpected()) {
+            std::vector<RECT> monitorRects;
+            EnumDisplayMonitors(nullptr, nullptr, CollectRecomposeMonitorRect, reinterpret_cast<LPARAM>(&monitorRects));
+            std::vector<bool> vrrBypass;
+            vrrBypass.reserve(monitorRects.size());
+            for (const RECT& r : monitorRects) {
+                const bool vrr = IsMonitorVrrPassthrough(r.left, r.top);
+                vrrBypass.push_back(vrr);
+                if (vrr) anyVrr = true;
+            }
+            if (anyVrr) showRects = SelectRecomposeMonitorRects(monitorRects, vrrBypass);
+        }
+        if (anyVrr && showRects.empty()) {
+            // Nothing may be shown. The request is over (waiters on DesktopRecomposePending go on).
+            KillTimer(hwnd, FALD_RECOMPOSE_TIMER_ID);
+            g_desktopRecomposeRerun = false;
+            g_desktopRecomposePending = false;
+            return;
+        }
+        if (!anyVrr) {
+            if (g_faldRecomposeRgnSet) {
+                SetWindowRgn(g_faldRecomposeWnd, nullptr, FALSE);
+                g_faldRecomposeRgnSet = false;
+            }
+            SetWindowPos(g_faldRecomposeWnd, HWND_TOPMOST,
+                         GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
+                         GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        } else {
+            RECT box = showRects[0];
+            for (const RECT& r : showRects) {
+                box.left = (std::min)(box.left, r.left);     box.top = (std::min)(box.top, r.top);
+                box.right = (std::max)(box.right, r.right);  box.bottom = (std::max)(box.bottom, r.bottom);
+            }
+            HRGN rgn = CreateRectRgn(0, 0, 0, 0);            // window coordinates: relative to the box's top-left
+            bool rgnOk = (rgn != nullptr);
+            for (size_t i = 0; rgnOk && i < showRects.size(); i++) {
+                const RECT& r = showRects[i];
+                HRGN part = CreateRectRgn(r.left - box.left, r.top - box.top, r.right - box.left, r.bottom - box.top);
+                if (!part || CombineRgn(rgn, rgn, part, RGN_OR) == ERROR) rgnOk = false;
+                if (part) DeleteObject(part);
+            }
+            // Placed and clipped while still hidden, shown last: the window never appears unclipped.
+            if (rgnOk) {
+                SetWindowPos(g_faldRecomposeWnd, HWND_TOPMOST, box.left, box.top, box.right - box.left,
+                             box.bottom - box.top, SWP_NOACTIVATE);
+                rgnOk = SetWindowRgn(g_faldRecomposeWnd, rgn, FALSE) != 0;   // the system owns `rgn` on success
+                if (rgnOk) rgn = nullptr;
+            }
+            if (rgn) DeleteObject(rgn);
+            if (!rgnOk) {
+                // Could not clip it: no window rather than one that may cover the game's monitor.
+                KillTimer(hwnd, FALD_RECOMPOSE_TIMER_ID);
+                g_desktopRecomposeRerun = false;
+                g_desktopRecomposePending = false;
+                return;
+            }
+            g_faldRecomposeRgnSet = true;
+            SetWindowPos(g_faldRecomposeWnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
         g_faldRecomposeStage = 1;
         SetTimer(hwnd, FALD_RECOMPOSE_TIMER_ID, 100, nullptr);   // a few frames at any refresh rate
     } else {
@@ -429,6 +621,69 @@ static void FaldRecomposeTick(HWND hwnd) {
             KillTimer(hwnd, FALD_RECOMPOSE_TIMER_ID);
         }
     }
+}
+
+// The SDR gamma live switch, withdrawn and waited for (dwm_inject.h PlanCp4LiveStep). The callers are about to take
+// the hook away (a stop, the exit, remove-everything) or to measure the stock picture (calibration.enter): the DLL
+// must have evicted its spliced shaders before either. The flag is withdrawn, the recompose window goes up (the DLL
+// sweeps inside the present that makes), its status is read until it says latched off and nothing spliced, and the
+// window comes down (the composition that repaints a still desktop with the stock shaders).
+// No timer is involved: at exit the hub's timers are dead (IgnoredDuringShutdown). Only the recompose window's own
+// messages are dispatched while waiting, so nothing else of the hub re-enters.
+bool DisengageCp4LiveSync(HWND hwnd, DWORD timeoutMs, bool stopping) {
+    const bool wasActive = IsCp4LiveEvictActive();
+    // The machine is told either way: `stopping`, it wants "off" until the next start; it withdraws the flag if it had
+    // published.
+    Cp4LiveBeginStop(stopping);
+    // Whatever happens below, the machine settles on a posted tick once the caller is done (the hold given back, the
+    // HDR variants' desktop gamma with it) instead of on the next periodic one. At exit the post is never dispatched:
+    // WM_DESTROY releases the hold itself.
+    if (Cp4LiveStateNow() != Cp4LiveState::Off) RequestCp4LiveTick();
+    if (!wasActive) return true;                          // nothing spliced live in this dwm.exe
+    if (!hwnd) hwnd = g_gui.hwndMain;
+    if (!hwnd || GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId()) return false;
+    if (timeoutMs > 2000) timeoutMs = 2000;
+
+    const ULONGLONG start = GetTickCount64();
+    ULONGLONG publishedAt = 0;
+    bool up = false, done = false;
+    for (;;) {
+        const ULONGLONG now = GetTickCount64();
+        // (Cp4LiveBeginStop's tick published already unless an injection held the lock: then here, without waiting.)
+        if (!publishedAt && TryUpdateDwmHookSharedConfig()) publishedAt = now ? now : 1;
+        if (publishedAt && !up) {
+            // The publish asked for its own delayed recompose (the render state changed): up now instead.
+            KillTimer(hwnd, FALD_RECOMPOSE_TIMER_ID);
+            if (g_faldRecomposeStage == 1 && g_faldRecomposeWnd) ShowWindow(g_faldRecomposeWnd, SW_HIDE);
+            g_faldRecomposeStage = 0;
+            g_desktopRecomposeRerun = false;
+            g_desktopRecomposePending = true;
+            FaldRecomposeTick(hwnd);
+            KillTimer(hwnd, FALD_RECOMPOSE_TIMER_ID);     // taken down below, not by the timer
+            up = true;
+        }
+        DwmHookSdrGammaStatus st;
+        // One frame at least after the publish: a present that read the old flag has finished by then.
+        if (publishedAt && now - publishedAt >= 30 && ReadDwmHookSdrGammaStatus(st) && st.latched == 0u && st.spliced == 0u) {
+            done = true;
+            break;
+        }
+        if (now - start >= timeoutMs || !IsDwmHookActive()) break;
+        if (g_faldRecomposeWnd) {
+            MSG msg;
+            while (PeekMessage(&msg, g_faldRecomposeWnd, 0, 0, PM_REMOVE)) DispatchMessage(&msg);
+        }
+        Sleep(5);
+    }
+    // Down again: the second full composition (stock shaders on a desktop nothing else repaints).
+    KillTimer(hwnd, FALD_RECOMPOSE_TIMER_ID);
+    if (g_faldRecomposeWnd && g_faldRecomposeStage == 1) ShowWindow(g_faldRecomposeWnd, SW_HIDE);
+    g_faldRecomposeStage = 0;
+    g_desktopRecomposeRerun = false;
+    g_desktopRecomposePending.store(false, std::memory_order_release);
+    std::cout << "[SDR gamma 2.2] live revert before the hook goes: "
+              << (done ? "confirmed" : "not confirmed") << " after " << (GetTickCount64() - start) << " ms" << std::endl;
+    return done;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1019,10 +1274,20 @@ static void HookUnusableFallBackToOverlay(const std::wstring& why) {
 static void HandleDwmHookStartFailed(HWND hwnd, bool noRetry) {
     const std::wstring err = g_dwmHookStartError;
     if (!g_dwmHookMode.load() || g_gui.isRunning) return;   // the engine was switched, or a later start got through
+    // No DLL attached: the SDR gamma live switch gives the HDR MHC variants' desktop gamma back (it had them step
+    // aside for the injection). The retry below, or any later start, prepares again.
+    Cp4LiveBeginStop();
     const std::wstring firstLine = err.substr(0, err.find(L'\n'));
     if (IsCalibrationOrLiveEditActive()) {
         SetStatus(firstLine.c_str());
         notify::Post(notify::Sev::Error, -1, L"hook", firstLine, err);
+        return;
+    }
+    if (DwmHookOwnedByOtherSession()) {
+        // Another logged-in session actively owns the DWM hook: inform the user without counting a stability failure
+        // or permanently disabling hook mode in settings.
+        SetStatus(firstLine.c_str());
+        notify::Post(notify::Sev::Warning, -1, L"hook", L"DWM Hook is owned by another DesktopLUT session", err);
         return;
     }
     if (noRetry) {
@@ -1478,7 +1743,7 @@ static void ReattachMonitorSettings(HWND hwnd, const char* why) {
     {
         std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
         for (const auto& ms : g_gui.monitorSettings) {
-            if (ms.hdrMHC.desktopGammaEnabled) { anyDG = true; break; }
+            if (ms.hdrMHC.desktopGammaEnabled && !ms.hdrMHC.dgHotkeyOff) { anyDG = true; break; }
         }
     }
     if (anyDG && !g_userDesktopGammaMode.load()) {
@@ -1646,6 +1911,41 @@ static void TickRenderHealth() {
     }
 }
 
+// Background worker for DWM hook watchdog re-injection so InjectDwmHook (which can wait
+// seconds for remote LoadLibraryW / attach worker) never freezes the GUI message loop.
+static std::atomic<bool> g_dwmWatchdogReinjectInFlight{ false };
+static std::atomic<uint64_t> g_dwmWatchdogEpoch{ 0 };
+static std::thread g_dwmWatchdogReinjectThread;
+
+struct DwmWatchdogReinjectResult {
+    uint64_t epoch = 0;
+    bool skipped = false;
+    bool ownedElsewhere = false;
+    std::wstring err;
+};
+
+static void DrainQueuedWatchdogResults() {
+    if (!g_gui.hwndMain) return;
+    MSG msg;
+    while (PeekMessageW(&msg, g_gui.hwndMain, WM_DWM_WATCHDOG_REINJECT_DONE, WM_DWM_WATCHDOG_REINJECT_DONE, PM_REMOVE)) {
+        delete reinterpret_cast<DwmWatchdogReinjectResult*>(msg.lParam);
+    }
+}
+
+void InvalidateDwmWatchdogReinject(bool joinWorker) {
+    g_dwmWatchdogEpoch.fetch_add(1, std::memory_order_acq_rel);
+    if (joinWorker) {
+        if (g_dwmWatchdogReinjectThread.joinable())
+            g_dwmWatchdogReinjectThread.join();
+        g_dwmWatchdogReinjectInFlight.store(false);
+        DrainQueuedWatchdogResults();
+    }
+}
+
+static void JoinDwmWatchdogReinject() {
+    InvalidateDwmWatchdogReinject(true);
+}
+
 // Messages that start, re-arm or restart work. During the teardown (which pumps while it joins threads
 // and ejects the hook) they are left to DefWindowProc — a timer, display change, resume or tray click
 // arriving then used to restart processing or re-arm timers under a window being destroyed.
@@ -1672,7 +1972,7 @@ static void KillAllGuiTimers(HWND hwnd) {
         FALD_RECOMPOSE_TIMER_ID, SDR_WHITE_CHECK_TIMER_ID, TOPOLOGY_PIPELINE_TIMER_ID, MHC_MATRIX_REBAKE_TIMER_ID,
         RENDER_HEALTH_TIMER_ID, RECONCILE_TIMER_ID, WINDOWS_TONEMAP_TIMER_ID, FALD_PANEL_VERDICT_TIMER_ID,
         REFRESH_TRIM_TIMER_ID,
-        DWM_HOOK_START_RETRY_TIMER_ID, MHC_FALLBACK_TIMER_ID,
+        DWM_HOOK_START_RETRY_TIMER_ID, MHC_FALLBACK_TIMER_ID, CP4_LIVE_TIMER_ID,
     };
     for (UINT_PTR id : kIds) KillTimer(hwnd, id);
 }
@@ -1686,6 +1986,8 @@ void QuiesceForUninstall() {
     StopIcmRegistryWatcher();
     StopCalibrationLoaderAsync();   // no kick's fallback re-associates what is being removed
     StopCalibrationIpcServer();
+    JoinDwmWatchdogReinject();
+    StopDwmEtwMonitor();
     AbortLiveEditsForShutdown();
     if (g_gui.hwndMain) StopDwmHookBeacon(g_gui.hwndMain);
 }
@@ -1873,7 +2175,8 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_FALD_RECOMPOSE:    // the hook's FALD layer waits for a primed clean copy (or the pipe changed the layer);
                                // wParam 1 = any mode (RequestDesktopRecompose from another thread)
-        if (wParam == 1) RequestDesktopRecompose();
+                               // wParam 2 = the same without the settle delay (the SDR gamma live switch)
+        if (wParam == 1 || wParam == 2) RequestDesktopRecompose(wParam == 2);
         else RequestFaldFullRecompose();
         return 0;
 
@@ -1887,11 +2190,86 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         RequestFaldFullRecompose();   // prime the hook FALD layer's clean source
         ReportUnverifiedDwmcoreOnce();
         RequestMhcFallback();         // a display the hook stands in for (mhc_fallback.h): publish its stage now
+        // A new DLL in (perhaps) a new dwm.exe: whether BoostSDRLuminance is spliced may read differently now, and an
+        // HDR profile's desktop-gamma variant follows it (the double-gamma interlock; waits by itself when it must).
+        ReconcileMhcDesktopGammaPerm();
+        // The SDR gamma live switch: the injection's own rule (the flag in the attach-time config) ends here, and the
+        // machine reads the new DLL's status (latched, capability; a Stranded machine repairs through it).
+        Cp4LiveNoteHookAttached();
+        TickCp4LiveStateMachine("hook attached");
         return 0;
 
     case WM_DWMHOOK_START_FAILED:   // a hook-mode start could not inject (StartProcessing; its transition is over)
         HandleDwmHookStartFailed(hwnd, wParam == 1);
         return 0;
+
+    case WM_DWM_WATCHDOG_REINJECT_DONE: {
+        std::unique_ptr<DwmWatchdogReinjectResult> res(reinterpret_cast<DwmWatchdogReinjectResult*>(lParam));
+        if (g_dwmWatchdogReinjectThread.joinable()) g_dwmWatchdogReinjectThread.join();
+        g_dwmWatchdogReinjectInFlight.store(false);
+        // The tick that started this worker told the SDR gamma live machine that an injection is under way
+        // (Cp4LivePrepareForStart: until the DLL's attach notice the switch alone decides, and the HDR MHC variants
+        // stay aside for it). Every end of the worker WITHOUT a DLL of its own attaching takes that back
+        // (Cp4LiveNoteStartFailed), or the machine waits out its 30 s for an attach that is not coming — the variants
+        // without their desktop gamma all that time. Not while a start or stop of the live layers is under way: that
+        // one may have prepared an injection of its own, and its notice (attached / start failed) ends it.
+        auto cp4NoDllComing = []() {
+            if (!IsProcessingTransitionActive()) Cp4LiveNoteStartFailed();
+        };
+        if (!res || res->skipped) {
+            if (!g_appShuttingDown.load()) cp4NoDllComing();
+            return 0;
+        }
+        if (g_appShuttingDown.load()) return 0;
+        const bool staleEpoch = (res->epoch != g_dwmWatchdogEpoch.load(std::memory_order_acquire));
+        if (staleEpoch || !g_gui.isRunning || !g_dwmHookMode.load()) {
+            // Processing stopped/restarted or hook mode turned off while the background worker was injecting:
+            // never mutate the new session's stability counters, and clean up if an orphaned inject landed after stop.
+            if (res->err.empty() && (!g_gui.isRunning || !g_dwmHookMode.load())) {
+                std::cout << "[DWM Hook Watchdog] Background re-injection landed after stop; uninjecting..." << std::endl;
+                UninjectDwmHook();
+            }
+            // (An injection that landed while still running in hook mode keeps its DLL: its attach notice came.)
+            if (!res->err.empty() || !g_gui.isRunning || !g_dwmHookMode.load()) cp4NoDllComing();
+            return 0;
+        }
+        if (res->ownedElsewhere) {
+            // Another logged-in session's DesktopLUT holds the hook: nothing can be injected while it does, and
+            // nothing of ours detached. The watchdog stands down — idle, not a give-up: the next reconcile or display
+            // change finds hook work with no hook resident (act::HookStale) and starts again, which reports the same
+            // thing without counting it (HandleDwmHookStartFailed) or goes through once the other session let go.
+            // Left running, every 5 s tick found the hook "gone" with no failed attempt counted, took that for a new
+            // detach, and the sixth switched hook mode off for good (the slow-loop fall-back to the overlay).
+            cp4NoDllComing();
+            SetDwmHookIdle(true);
+            KillTimer(hwnd, DWM_HOOK_WATCHDOG_TIMER_ID);
+            std::cout << "[DWM Hook Watchdog] The hook is owned by another DesktopLUT session: standing down" << std::endl;
+            SetStatus(L"DWM Hook is owned by another DesktopLUT session");
+            notify::Post(notify::Sev::Warning, -1, L"hook", L"DWM Hook is owned by another DesktopLUT session", res->err);
+            return 0;
+        }
+        if (res->err.empty()) {
+            g_dwmHookStability.OnReinjected();
+            std::cout << "[DWM Hook Watchdog] Re-injection successful (cycle "
+                      << g_dwmHookStability.reinjects << "/" << DWM_HOOK_WATCHDOG_MAX_REINJECTS
+                      << ")" << std::endl;
+            g_dwmHookWatchdogRetries = 0;
+            SetStatus(L"Active (DWM Hook)");
+        } else {
+            cp4NoDllComing();   // failed: the watchdog's next tick prepares again for its retry
+            g_dwmHookWatchdogRetries++;
+            std::wcout << L"[DWM Hook Watchdog] Re-injection failed (attempt "
+                       << g_dwmHookWatchdogRetries << L"/" << DWM_HOOK_WATCHDOG_MAX_RETRIES
+                       << L"): " << res->err << std::endl;
+            if (g_dwmHookWatchdogRetries >= DWM_HOOK_WATCHDOG_MAX_RETRIES) {
+                KillTimer(hwnd, DWM_HOOK_WATCHDOG_TIMER_ID);
+                g_dwmHookStability.OnGiveUp();
+                std::cout << "[DWM Hook Watchdog] Max retries reached, giving up" << std::endl;
+                HookUnusableFallBackToOverlay(L"The hook was lost and could not be injected again:\n" + res->err);
+            }
+        }
+        return 0;
+    }
 
     case WM_SHADER_STATE_CHANGED:  // Shader active state changed (from render thread)
         UpdateTrayIcon(g_shaderCorrectionsActive.load(std::memory_order_relaxed));
@@ -2140,6 +2518,10 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 KillTimer(hwnd, DWM_HOOK_WATCHDOG_TIMER_ID);
                 return 0;
             }
+            if (g_dwmWatchdogReinjectInFlight.load()) {
+                // Background re-injection still in progress; avoid double-counting or concurrent inject.
+                return 0;
+            }
             const bool hookActive = IsDwmHookActive();
             // Re-derive the staging set from current settings + monitors (the same set StartProcessing
             // injects: the displays with a .cube, a FALD panel file or the HDR tonemapper)
@@ -2190,28 +2572,28 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (action == act::WatchdogAction::Reinject) {
                 // The re-injection is the watchdog's from here: its give-up must stand, not read as idle.
                 SetDwmHookIdle(false);
-                std::cout << "[DWM Hook Watchdog] Hook lost (DWM restart?), attempting re-injection..." << std::endl;
-                std::wstring err = InjectDwmHook(dwmMonitors);
-                if (err.empty()) {
-                    g_dwmHookStability.OnReinjected();
-                    std::cout << "[DWM Hook Watchdog] Re-injection successful (cycle "
-                              << g_dwmHookStability.reinjects << "/" << DWM_HOOK_WATCHDOG_MAX_REINJECTS
-                              << ")" << std::endl;
-                    g_dwmHookWatchdogRetries = 0;
-                    SetStatus(L"Active (DWM Hook)");
-                } else {
-                    g_dwmHookWatchdogRetries++;
-                    std::wcout << L"[DWM Hook Watchdog] Re-injection failed (attempt "
-                               << g_dwmHookWatchdogRetries << L"/" << DWM_HOOK_WATCHDOG_MAX_RETRIES
-                               << L"): " << err << std::endl;
-                    if (g_dwmHookWatchdogRetries >= DWM_HOOK_WATCHDOG_MAX_RETRIES) {
-                        KillTimer(hwnd, DWM_HOOK_WATCHDOG_TIMER_ID);
-                        g_dwmHookStability.OnGiveUp();
-                        std::cout << "[DWM Hook Watchdog] Max retries reached, giving up" << std::endl;
-                        HookUnusableFallBackToOverlay(L"The hook was lost and could not be injected again:\n" + err);
-                        return 0;
+                // The SDR gamma live switch: the flag the new DLL reads at its attach is decided here, on the GUI
+                // thread, before the worker injects (a new dwm.exe starts stock: the MHC variants stay aside for it).
+                Cp4LivePrepareForStart();
+                std::cout << "[DWM Hook Watchdog] Hook lost (DWM restart?), attempting background re-injection..." << std::endl;
+                if (g_dwmWatchdogReinjectThread.joinable()) g_dwmWatchdogReinjectThread.join();
+                const uint64_t epoch = g_dwmWatchdogEpoch.load(std::memory_order_acquire);
+                g_dwmWatchdogReinjectInFlight.store(true);
+                g_dwmWatchdogReinjectThread = std::thread([hwnd, epoch, monitors = std::move(dwmMonitors)]() mutable {
+                    auto* res = new DwmWatchdogReinjectResult();
+                    res->epoch = epoch;
+                    if (g_appShuttingDown.load() || !g_dwmHookMode.load() ||
+                        epoch != g_dwmWatchdogEpoch.load(std::memory_order_acquire)) {
+                        res->skipped = true;
+                    } else {
+                        res->err = InjectDwmHook(monitors);
+                        res->ownedElsewhere = !res->err.empty() && DwmHookOwnedByOtherSession();
                     }
-                }
+                    if (!PostMessage(hwnd, WM_DWM_WATCHDOG_REINJECT_DONE, 0, reinterpret_cast<LPARAM>(res))) {
+                        delete res;
+                        g_dwmWatchdogReinjectInFlight.store(false);
+                    }
+                });
             } else {
                 // Hook is healthy — reset retry counter. (Config resends after a
                 // topology/mode change run on DWM_HOOK_RESEND_TIMER_ID, not here —
@@ -2231,7 +2613,39 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 HandleFaldPanelVerdicts(hwnd, true);
                 if (g_gui.isRunning && g_dwmHookMode.load())
                     StartDwmHookFaldPanelPoll(hwnd, WM_FALD_PANEL_POLL_DONE);
+                // Double-gamma interlock, live: the DLL splices BoostSDRLuminance (or reverts it on a fresh device)
+                // some time after its injection, and nothing else tells the host. When the answer moved — either way
+                // — or an HDR profile's active variant still disagrees with it (a swap that had to wait for a
+                // calibration, a live edit, the maintenance lock), the desktop-gamma variants follow now.
+                {
+                    static bool s_splicedKnown = false, s_splicedLast = false;
+                    const bool spliced = IsDwmSdrGammaSplicedForCurrentDwm();
+                    const bool moved = !s_splicedKnown || spliced != s_splicedLast;
+                    s_splicedKnown = true;
+                    s_splicedLast = spliced;
+                    if (moved || MhcDesktopGammaPermSyncPending()) {
+                        ReconcileMhcDesktopGammaPerm();
+                        // The hook's arm flag is decided from the same two facts (UpdateDwmHookSharedConfigLocked):
+                        // republish, without ever waiting on an injection that holds the lock.
+                        if (moved) {
+                            TryUpdateDwmHookSharedConfig();
+                            // If a standalone SDR Gamma 2.2 splice just live-reverted and the switch is off, let
+                            // ReconcileLiveLayers unload the hook cleanly when nothing else needs it (H3).
+                            if (!spliced && !g_dwmHookSdrGamma22.load())
+                                act::ReconcileLiveLayers("sdr gamma live-reverted");
+                        }
+                    }
+                }
             }
+            // The SDR gamma live switch (every tick, healthy hook or not: a hook that is gone is an input too): the
+            // switch, a whitelisted app, an HDR display coming or going, the DLL's status. At rest it reads the
+            // status block and the splice marker; a hand-over in flight runs on CP4_LIVE_TIMER_ID from here.
+            TickCp4LiveStateMachine("watchdog");
+            return 0;
+        }
+        if (wParam == CP4_LIVE_TIMER_ID) {   // one-shot: a hand-over in flight (re-armed by the tick while it is)
+            KillTimer(hwnd, CP4_LIVE_TIMER_ID);
+            TickCp4LiveStateMachine("live");
             return 0;
         }
         if (wParam == DWM_HOOK_BEACON_TIMER_ID) {
@@ -2282,9 +2696,12 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             if (g_dwmHookConfigResends > 0) {
-                InvalidateDxgiMonitorCache();
-                UpdateDwmHookSharedConfig();
-                g_dwmHookConfigResends--;
+                if (TryUpdateDwmHookSharedConfig(/*invalidateDxgi=*/true)) {
+                    g_dwmHookConfigResends--;
+                    // The display modes were just read afresh: an HDR display that came or went (HDR toggled, a
+                    // display plugged) switches SDR gamma 2.2 on or off live, and the ACM guard's set may have moved.
+                    TickCp4LiveStateMachine("display change");
+                }
             }
             if (g_dwmHookConfigResends <= 0) {
                 KillTimer(hwnd, DWM_HOOK_RESEND_TIMER_ID);
@@ -2301,6 +2718,12 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // of the processing thread so MHC-only users are also protected.
             VerifyAndRestoreMhcProfiles();
             RetryDgSwap();                // a desktop gamma switch (hotkey, whitelist) whose profile swap did not land
+            // The active HDR variant's desktop-gamma bit against the setting, the mode and the BoostSDRLuminance
+            // splice: the safety net for every case no trigger saw (cheap when it agrees: one scan of the settings).
+            ReconcileMhcDesktopGammaPerm();
+            // The SDR gamma live switch's safety net while no hook watchdog runs (a hold or a Stranded state left
+            // behind by a stop): cheap at rest.
+            if (g_dwmHookSdrGamma22.load() || Cp4LiveStateNow() != Cp4LiveState::Off) TickCp4LiveStateMachine("periodic");
             ReconcileWindowsToneMap("periodic", false);   // what no trigger saw (a profile installed or removed, ...)
             ReconcileRefreshTrim("periodic");             // a rate change no message carried; a swap that waited
             ui::NotifyDisplayChanged();   // re-read display modes while the new interface is open
@@ -2319,6 +2742,16 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (wParam == SDR_WHITE_CHECK_TIMER_ID) {
             KillTimer(hwnd, SDR_WHITE_CHECK_TIMER_ID);
             RefreshDesktopGammaSdrWhite("SDR white / display change");
+            // The hook's side of the same level: each monitor's SDR white travels in the shared config (the per-surface
+            // SDR gamma, and under the mixed HDR + ACM SDR guard which HDR displays keep their MHC desktop gamma: the
+            // 81-nit keep mask is decided at the publish). The Windows slider sends no display change, so nothing else
+            // re-read it before the next modeset: a fresh DXGI read and a publish now, then the live machine, which
+            // moves the MHC variants when the keep mask changed. Never waited for (an injection holds the lock and
+            // publishes fresh state itself).
+            if (g_gui.isRunning && g_dwmHookMode.load()) {
+                TryUpdateDwmHookSharedConfig(/*invalidateDxgi=*/true);
+                TickCp4LiveStateMachine("sdr white");
+            }
             // Armed by every hold's release too (a calibration, a live edit, an MHC dialog): the refresh trim waited.
             ReconcileRefreshTrim("display change / hold released");
             return 0;
@@ -2413,6 +2846,9 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         break;  // Let other timers pass through to DefWindowProc
 
     case WM_DISPLAYCHANGE: {
+        // Reconcile HDR desktop-gamma permutation against current SDR Gamma 2.2 splice state BEFORE
+        // the transition burst re-associates activePerm (so Win+Ctrl+Shift+B lands on 36/38 immediately).
+        ReconcileMhcDesktopGammaPerm();
         // Any WM_DISPLAYCHANGE is a modeset (resolution OR refresh-rate switch)
         // even when the monitor set is unchanged below — a modeset can reset
         // GPU gamma/MHC2 hardware state without any other signal. Refresh-rate
@@ -2620,7 +3056,16 @@ LRESULT CALLBACK GUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         StopCalibrationIpcServer();        // no new pipe commands; a queued one runs nothing
         AbortLiveEditsForShutdown();       // a live grayscale edit gives scanout back to the user's profile
         StopDwmHookBeacon(hwnd);
+        JoinDwmWatchdogReinject();         // finish any in-flight watchdog inject before StopProcessing ejects
+        StopDwmEtwMonitor();
         StopProcessing();                  // joins the processing thread (inside a running Start/Stop: replayed after it)
+        // SDR gamma 2.2 switched live: StopProcessing withdrew it and waited for the DLL's eviction before ejecting
+        // (DisengageCp4LiveSync). The machine's hold ends with the process; the profiles outlive it, so the HDR
+        // variants get their desktop gamma back now — unless the splice marker is still set (the eviction was not
+        // confirmed), which keeps it out by itself. Not when the session ends (dwm.exe goes too; the next start
+        // reconciles) and not after a remove-everything (no profile of ours is left to swap).
+        Cp4LiveReleaseForExit();
+        if (!g_sessionEnding.load() && !uninst::UninstallRan()) ReconcileMhcDesktopGammaPerm();
         if (!uninst::UninstallRan()) {     // after a remove-everything both would swap in (bake) profiles again
             ReleaseRefreshTrimForExit(g_sessionEnding.load());       // nothing follows the rate once DesktopLUT is gone
             ReleaseWindowsToneMapForExit(g_sessionEnding.load());   // Auto: nothing tone maps once DesktopLUT is gone
@@ -2734,6 +3179,11 @@ int RunGUI() {
         phase = std::chrono::steady_clock::now();
         ReconcileWindowsToneMap("startup", true);
         toneMapMs = msSince(phase);
+        // A saved active permutation that still carries desktop gamma while the setting (or the mode, or a
+        // BoostSDRLuminance splice already in this dwm.exe) says otherwise: put the right variant on BEFORE the first
+        // start re-associates the active one. Inside the self-write scope like the two reconciles above (its profile
+        // swap is DesktopLUT's own ICM write); one scan of the settings when they agree.
+        ReconcileMhcDesktopGammaPerm();
         // Auto-start processing if any correction is enabled.
         phase = std::chrono::steady_clock::now();
         if (hasAnyCorrection) {

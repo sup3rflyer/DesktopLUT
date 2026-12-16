@@ -206,13 +206,12 @@ struct PeakGpuHarness {
         if (FAILED(device->CreateTexture2D(&sd, nullptr, &staging))) { error = "staging create failed"; return false; }
         if (FAILED(CreatePeakArgsBuffer(device, &argsBuf, &argsUAV))) { error = "args buffer create failed"; return false; }
         D3D11_BUFFER_DESC ad = {};
-        ad.ByteWidth = 16; ad.Usage = D3D11_USAGE_STAGING; ad.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ad.ByteWidth = PEAK_ARGS_BYTES; ad.Usage = D3D11_USAGE_STAGING; ad.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         if (FAILED(device->CreateBuffer(&ad, nullptr, &argsStaging))) { error = "args staging create failed"; return false; }
         return true;
     }
-    // The production dispatch with the draw-argument buffer bound: the smoothed peak (nits) and the arguments' four words
-    // (4, moved, 0, 0) — `moved` = the PQ value the pixel shader reads differs from the previous frame's.
-    float RunFrameArgs(const SyntheticFrame& f, uint32_t args[4], const PeakParams& params = PeakParams{}, int which = 0) {
+    // The production dispatch with the draw-argument buffer bound: both 16-byte slots ([0..3] = full-frame, [4..7] = rect complement).
+    float RunFrameArgsEx(const SyntheticFrame& f, uint32_t args[8], const PeakParams& params = PeakParams{}, int which = 0) {
         ID3D11Texture2D* tex = nullptr;
         ID3D11ShaderResourceView* srv = UploadFrame(f, &tex);
         REQUIRE(srv != nullptr);
@@ -225,11 +224,17 @@ struct PeakGpuHarness {
         float pq = *(const float*)m.pData;
         dc->Unmap(staging, 0);
         REQUIRE(SUCCEEDED(dc->Map(argsStaging, 0, D3D11_MAP_READ, 0, &m)));
-        std::memcpy(args, m.pData, 16);
+        std::memcpy(args, m.pData, PEAK_ARGS_BYTES);
         dc->Unmap(argsStaging, 0);
         srv->Release();
         tex->Release();
         return PQToLinearScalar(pq) * 10000.0f;
+    }
+    float RunFrameArgs(const SyntheticFrame& f, uint32_t args[4], const PeakParams& params = PeakParams{}, int which = 0) {
+        uint32_t full[8] = {};
+        float nits = RunFrameArgsEx(f, full, params, which);
+        std::memcpy(args, full, 16);
+        return nits;
     }
 
     ID3D11ShaderResourceView* UploadFrame(const SyntheticFrame& f, ID3D11Texture2D** texOut) {
@@ -615,4 +620,52 @@ TEST_CASE("DirtyCover: tiles clipped by the frame edge count up to the edge; rec
     CHECK_FALSE(c.Clip(100, 0, 150, 50, l, t, r, b));
     CHECK_FALSE(c.Clip(-50, 0, 0, 50, l, t, r, b));
     CHECK_FALSE(c.Clip(10, 10, 10, 20, l, t, r, b));
+}
+
+TEST_CASE("PeakDetect: floorPQ suppresses phantom full-frame redraws below target floor and complementary rect args invert moved") {
+    PeakGpuHarness gpu;
+    PEAK_GPU_INIT_OR_SKIP(gpu, 1);
+
+    // Target peak 400 nits -> floorPQ = PQ(400 / 10000).
+    // Two scenes well below 400 nits (100 nits and 200 nits) both clamp to floorPQ in tone mapping,
+    // so after the initial frame settles, moving between 100 and 200 nits must NOT trigger full-frame redraw!
+    PeakParams sp{};
+    sp.floorPQ = LinearToPQScalar(400.0f / 10000.0f);
+    sp.rectVertCount = 18u;   // 3 dirty rects * 6 verts
+
+    SyntheticFrame scene100{ 128, 64, { { 0, 0, 128, 64, 1.25f, 1.25f, 1.25f } } };     // 100 nits
+    SyntheticFrame scene200{ 128, 64, { { 0, 0, 128, 64, 2.50f, 2.50f, 2.50f } } };     // 200 nits
+    SyntheticFrame scene1000{ 128, 64, { { 0, 0, 128, 64, 12.5f, 12.5f, 12.5f } } };    // 1000 nits
+
+    uint32_t args[8] = {};
+    // Frame 0 (prevPQ == 0): must force moved == 1 so the first frame paints full-frame; rect slot gets 0 instances.
+    gpu.RunFrameArgsEx(scene100, args, sp, 0);
+    CHECK(args[0] == 4u);
+    CHECK(args[1] == 1u);
+    CHECK(args[4] == 18u);
+    CHECK(args[5] == 0u);
+
+    // Frame 1 (100 -> 200 nits, both <= 400 nits floor): effective peak stays clamped at floorPQ -> moved == 0!
+    // Slot 0 gets 0 instances; complementary slot 1 gets {18, 1, 0, 0} so dirty rects draw once with zero double shading.
+    gpu.RunFrameArgsEx(scene200, args, sp, 0);
+    CHECK(args[0] == 4u);
+    CHECK(args[1] == 0u);
+    CHECK(args[4] == 18u);
+    CHECK(args[5] == 1u);
+
+    // Frame 2-3 (slewing 130 -> 230 -> 330 nits at 100 nits/frame rise cap, still <= 400 nits floor):
+    // effective peak stays clamped at floorPQ -> moved == 0!
+    gpu.RunFrameArgsEx(scene1000, args, sp, 0);
+    CHECK(args[1] == 0u);
+    CHECK(args[5] == 1u);
+    gpu.RunFrameArgsEx(scene1000, args, sp, 0);
+    CHECK(args[1] == 0u);
+    CHECK(args[5] == 1u);
+
+    // Frame 4 (330 -> 430 nits, crosses above 400 nits floor): effective peak moves -> moved == 1, rect slot disabled.
+    gpu.RunFrameArgsEx(scene1000, args, sp, 0);
+    CHECK(args[0] == 4u);
+    CHECK(args[1] == 1u);
+    CHECK(args[4] == 18u);
+    CHECK(args[5] == 0u);
 }

@@ -249,6 +249,18 @@ void DetectHDRCapability(MonitorContext* ctx, IDXGIOutput* output) {
     ctx->isHDRCapable = (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
     ctx->maxDisplayNits = desc1.MaxLuminance;
 
+    // Populate active wire bit depth (DisplayConfig first, DXGI BitsPerColor fallback) for hook/overlay parity.
+    unsigned int bpc = desc1.BitsPerColor;
+    DisplayInfo di;
+    if (ResolveDisplayInfoForHMonitor(ctx->monitor, di)) {
+        const DisplayLinkFormat lf = QueryDisplayLinkFormat(di);
+        if (lf.ok && lf.bitsPerColorChannel > 0) bpc = lf.bitsPerColorChannel;
+    }
+    if (ctx->linkBpc != bpc) {
+        ctx->linkBpc = bpc;
+        ctx->cbDirty = true;
+    }
+
     std::cout << "Monitor " << ctx->index << " capabilities:" << std::endl;
     std::cout << "  Color space: " << (ctx->isHDRCapable ? "HDR (BT.2020 PQ)" : "SDR (sRGB)") << std::endl;
     std::cout << "  Max luminance: " << desc1.MaxLuminance << " nits" << std::endl;

@@ -137,6 +137,9 @@ void FaldCore2RunCap(FaldCore2* c, ID3D11DeviceContext* ctx, ID3D11Buffer* faldC
 ID3D11Buffer* FaldCore2CB(const FaldCore2* c);         // b3 (with flags 0 when the core does not run: CoreGain = identity)
 ID3D11ShaderResourceView* FaldCore2ZoneSRV(const FaldCore2* c);                       // t41 (alpha_z, k, ln P, rate)
 ID3D11ShaderResourceView* FaldCore2NodeDSRV(const FaldCore2* c, unsigned int round);  // t48 the cap A of that round
+// The zone sweeps' node-peak partials (StatViews' u7) as an SRV: the fused star sweep's combine variant reads them at t22
+// (fald_shader.h g_faldStarFuseSource: its eight UAV slots are taken). Null on a one-slice lattice. Unbind u7 first.
+ID3D11ShaderResourceView* FaldCore2NodePartSRV(const FaldCore2* c);
 
 // Dump access (zone textures, cols x rows): stat (P, M, lnG, 0), zone (alpha_z, k, ln P, rate), alphaState (a_raw); the
 // fine grid: nodePeak (uint bits), nodeD = round 1's cap A and nodeD0 = round 0's.

@@ -7,9 +7,11 @@
 #include "dlc/dlc_join.h"
 #include "dlc/dlc_live.h"
 #include "actions/notify.h"
+#include "../shared/fald_starfield.h"   // FaldStarPanelFacts
 #include "fald_core_status.h"
 #include "refresh_trim.h"
 #include "dwm_hook_build.h"
+#include "dwm_inject.h"   // Cp4LiveState
 #include "gui.h"   // HookRoutingView
 #include <windows.h>
 #include <memory>
@@ -45,6 +47,9 @@ struct DisplayRow {
     // What the mode's panel file holds (FaldPanelFileSummary, from the same cached load as the refusal check; empty =
     // no file, a file that does not parse, or one on a drive the GUI thread does not poll), whether the layer is on or not.
     std::wstring faldFileSummary[2];
+    // What the starfield's AUTO tuning reads of the mode's panel file ([0] SDR, [1] HDR), from the same cached check.
+    // Invalid where the summary is empty: the inspector then shows the numbers AUTO falls back to.
+    FaldStarPanelFacts faldStarFacts[2];
     RefreshTrimStatus refreshTrim;  // the refresh-rate trim (HDR) as of its last reconcile (monitor -1: none yet)
 };
 
@@ -59,6 +64,14 @@ struct Snapshot {
     bool hookMode = false;
     bool hookActive = false;
     bool hookIdle = false;    // hook mode, running: no hook resident because no display has hook work (DwmHookIdle)
+    bool hookSelectiveIFlip = false;
+    bool hookBt2390Chroma = false;
+    bool hookAcmWideResidual = false;
+    bool hookSdrGamma22 = false;       // [General] DwmHookSdrGamma22 setting
+    bool hookSdrGammaLive = false;     // Cp4SuppressesGammaWhitelist() (hook mode + switch on + not passive)
+    bool hookSdrGammaPaused = false;   // g_sdrGammaHotkeyPaused (live A/B pause via hotkey or UI)
+    bool hookSdrGammaAcmGuard = false; // IsCp4AcmGuardActive() (mixed HDR + ACM SDR guard active)
+    Cp4LiveState hookSdrGammaState = Cp4LiveState::Off;
     bool analysis = false;    // the analysis readout is on (g_analysisEnabled)
     DwmHookBuildStatus hookBuild;  // was the hook verified against this Windows' dwmcore.dll (dwm_hook_build.h)
     HookRoutingView routing;       // identical twin displays and how the hook routes them (gui.h; empty = no twins)

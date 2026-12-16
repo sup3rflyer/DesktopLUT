@@ -27,6 +27,12 @@
 struct DwmcoreImage {
     std::vector<unsigned char> bytes;   // SizeOfImage bytes: headers and sections at their RVAs, the rest zero
     uint64_t imageBase = 0;
+    uint32_t timeDateStamp = 0;         // PE FileHeader.TimeDateStamp
+    uint32_t sizeOfImage = 0;           // PE OptionalHeader.SizeOfImage
+    bool hasCodeView = false;           // RSDS CodeView debug record found
+    uint8_t pdbGuid[16] = {};           // CodeView PDB GUID (matches msdl symbol path)
+    uint32_t pdbAge = 0;
+    std::string pdbName;
     DwmcoreVersion version;             // VS_FIXEDFILEINFO from the file's version resource (when found)
     bool valid = false;
     std::string error;
@@ -34,6 +40,10 @@ struct DwmcoreImage {
 
 // Reads `path` (read-only, shared) and lays it out. False (error set) for a missing file or anything not a PE32+.
 bool LoadDwmcoreImage(const std::wstring& path, DwmcoreImage& out);
+// Reads the live dwmcore.dll module mapped inside an opened dwm.exe process (HANDLE with PROCESS_VM_READ |
+// PROCESS_QUERY_INFORMATION) so pre-flight inspects the exact image running in dwm.exe rather than a staged update
+// on disk. False when dwmcore cannot be enumerated or read (caller falls back to System32\dwmcore.dll).
+bool LoadDwmcoreImageFromProcess(void* hDwmProcess, DwmcoreImage& out);
 
 // Which pattern a hit is for.
 enum class DwmPattern {
@@ -52,6 +62,8 @@ const char* DwmPatternName(DwmPattern p);
 struct DwmPatternHit {
     bool scanned = false;   // the branch's loop looks for it
     bool found = false;
+    bool ambiguous = false; // matched >1 times in the image -> failed closed
+    uint32_t matchCount = 0;
     uint32_t rva = 0;       // where DllMain would point its hook (after the branch's fix-up)
 };
 
@@ -96,6 +108,15 @@ struct DwmHookPreflight {
 };
 DwmHookPreflight PreflightDwmcore(uint32_t osBuild, const DwmcoreImage& img);
 
-// This machine: System32\dwmcore.dll, read and scanned once per process (any thread; the first call pays the cost).
+// This machine: System32\dwmcore.dll, read and scanned once per process (fast fallback).
 const DwmHookPreflight& DwmHookPreflightCheck();
+// Live dwm.exe image pre-flight: reads PE header + CodeView identity first and checks its per-GUID cache before
+// scanning sections of the loaded dwmcore.dll inside `hDwmProcess`, so an in-flight Windows update on disk never
+// misjudges the running dwm.exe. Returns ok=false on missing/ambiguous anchors (or external patching).
+DwmHookPreflight DwmHookPreflightForProcess(void* hDwmProcess);
 std::wstring DwmHookPreflightReason(const DwmHookPreflight& p);   // the user-facing reason when !ok
+
+// Format a human-readable CP4 symbol & struct-offset audit summary for `img` (Tier 1/2/3 + structural cross-check),
+// suitable for `-tc="dwmcore scan*"` diagnostics and offline verification of new Windows builds.
+std::string FormatDwmcoreCp4Summary(const DwmcoreImage& img, uint32_t osBuild,
+                                    const std::wstring& localSymbolCacheDir = L"");

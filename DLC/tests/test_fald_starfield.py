@@ -1,5 +1,6 @@
 """Starfield balancing reference (dlc.fald.starfield, work guide ticket S1): which zones qualify, how their peaks are
-evened, and what must never change."""
+evened, and what must never change; the v2 statistic ("Light & Elastic" step 2) and the AUTO resolver at the end. UI strokes:
+test_fald_starfield_thin_line.py."""
 from __future__ import annotations
 
 import numpy as np
@@ -7,7 +8,9 @@ import pytest
 
 pytest.importorskip("scipy")
 from dlc.fald.model import FaldModel, FaldParams  # noqa: E402
-from dlc.fald.starfield import StarfieldParams, balance_image, pixel_weight, predict, zone_plan  # noqa: E402
+from dlc.fald.starfield import (StarfieldAutoResolved, StarfieldParams, balance_image, half_ring,  # noqa: E402
+                                half_ring_from_model, is_v1_defaults, pixel_weight, predict, resolve_auto,
+                                resolve_auto_for_model, resolve_auto_for_panel, star_span, zone_plan)
 
 FULL = (0.0, 0.0, 1.0, 1.0)
 
@@ -184,7 +187,7 @@ def test_a_dim_star_lattice_on_a_lit_sky_is_star_like(model):
     assert z["w"][12, 12] == pytest.approx(1.0)
 
 
-def test_flat_and_gradient_zones_are_not_star_like_and_the_min_background_over_counts(model):
+def test_flat_and_gradient_zones_are_not_star_like_and_the_background_over_counts_little(model):
     img = np.full((3, model.h, model.w), 1.0)
     cw, ch = model.cw, model.ch
     img[:, 5 * ch:6 * ch, 5 * cw:6 * cw] = np.linspace(1.0, 1.2, cw)[None, None, :]             # a smooth gradient zone
@@ -195,10 +198,13 @@ def test_flat_and_gradient_zones_are_not_star_like_and_the_min_background_over_c
     assert z["sparse"][2, 2] == 0.0 and z["a_eff"][2, 2] == 0.0                                  # flat: never divided
     assert z["sparse"][5, 5] == 0.0 and z["a_eff"][5, 5] == pytest.approx(1800.0, rel=1e-6)      # half the zone "above" its min
     assert z["sparse"][8, 12] == 0.0
-    # KNOWN LIMITATION: b is the zone's MINIMUM, so a sky that varies inside the zone over-counts the area by
-    # (mean sky - min sky) * n / (peak - b) = (2 - 1) * 3600 / 99 = 36.4 px²: 25 -> 61 px², sparse 1.0 -> 0.92.
-    # A 1 -> 6-nit ramp under the same star would read 25 + 91 px² (sparse 0.53); a brighter star shrinks the term.
-    assert z["a_eff"][8, 8] == pytest.approx(25.0 + 36.4, abs=0.5) and z["sparse"][8, 8] == pytest.approx(0.918, abs=0.005)
+    # a sky that varies inside the zone still over-counts the area by (mean sky - b) * n / (peak - b), but b is the zone's
+    # blended background (v2), 0.75 (gm - 4 * 0.05) = 1.31 nits here, not its darkest pixel (1 nit): v1 read 25 + 36.4 =
+    # 61 px² (sparse 0.92), v2 25 + 25
+    blk = img[0, 8 * ch:9 * ch, 8 * cw:9 * cw]
+    b = 0.75 * (np.exp(np.log(blk).mean()) - 0.2)
+    assert z["b"][8, 8] == pytest.approx(b, rel=1e-9) and 1.25 < b < 1.35
+    assert z["a_eff"][8, 8] == pytest.approx(49.9, abs=0.5) and z["sparse"][8, 8] > 0.97
 
 
 def test_a_solid_window_on_a_lit_sky_still_protects_its_neighbourhood(model):
@@ -326,7 +332,7 @@ def test_a_sky_close_to_the_star_level_with_a_cap_below_it(model):
     assert np.median(got) == pytest.approx(62.5, rel=0.03) and got.min() > 50.0    # the speck band (rounds 3-5: -> 50, the sky)
     plain = balance_image(model, img, SP())
     assert np.array_equal(plain["img"][:, sky_px], img[:, sky_px]) and 100.0 < lum(plain["img"]).max() < 106.0
-    assert out["gate"][sky_px].max() == 0.0
+    assert out["pull_gate"][sky_px].max() == 0.0
 
 
 # ------------------------------------------------------------------------------------------------ round 4: grain, soft stars, bright skies
@@ -402,7 +408,8 @@ def test_a_non_star_shape_inside_a_star_field_is_never_touched(model):
 
 def soft_star(model, sky, zone=(14, 14)):
     """An 1800-nit core with a 50 % cross, 20 % diagonals and a 5 % outer cross (a_eff 100 px2 on black), in a 10 x 10
-    field of 100-nit stars. Returns the image and the four pixel groups from the core outward."""
+    field of 100-nit stars. Returns the image and the four pixel groups from the core outward. (The cross sits exactly ON the
+    probe's half level on black — runs of 15 px, area 177 px2 — and just below it on any lit sky: runs of 5 px, the 100 px2.)"""
     img = np.full((3, model.h, model.w), float(sky))
     for r in range(10, 20):
         for c in range(10, 20):
@@ -421,7 +428,7 @@ def test_a_soft_star_comes_down_as_a_whole(model, sky):
     bright ring around a dark core in EVERY normal setting. The gate max(is_speck, smoothstep(1, 2, target / background))
     pulls the whole profile while the target is well above the background."""
     img, groups = soft_star(model, sky)
-    for sp in (SP(), SP(area_lo=100.0, area_hi=400.0)):      # w = 0.5 / fully star-like
+    for sp in (SP(), SP(area_lo=200.0, area_hi=400.0)):      # w = 0.5 / fully star-like
         out = balance_image(model, img, sp)
         hi = [max(out["img"][0, y, x] for y, x in g) for g in groups]
         lo = [min(out["img"][0, y, x] for y, x in g) for g in groups]
@@ -429,10 +436,14 @@ def test_a_soft_star_comes_down_as_a_whole(model, sky):
         # tapered window makes vary by ~5e-5 across the star; rounds 3-5 had a flat target inside the field)
         assert all(lo[i] >= hi[i + 1] * (1 - 1e-3) for i in range(3)), (sky, hi, lo)
         assert lo[3] >= sky and lum(out["img"]).min() >= sky * (1 - 1e-12)             # nothing below the sky
-        assert hi[0] < 0.5 * 1800.0                                                     # ... and the core did come down
+        if sky == 0.0 and sp.area_hi == 160.0:                                          # v2: 177 px2 across is no star ...
+            assert out["area"][14, 14] == pytest.approx(0.78539816 * 15.0 ** 2) and out["gate"][14, 14] == 0.0
+            assert hi[0] == 1800.0
+        else:
+            assert hi[0] < 0.5 * 1800.0                                                 # ... else the core does come down
         sky_px = lum(img) == sky
         assert np.array_equal(out["img"][:, sky_px], img[:, sky_px])
-    full = balance_image(model, img, SP(area_lo=100.0, area_hi=400.0))
+    full = balance_image(model, img, SP(area_lo=200.0, area_hi=400.0))
     y, x = groups[0][0]
     assert full["w"][14, 14] == pytest.approx(1.0) and 100.0 < full["img"][0, y, x] < 125.0
     assert full["img"][0, y + 1, x + 1] == pytest.approx(full["img"][0, y, x], rel=0.02)   # the 20 % ring lands with the core
@@ -853,3 +864,171 @@ def test_christmas_lights_with_the_round_6_combination_keep_hue_and_order(model)
     assert res["drive_spread_on"] < res["drive_spread_off"]
     old = predict(model, img, SP())                                                       # the old maths on the same frame
     assert old["veil_on"] < 0.8 * old["veil_off"] and levels(old["balanced"]["img"], stars).max() < 1000.0
+
+
+# ------------------------------------------------------------------------------------------------ v2: "Light & Elastic" step 2
+@pytest.fixture(scope="module")
+def fine():
+    """9 x 9 of the PA32UCXR's 80 x 45 px zones at FULL resolution (scale 1): the statistic's limits are single pixels."""
+    return FaldModel(FaldParams(width=9 * 80, height=9 * 45, cols=9, rows=9, scale=1, est_kind="exp", est_scale_mm=13.75,
+                                est_phase_px=-20.6, tmin=1.5e-3))
+
+
+def sky_zone(fine, sky, star=0.0, dead=False, grain=0.0):
+    """``sky`` nits everywhere (with ``grain`` = relative std of the noise); in the middle zone a 2 x 2 px star and one dead pixel."""
+    g = np.full((fine.h, fine.w), float(sky))
+    if grain:
+        g = np.maximum(g * (1.0 + grain * np.random.default_rng(1).standard_normal(g.shape)), 0.0)
+    y, x = 4 * 45, 4 * 80
+    if star:
+        g[y + 20:y + 22, x + 40:x + 42] = star
+    if dead:
+        g[y + 5, x + 5] = 0.0
+    return np.repeat(g[None], 3, axis=0)
+
+
+def test_one_dead_pixel_does_not_hide_a_star_on_a_lit_sky(fine):
+    """v1's background was the darkest pixel: one dead pixel made the whole 5-nit sky count as lit area (184 px², no star)."""
+    z = {d: zone_plan(fine, sky_zone(fine, 5.0, star=100.0, dead=d), StarfieldParams()) for d in (False, True)}
+    assert z[False]["a_eff"][4, 4] == pytest.approx(4.0) and z[False]["b"][4, 4] == 5.0
+    assert z[True]["b"][4, 4] == pytest.approx(0.75 * (5.0 - 0.2), rel=0.01)                  # 0.75 (gm - 4 eps)
+    assert z[True]["a_eff"][4, 4] == pytest.approx(56.0, abs=1.0)
+    assert z[True]["gate"][4, 4] == 1.0 and z[True]["sparse"][4, 4] > 0.94
+    far = zone_plan(fine, sky_zone(fine, 20.0, star=1000.0, dead=True), StarfieldParams())    # 76 px² in v1
+    assert far["a_eff"][4, 4] == pytest.approx(23.0, abs=1.0) and far["sparse"][4, 4] == 1.0
+    # the dead pixel alone, and grain alone, are no star
+    assert zone_plan(fine, sky_zone(fine, 5.0, dead=True), StarfieldParams())["gate"].max() == 0.0
+    grain = zone_plan(fine, sky_zone(fine, 5.0, grain=0.10), StarfieldParams())
+    assert grain["a_eff"].min() > 1000.0 and grain["gate"].max() == 0.0
+
+
+def test_the_background_of_a_black_zone_stays_black(fine):
+    """The geometric mean of max(s, 0.05) is lifted by lit pixels on black, but by less than the 4 eps taken off: a star, and a
+    tenth of the zone lit at 100 nits, leave b at the zone's darkest pixel."""
+    for size in (2, 19):                                                                      # 4 px² ... 10 % of the zone
+        g = np.zeros((3, fine.h, fine.w))
+        g[:, 4 * 45 + 10:4 * 45 + 10 + size, 4 * 80 + 10:4 * 80 + 10 + size] = 100.0
+        assert zone_plan(fine, g, StarfieldParams())["b"].max() == 0.0
+
+
+def test_a_star_growing_out_of_the_size_range_lets_go_without_a_jump(fine):
+    """A 12-px-high star near a zone border grows by 1 px² a step through area_hi (160) and on: v1 dropped the zone's flag at
+    160 px² while its border pixels still carried the neighbours' weight (a x1.3 step here, x1.77 in the spec's scene)."""
+    rng = np.random.default_rng(7)
+    base = np.zeros((fine.h, fine.w))
+    for r in range(9):
+        for c in range(9):
+            if r == 4 and 3 <= c <= 5:
+                continue
+            y, x = r * 45 + rng.integers(4, 39), c * 80 + rng.integers(4, 74)
+            base[y:y + 2, x:x + 2] = np.exp(rng.uniform(np.log(80.0), np.log(400.0)))
+    y, x = 4 * 45 + 12, 4 * 80 + 65
+    for nits in (400.0, 1000.0):
+        level, gate = [], []
+        for a in range(126, 180):
+            g = base.copy()
+            w, frac = divmod(a, 12)
+            g[y:y + 12, x:x + w] = nits
+            if frac:
+                g[y:y + 12, x + w] = nits * frac / 12.0
+            out = balance_image(fine, np.repeat(g[None], 3, axis=0), StarfieldParams())
+            level.append(out["img"][0, y + 5, x + 9]); gate.append(out["gate"][4, 4])
+        level = np.array(level)
+        assert level[0] < 0.85 * nits and level[-1] == nits                                   # from pulled to untouched ...
+        assert np.maximum(level[1:] / level[:-1], level[:-1] / level[1:]).max() < 1.06        # ... in small steps, never down
+        assert np.all(np.diff(level) >= -1e-9 * nits) and gate[0] == 1.0 and gate[-1] == 0.0
+        assert any(0.0 < v < 1.0 for v in gate)
+
+
+def test_the_gate_blends_the_zone_fields(fine):
+    """w0_field = lerp(carry, w0, G), exact at G = 1; spk = G > 0; G = clamp(10 sparse)."""
+    img = sky_zone(fine, 0.0, star=0.0)
+    img[:, 4 * 45 + 12:4 * 45 + 24, 4 * 80 + 30:4 * 80 + 43] = 300.0                          # 156 px²: just inside the range
+    img[:, 4 * 45 + 20:4 * 45 + 22, 5 * 80 + 30:5 * 80 + 32] = 200.0                          # a star next to it
+    out = balance_image(fine, img, StarfieldParams())
+    g, w0 = out["gate"], out["w0"]
+    assert np.array_equal(g, np.clip(10.0 * out["sparse"], 0.0, 1.0)) and np.array_equal(out["spk"], g > 0.0)
+    assert 0.0 < g[4, 4] < 1.0 and g[4, 5] == 1.0
+    assert out["w_field"][4, 5] == w0[4, 5]
+    carry = (w0[4, 4] + w0[4, 5]) / (g[4, 4] + g[4, 5])
+    assert out["near"][4, 4] > 0.3 or out["solid"][4, 4] < 0.15                                # (the carry's own protection term)
+    ss = np.clip((out["solid"][4, 4] - 0.15) / 0.15, 0.0, 1.0); ss = ss * ss * (3.0 - 2.0 * ss)
+    assert out["w_field"][4, 4] == pytest.approx(carry * (1.0 - ss) * (1.0 - g[4, 4]) + w0[4, 4] * g[4, 4], rel=1e-12)
+    assert np.array_equal(out["gate_pixel"][4 * 45:5 * 45, 4 * 80:5 * 80], np.full((45, 80), g[4, 4]))
+
+
+# ------------------------------------------------------------------------------------------------ STAR TUNING: AUTO
+V1 = StarfieldAutoResolved(area_lo=40.0, area_hi=160.0, reach=2, even_reach=8, keep_nits=100.0, span=12)
+PA32 = dict(cols=48, rows=48, lat_w=3840, lat_h=2160, area0=1150.0, tmin=1.02e-3, white=1842.0, half_ring_val=2)
+
+
+@pytest.mark.parametrize("name, facts, want", [
+    ("PA32UCXR, HDR", PA32, V1),
+    ("PA32UCXR, SDR", dict(PA32, area0=433.0, tmin=1.3e-3, white=121.9), V1),
+    ("16 x 9 IPS TV", dict(cols=16, rows=9, lat_w=3840, lat_h=2160, area0=18000.0, tmin=2e-3, white=1000.0, half_ring_val=2),
+     StarfieldAutoResolved(160.0, 640.0, 2, 2, 100.0, 25)),
+    ("32 x 18 VA TV", dict(cols=32, rows=18, lat_w=3840, lat_h=2160, area0=4500.0, tmin=2.5e-4, white=1400.0, half_ring_val=2),
+     StarfieldAutoResolved(80.0, 320.0, 2, 4, 1150.0, 17)),
+    ("96 x 54, dense", dict(cols=96, rows=54, lat_w=3840, lat_h=2160, area0=300.0, tmin=1e-3, white=1600.0, half_ring_val=2),
+     StarfieldAutoResolved(27.0, 107.0, 2, 12, 115.0, 10)),
+    ("no leakage: the cap", dict(PA32, tmin=0.0), StarfieldAutoResolved(40.0, 160.0, 2, 8, 1510.0, 12)),       # 0.82 white
+    ("hardly any leakage", dict(PA32, tmin=1e-9), StarfieldAutoResolved(40.0, 160.0, 2, 8, 1510.0, 12)),
+    ("a white below 122 nits", dict(PA32, white=100.0), StarfieldAutoResolved(40.0, 160.0, 2, 8, 80.0, 12)),   # the cap wins
+    ("a one-zone spread", dict(PA32, half_ring_val=0), StarfieldAutoResolved(40.0, 160.0, 1, 8, 100.0, 12)),
+    ("a wide spread", dict(PA32, half_ring_val=9), StarfieldAutoResolved(40.0, 160.0, 4, 8, 100.0, 12)),
+    ("the floors", dict(PA32, cols=512, rows=512, area0=10.0), StarfieldAutoResolved(8.0, 12.0, 2, 12, 100.0, 4)),
+])
+def test_auto_resolves_the_panels_own_numbers(name, facts, want):
+    assert resolve_auto(**facts) == want, name
+    assert star_span(want.area_hi) == want.span
+
+
+@pytest.mark.parametrize("bad", [{"cols": 0}, {"rows": 0}, {"lat_w": 0}, {"lat_h": 0}, {"white": 0.0}, {"white": -5.0},
+                                 {"white": float("nan")}, {"area0": 0.0}, {"area0": float("nan")}])
+def test_auto_without_usable_facts_is_the_v1_numbers(bad):
+    # (an otherwise different panel: the v1 numbers are the fallback, not the result)
+    facts = dict(cols=16, rows=9, lat_w=3840, lat_h=2160, area0=18000.0, tmin=2.5e-4, white=1000.0, half_ring_val=4)
+    assert resolve_auto(**facts) != V1 and resolve_auto(**{**facts, **bad}) == V1 == StarfieldAutoResolved()
+    assert resolve_auto_for_panel(None) == resolve_auto_for_panel({}) == V1
+
+
+def test_star_span_is_the_side_of_area_hi():
+    for area, span in ((160.0, 12), (0.0, 4), (-5.0, 4), (24.9, 4), (25.0, 5), (143.9, 11), (144.0, 12), (1024.0, 31),
+                       (1e6, 31), (float("inf"), 31), (float("nan"), 4)):
+        assert star_span(area) == span, area
+
+
+def test_half_ring_is_the_first_ring_with_48_percent_of_the_light():
+    k = np.zeros((2, 2, 5, 9), dtype=np.float32)                                               # rT 2, cT 4
+    k[..., 2, 4] = 47.0                                                                        # ring 0: 47 %
+    k[..., 1, 4] = 1.0                                                                         # ring 1: 48 %
+    k[..., 2, 0] = 52.0                                                                        # ring 4 (columns)
+    assert half_ring(k) == 1
+    k[..., 2, 4], k[..., 2, 0] = 48.0, 51.0
+    assert half_ring(k) == 0
+    k[..., 2, 4] = 10.0
+    assert half_ring(k) == 4
+    assert half_ring(k[0]) == half_ring(k[0, 0]) == 4
+    assert half_ring(np.zeros((2, 2, 5, 9))) == half_ring(None) == half_ring(np.zeros((0, 5, 5))) == 2
+    assert half_ring(np.ones((1, 1, 257, 257))) == 2                                           # rings beyond the C++ table's 128
+
+
+def test_auto_from_a_model_equals_auto_from_its_panel_file(model, tmp_path):
+    from dlc.fald.export import export_panel_params
+    from dlc.fald.panelfile import read_panel_file
+    m = FaldModel(FaldParams(core_mm=9.0, tail_mm=40.0, tail_frac=0.5, tmin=1.02e-3))
+    path = tmp_path / "panel.bin"
+    export_panel_params(m, path)
+    o = read_panel_file(path)
+    assert half_ring(o["kTrue"]) == half_ring_from_model(m) >= 1
+    assert resolve_auto_for_panel(o) == resolve_auto_for_model(m)
+    got = resolve_auto_for_model(m).apply(StarfieldParams(even=0.3))
+    assert got.even == 0.3 and got.area_hi == resolve_auto_for_model(m).area_hi
+
+
+def test_v1_defaults_are_recognised():
+    sp = StarfieldParams()
+    five = dict(keep_nits=sp.keep_nits, even_reach=sp.even_reach, area_lo=sp.area_lo, area_hi=sp.area_hi, reach=sp.reach)
+    assert is_v1_defaults(**five) and is_v1_defaults(**{**five, "keep_nits": 100.0005})
+    for k, v in (("keep_nits", 101.0), ("even_reach", 7), ("area_lo", 41.0), ("area_hi", 161.0), ("reach", 1)):
+        assert not is_v1_defaults(**{**five, k: v}), k

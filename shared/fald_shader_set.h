@@ -22,6 +22,10 @@ enum FaldShaderId : unsigned int {
     FALD_SH_STAR_STAT, FALD_SH_STAR_STAT_COMBINE, FALD_SH_STAR_WEIGHT, FALD_SH_STAR_PLAN,
     FALD_SH_PANEL_CLOCK, FALD_SH_PANEL_CLOCK_WATCH,                // pass 1c and its watch (1c-0: the clock at rest)
     FALD_SH_CORE_Z1, FALD_SH_CORE_Z2, FALD_SH_CORE_C1, FALD_SH_CORE_CX, FALD_SH_CORE_CY,   // shared/fald_core2.cpp, in its order
+    // the fused star graph (fald_shader.h g_faldStarFuseSource, g_faldStarListSource), optional for both hosts: without any of
+    // them the starfield runs S0 + round 0's whole sweep (starFuse 0). S0F: lattices of one slice per zone take STAR_FUSE, of
+    // more STAR_FUSE_SLICE then STAR_FUSE_COMBINE. (Appended: the core's ids are the range CORE_Z1 .. CORE_CY, not "to COUNT".)
+    FALD_SH_STAR_FUSE, FALD_SH_STAR_FUSE_SLICE, FALD_SH_STAR_FUSE_COMBINE, FALD_SH_STAR_LIST,
     FALD_SH_COUNT
 };
 
@@ -38,7 +42,8 @@ inline const char* FaldShaderName(unsigned int id) {
         "FaldStatCS", "FaldStatCombineCS", "FaldConvCS1", "FaldConvCS2", "FaldConvCS4", "FaldConvCS8",
         "FaldGainCS", "FaldBlurCS", "FaldGainBlurCS", "FaldDecideCS", "FaldPS", "FaldVS",
         "FaldStarStatCS", "FaldStarStatCombineCS", "FaldStarWeightCS", "FaldStarPlanCS", "FaldPanelClockCS",
-        "FaldPanelClockWatchCS", "FaldCore2Z1", "FaldCore2Z2", "FaldCore5C1", "FaldCore5CapX", "FaldCore5CapY" };
+        "FaldPanelClockWatchCS", "FaldCore2Z1", "FaldCore2Z2", "FaldCore5C1", "FaldCore5CapX", "FaldCore5CapY",
+        "FaldStarFuseCS", "FaldStarFuseSliceCS", "FaldStarFuseCombineCS", "FaldStarListCS" };
     return id < FALD_SH_COUNT ? names[id] : "?";
 }
 inline const char* FaldShaderTarget(unsigned int id) {
@@ -67,6 +72,10 @@ inline std::string FaldShaderSource(unsigned int id) {
     case FALD_SH_PANEL_CLOCK_WATCH: return common + g_faldPanelClockWatchSource;
     case FALD_SH_CORE_Z1: case FALD_SH_CORE_Z2: case FALD_SH_CORE_C1: case FALD_SH_CORE_CX: case FALD_SH_CORE_CY:
         return FaldCore2ShaderSource(id - FALD_SH_CORE_Z1, g_faldCommonSource);
+    case FALD_SH_STAR_FUSE: return common + g_faldStarFuseSource;
+    case FALD_SH_STAR_FUSE_SLICE: return std::string(g_faldStarFuseSliceDefine) + common + g_faldStarFuseSource;
+    case FALD_SH_STAR_FUSE_COMBINE: return std::string(g_faldStarFuseCombineDefine) + common + g_faldStarFuseSource;
+    case FALD_SH_STAR_LIST: return common + g_faldStarListSource;
     default: return std::string();
     }
 }

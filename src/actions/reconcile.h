@@ -37,6 +37,9 @@ struct HookStaging {
     bool restartInjects = false;               // LiveLayersNeeded(): a restart starts again and injects `desired`
                                                // (otherwise it only ejects the hook and stays stopped)
     std::vector<DisplayPosition> identified;   // live displays whose settings carry a display identity
+    bool hookLacksCompositionPatches = false;  // the resident hook reported that it attached WITHOUT its composition
+                                               // patches (it had nothing to draw then: per-surface SDR gamma only),
+                                               // and a display has something for it to draw now
 };
 
 // Pure (tested): hook mode, running — would a re-inject change what the hook applies to a live display?
@@ -48,7 +51,12 @@ struct HookStaging {
 //     late, or the attachment change moved it;
 //   - a restart injects, no hook is resident because none had work when it was last due (the running start
 //     staged nothing, or the watchdog found the hook gone while the TV — the only display with hook work —
-//     was off), and now some display has hook work: tone mapping too, it needs the hook resident.
+//     was off), and now some display has hook work: tone mapping too, it needs the hook resident;
+//   - a restart injects, and the resident hook attached without its composition patches while a display now has
+//     something for it to draw (hookLacksCompositionPatches): a hook injected for per-surface SDR gamma alone leaves
+//     DirectFlip / Independent Flip / overlay planes alone, so whatever it drew later (tone mapping switched on, a
+//     standing MHC stage — work that stages no file) would be missing from every full-monitor window. The new
+//     injection sees the work at its attach and installs them. Whatever its staging set says, known or not.
 // Not stale:
 //   - tone mapping on a display the hook was not injected with: a resident hook tone maps every display;
 //   - a display that only lost live-switch work (tone mapping off, the FALD layer off);

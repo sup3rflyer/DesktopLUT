@@ -1,6 +1,6 @@
 // The hook layer's per-pass probe for the tests (dwm_hook/hook_fald.h FaldHookPassHook): which of the layer's GPU
-// commands a present ISSUED, which of them RAN (an indirect one runs only when the decide pass wrote non-zero arguments:
-// read back from the layer's arguments buffer after the present), and — optionally — the GPU time of each, from a
+// commands a present ISSUED, which of them RAN (an indirect one runs only when the GPU wrote non-zero arguments — the
+// decide pass, a pass that re-orders, S3's star list: read back from the layer's arguments buffers after the present), and — optionally — the GPU time of each, from a
 // timestamp query before and after it. Used by tests/test_perf.cpp (the per-pass cost table) and tests/test_fald_hook.cpp
 // (the "did not run" pins: a pass counter, never a timing).
 #pragma once
@@ -68,7 +68,8 @@ struct FaldPassProbe : FaldHookPassHook {
         open = false;
         if (timing && dj) ic->End(dj);
     }
-    void EndPresent(ID3D11Buffer* args, ID3D11Buffer* lateArgs, bool partial) { Close(); Resolve(args, lateArgs, partial); }
+    void EndPresent(ID3D11Buffer* args, ID3D11Buffer* lateArgs) { Close(); Resolve(args, lateArgs); }
+    // (the staging copy takes the buffer's own size: FALD_ARGS_BYTES grows with the slots)
     std::vector<uint32_t> ReadArgs(ID3D11Buffer* args) {
         std::vector<uint32_t> a;
         if (!args) return a;
@@ -89,14 +90,20 @@ struct FaldPassProbe : FaldHookPassHook {
         return a;
     }
     // After the present: `args` / `lateArgs` = the layer's two arguments buffers (FaldTestArgs / FaldTestLateArgs; the
-    // slots shared/fald_change.h FaldArgsLate names are read from the second), `partial` = the run took the change-driven
-    // path (an indirect pass of a full run does not exist: every issued pass ran). Flushes and waits.
-    void Resolve(ID3D11Buffer* args, ID3D11Buffer* lateArgs, bool partial) {
+    // slots shared/fald_change.h FaldArgsLate names are read from the second). A pass names its slot exactly when it is
+    // issued indirectly, and then its arguments say whether it ran, WHATEVER path the run took: a full run of the fused star
+    // graph dispatches round 0's star list (FALD_ARGS_STAT0_STAR, late) by S3's count, and that count may be zero. A pass
+    // without a slot was issued directly: it ran. Reads the buffers only when a pass needs them. Flushes and waits.
+    void Resolve(ID3D11Buffer* args, ID3D11Buffer* lateArgs) {
         std::vector<uint32_t> first, late;
-        if (partial) { first = ReadArgs(args); late = ReadArgs(lateArgs); }
+        bool needFirst = false, needLate = false;
+        for (unsigned int p = 0; p < FALD_HP_COUNT; p++)
+            if (issued[p] && slot[p] >= 0) (FaldArgsLate((unsigned int)slot[p]) ? needLate : needFirst) = true;
+        if (needFirst) first = ReadArgs(args);
+        if (needLate) late = ReadArgs(lateArgs);
         for (unsigned int p = 0; p < FALD_HP_COUNT; p++) {
             ran[p] = issued[p];
-            if (issued[p] && slot[p] >= 0 && partial) {
+            if (issued[p] && slot[p] >= 0) {
                 const std::vector<uint32_t>& a = FaldArgsLate((unsigned int)slot[p]) ? late : first;
                 const size_t w = (size_t)slot[p] / 4u;
                 if (w + 2 < a.size())

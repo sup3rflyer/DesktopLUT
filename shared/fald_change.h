@@ -6,7 +6,8 @@
 //
 // Why it is exact. A zone's statistic (drive, non-black flag; starfield S0's stat / bg) is a pure function of its own
 // pixels [and the starfield plan]; a zone no rect touched has the same pixels as at the last run, so its statistic is
-// unchanged by definition and need not be recomputed. The touched zones are recomputed by the SAME shader, group size and
+// unchanged by definition and need not be recomputed. (Starfield S0 also reads up to 2 x span px BEYOND its zone — the probe,
+// fald_shader.h — so with the starfield on the rects are grown by that much first: FaldTouchedZones' inflatePx.) The touched zones are recomputed by the SAME shader, group size and
 // thread-to-pixel mapping as a full sweep (the zone's identity comes from a list instead of the group id), so their values
 // are the full sweep's bit for bit; a changed value sets a flag the decide pass reads. No drive / flag changed -> the
 // convolution, the gain and the round-1 statistic would reproduce the previous run's textures exactly (they are pure
@@ -28,10 +29,14 @@ struct FaldChangeRect { int left, top, right, bottom; };   // half-open, frame p
 // Allocation: none for a lattice of up to FALD_TOUCHED_STACK_ZONES zones (the marks live on the stack) beyond `out`'s own
 // growth (clear() keeps its capacity: reserve it once at build); a larger lattice marks in `scratch` when given (assign
 // keeps its capacity), else in a vector of its own. The result does not depend on which.
+// inflatePx grows every non-empty rect by that many px on each side BEFORE the clip to the lattice: the zones whose statistic
+// reads a changed pixel although it lies outside them. 2 * FaldStarSpan(areaHi) (fald_starfield.h) while the starfield runs,
+// 0 otherwise. More zones than needed is always exact, fewer never: the zones' values are recomputed, not guessed. (The
+// pixel pass keeps the present's own rects.)
 #define FALD_TOUCHED_STACK_ZONES 8192u
 bool FaldTouchedZones(const FaldChangeRect* rects, int numRects, unsigned int originX, unsigned int originY, unsigned int latW,
                       unsigned int latH, unsigned int cols, unsigned int rows, unsigned int maxZones, std::vector<uint32_t>& out,
-                      std::vector<uint8_t>* scratch = nullptr);
+                      std::vector<uint8_t>* scratch = nullptr, unsigned int inflatePx = 0u);
 
 // The partial path's preconditions besides the rects, as the host knows them before the run.
 struct FaldChangeInputs {
@@ -75,14 +80,20 @@ enum FaldArgsSlot : unsigned int {
     // the complements, so a partial present never does a thing twice: the pixel pass over the RECTS (the hook's draws: 1
     // instance exactly when the whole-frame draw of FALD_ARGS_PIXEL has 0), and S0 over the TOUCHED zones when the frame may
     // have changed everywhere (nothing when the whole-lattice sweep of FALD_ARGS_STAR_S0_FULL runs)
-    FALD_ARGS_PIXEL_RECTS = 320, FALD_ARGS_STAR_S0_PART = 336, FALD_ARGS_STAR_S0_PART_COMBINE = 352
+    FALD_ARGS_PIXEL_RECTS = 320, FALD_ARGS_STAR_S0_PART = 336, FALD_ARGS_STAR_S0_PART_COMBINE = 352,
+    // the fused star graph (fald_shader.h g_faldStarFuseSource / g_faldStarListSource; CB word starFuse != 0): round 0's
+    // BALANCED sweep over the star list alone, (listed zones, 1, slices) and its combine (listed zones, 1, 1) — LATE slots,
+    // on the full path too: S2 (full) or the decide pass after S0F (partial) resets them to zero groups, S3 appends — and
+    // S3 itself (the first buffer: the lattice's groups or nothing; the full path dispatches it directly)
+    FALD_ARGS_STAT0_STAR = 368, FALD_ARGS_STAT0_STAR_COMBINE = 384, FALD_ARGS_STAR_S3 = 400
 };
-constexpr unsigned int FALD_ARGS_BYTES = 368;
-// The slots that live in the LATE arguments buffer (below, "THE LATE ARGUMENTS"): the two statistic sweeps', the pixel
-// pass's. The hosts dispatch / draw these from that buffer and everything else from the first.
+constexpr unsigned int FALD_ARGS_BYTES = 416;
+// The slots that live in the LATE arguments buffer (below, "THE LATE ARGUMENTS"): the two statistic sweeps' (round 0's
+// star-list sweep included), the pixel pass's. The hosts dispatch / draw these from that buffer and everything else from
+// the first.
 inline bool FaldArgsLate(unsigned int slot) {
     return (slot >= FALD_ARGS_STAT0_FULL && slot <= FALD_ARGS_STAT0_PART_COMBINE) || (slot >= FALD_ARGS_STAT1_FULL && slot <= FALD_ARGS_STAT1_PART_COMBINE) ||
-           slot == FALD_ARGS_PIXEL || slot == FALD_ARGS_PIXEL_RECTS;
+           slot == FALD_ARGS_STAT0_STAR || slot == FALD_ARGS_STAT0_STAR_COMBINE || slot == FALD_ARGS_PIXEL || slot == FALD_ARGS_PIXEL_RECTS;
 }
 // The change flags (u5, FALD_CHANGE_FLAGS uints, zeroed at build and by the last decide of a run): [0] / [1] = a drive, a
 // zone flag or an LED-lag map of that round moved, [2] = the starfield's S0 moved, [3] = THE FRAME CHANGED EVERYWHERE —
@@ -91,6 +102,11 @@ inline bool FaldArgsLate(unsigned int slot) {
 // taken as unchanged: a decide pass before any sweep (RunDecide 3) then orders S0 and round 0's sweep in full, and
 // every later decide treats it as "moved". The hosts copy the caller's 4-byte flag into [3] (a GPU copy, no readback).
 constexpr unsigned int FALD_CHANGE_FLAGS = 4;
+// With the fused star graph the buffer is FALD_CHANGE_FLAGS + zones uints: [4 + z] = zone z's STAMP, (starRunSeq << 3) | bits,
+// written on the partial path only. Bits: 1u = the zone was swept and is a star zone (its gate G > 0), its round-0 values are
+// PENDING (S0F left the previous run's standing; S3 lists it for the balanced sweep); 2u = its plan2.xyz moved (S1); 4u = its plan moved
+// (S2). A stamp of another run counts as none, so nothing has to clear them: the host gives every run its own starRunSeq
+// (CB word 86, + 1 per run; the shaders compare its low 29 bits — a stamp exactly 2^29 runs old only costs extra work).
 // [0]'s bits: 1u = a drive / zone flag / LED-lag map of round 0 moved; the always-on core's (shared/fald_core2.h), each set
 // by the pass that can see it and each ordering only what reads the value that moved:
 //   2u  a zone's CORE STATISTICS (P, M, lnG) moved (the statistic sweep)        -> the core's zone passes Z1 / Z2
@@ -100,8 +116,11 @@ constexpr unsigned int FALD_CHANGE_FLAGS = 4;
 // -> the round-1 sweep in full; round 1's moved -> the pixel pass over the whole frame (no flag needed: see below).
 // [2], the starfield's: 1u = a zone's S0 statistic moved (the S0 sweep) -> the plan passes S1 / S2; 2u = the PLAN the
 // pixels read (S1's plan2, S2's plan) moved (they compare) -> round 0's sweep in full and everything after it. S0's
-// statistic holds a zone's darkest pixel, its lit sum and the brightest pixel's position: it moves with almost any
-// change, the plan of a lit desktop does not.
+// statistic holds a zone's blended background, its lit sum and the brightest pixel's position: it moves with almost any
+// change, the plan of a lit desktop does not. With the fused star graph S1 / S2 only stamp the zones ([4 + z] above) and S3
+// sets 2u, for a plan that moved WHERE IT MATTERS: next to a zone Balance acts in, now or at the previous run (anywhere else
+// Balance was and is the identity); 4u = a zone is pending (S0F) -> S3 (a pending zone needs its balanced sweep even when
+// its S0 statistic did not move). The decide passes after S3 read 2u alone.
 // The zone statistics move with almost any pixel (a mean and a geometric mean), alpha_z and the caps only when what they
 // are made of really changes the correction: a caret in a lit document moves M and lnG and nothing the pixels read.
 // THE LATE ARGUMENTS. The decide pass orders the two statistic sweeps and the pixel pass from the flags it can see; a
@@ -115,8 +134,15 @@ constexpr unsigned int FALD_CHANGE_NODE_MOVED = 4u;
 constexpr unsigned int FALD_CHANGE_ALPHA_MOVED = 8u;
 constexpr unsigned int FALD_CHANGE_STAR_STAT_MOVED = 1u;   // of [2]
 constexpr unsigned int FALD_CHANGE_STAR_PLAN_MOVED = 2u;   // of [2]
+constexpr unsigned int FALD_CHANGE_STAR_PENDING = 4u;      // of [2], the fused star graph only
 constexpr unsigned int FALD_CHANGE_FLAG_FRAME_BYTES = 12;   // byte offset of [3]
-// CB word 79 (fald_shader.h runMode): the path, the conv pass's sub-offsets per thread, the list's length.
+// CB word 79 (fald_shader.h runMode): the path, the conv pass's sub-offsets per thread, the list's length. Bits 0-7, which
+// the hosts replace per dispatch: 0 = the whole lattice, 1 = a zone list (t38) + compare, 2 = the whole lattice + compare,
+// 3 = a zone list WITHOUT compare (the star-list sweep of a full run: nothing would clear the flags a compare raised).
 inline uint32_t FaldRunModeWord(bool partial, unsigned int convSo, unsigned int listLen) {
     return (partial ? 1u : 0u) | ((convSo & 0xFFu) << 8) | ((listLen > 0xFFFFu ? 0xFFFFu : listLen) << 16);
 }
+
+// Test seam (both hosts; tests only, like g_faldPartialOverride): -1 = fuse whenever the shaders and buffers are ready
+// and zones <= FALD_STAR_FUSE_ZONES_MAX; 0 = unfused fallback (starFuse = 0, the bit-exactness reference); 1 = fused.
+extern int g_faldStarFuseOverride;

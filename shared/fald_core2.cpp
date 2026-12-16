@@ -262,11 +262,19 @@ bool FaldCore2CreateShader(ID3D11Device* dev, unsigned int k, const void* byteco
 
 void FaldCore2ReleaseShaders() { for (auto& c : g_cs) SafeRel(c); }
 
-// The layer's precompiled shaders (shared/fald_shader_set.h): this translation unit holds the generated header.
-static_assert(sizeof(g_faldBytecode) / sizeof(g_faldBytecode[0]) == FALD_SH_COUNT, "shared/fald_bytecode.h: regenerate (the shader list changed)");
+// The layer's precompiled shaders (shared/fald_shader_set.h): this translation unit holds the generated header. The shipped
+// binaries (the app and the hook DLL: _WINDOWS) never build with a table that misses a shader. The test exe (_CONSOLE) is
+// what regenerates the header, so after shaders were appended to the list it must still build with the older, shorter one:
+// the missing ids then have no blob, and "FALD: the shipped shader bytecode*" fails until the header is regenerated.
+static const unsigned int FALD_BYTECODE_COUNT = (unsigned int)(sizeof(g_faldBytecode) / sizeof(g_faldBytecode[0]));
+#ifdef _WINDOWS
+static_assert(FALD_BYTECODE_COUNT == FALD_SH_COUNT, "shared/fald_bytecode.h: regenerate with the test exe (the shader list changed)");
+#else
+static_assert(FALD_BYTECODE_COUNT <= FALD_SH_COUNT, "shared/fald_bytecode.h: regenerate (the shader list shrank)");
+#endif
 FaldShaderBlobRef FaldShaderBytecode(unsigned int id) {
     FaldShaderBlobRef r = { nullptr, 0u };
-    if (id < FALD_SH_COUNT) { r.data = g_faldBytecode[id].data; r.size = g_faldBytecode[id].size; }
+    if (id < FALD_BYTECODE_COUNT) { r.data = g_faldBytecode[id].data; r.size = g_faldBytecode[id].size; }
     return r;
 }
 const char* FaldBytecodeCompiler() { return FALD_BYTECODE_COMPILER; }
@@ -289,8 +297,10 @@ struct FaldCore2 {
     Tex alphaZ;                              // alpha_z alone (R32F): Z2 writes it beside zone.x and, on the partial path, compares
     Tex nodePeak, fa, fb, nodeD[2];          // the fine grid: node peaks (uint), ping / pong, the cap A per round
     ID3D11Buffer* nodePartBuf = nullptr; ID3D11UnorderedAccessView* nodePartUAV = nullptr;   // slices > 1: the sweeps' node partials
+    ID3D11ShaderResourceView* nodePartSRV = nullptr;                                         // ... as the fused star combine reads them (t22)
     ID3D11Buffer* cb = nullptr;
     uint32_t flags = 0;
+    bool cbUploaded = false;
     unsigned long long bytes = 0;
 };
 
@@ -314,8 +324,8 @@ void FaldCore2Release(FaldCore2* c) {
     if (!c) return;
     RelTex(c->stat); RelTex(c->zone); RelTex(c->alphaState); RelTex(c->lz); RelTex(c->alphaZ);
     RelTex(c->nodePeak); RelTex(c->fa); RelTex(c->fb); RelTex(c->nodeD[0]); RelTex(c->nodeD[1]);
-    SafeRel(c->nodePartUAV); SafeRel(c->nodePartBuf); SafeRel(c->cb);
-    c->cols = c->rows = c->sub = c->slices = 0; c->bytes = 0;
+    SafeRel(c->nodePartSRV); SafeRel(c->nodePartUAV); SafeRel(c->nodePartBuf); SafeRel(c->cb);
+    c->cols = c->rows = c->sub = c->slices = 0; c->bytes = 0; c->cbUploaded = false;
 }
 
 void FaldCore2Destroy(FaldCore2* c) { FaldCore2Release(c); delete c; }
@@ -344,12 +354,18 @@ bool FaldCore2Ensure(FaldCore2* c, ID3D11Device* dev, unsigned int cols, unsigne
             const unsigned int n = (unsigned int)n64;
             D3D11_BUFFER_DESC bd = {};
             bd.ByteWidth = n * 4u; bd.Usage = D3D11_USAGE_DEFAULT;
-            bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS; bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED; bd.StructureByteStride = 4;
+            bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+            bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED; bd.StructureByteStride = 4;
             ok = SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &c->nodePartBuf));
             if (ok) {
                 D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
                 ud.Format = DXGI_FORMAT_UNKNOWN; ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER; ud.Buffer.NumElements = n;
                 ok = SUCCEEDED(dev->CreateUnorderedAccessView(c->nodePartBuf, &ud, &c->nodePartUAV));
+            }
+            if (ok) {
+                D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+                sd.Format = DXGI_FORMAT_UNKNOWN; sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER; sd.Buffer.NumElements = n;
+                ok = SUCCEEDED(dev->CreateShaderResourceView(c->nodePartBuf, &sd, &c->nodePartSRV));
             }
             b += n64 * 4u;
         }
@@ -370,6 +386,7 @@ void FaldCore2BeginRun(FaldCore2* c, ID3D11DeviceContext* ctx, uint32_t flags) {
     if (!c || !c->cb || !ctx) return;
     if ((flags & FALD_CORE2_CAP) != 0u && !FaldCore2CapFits(c->cols, c->rows, c->sub))
         flags = 0u;                                        // a lattice axis longer than the scans hold runs as C
+    if (c->cbUploaded && c->flags == flags) return;        // static constants + unchanged flags: skip log/exp + upload
     c->flags = flags;
     struct { uint32_t flags; uint32_t pad1, pad2, pad3; float mu, lh, z, ks; float beta, tau; uint32_t pad10, pad11;
              float w[4]; } cb = {};
@@ -381,6 +398,7 @@ void FaldCore2BeginRun(FaldCore2* c, ID3D11DeviceContext* ctx, uint32_t flags) {
     for (int i = 0; i < 4; i++) cb.w[i] = (float)(w[i] / sum);
     static_assert(sizeof(cb) == FALD_CORE2_CB_BYTES, "FaldCoreCB");
     ctx->UpdateSubresource(c->cb, 0, nullptr, &cb, 0, 0);
+    c->cbUploaded = true;
     // (the node peaks need no clear: every finished zone's nodes are stored whole by its own sweep group or the combine)
 }
 
@@ -460,6 +478,7 @@ void FaldCore2RunCap(FaldCore2* c, ID3D11DeviceContext* ctx, ID3D11Buffer* faldC
 ID3D11Buffer* FaldCore2CB(const FaldCore2* c) { return c ? c->cb : nullptr; }
 ID3D11ShaderResourceView* FaldCore2ZoneSRV(const FaldCore2* c) { return c ? c->zone.s : nullptr; }
 ID3D11ShaderResourceView* FaldCore2NodeDSRV(const FaldCore2* c, unsigned int round) { return c ? c->nodeD[round & 1u].s : nullptr; }
+ID3D11ShaderResourceView* FaldCore2NodePartSRV(const FaldCore2* c) { return c ? c->nodePartSRV : nullptr; }
 
 FaldCore2Debug FaldCore2DebugViews(const FaldCore2* c) {
     FaldCore2Debug d;

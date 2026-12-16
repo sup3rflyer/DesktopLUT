@@ -89,7 +89,8 @@ def test_python_reference_constants_match_the_hlsl_source():
     # balancing word 35 (on) and 52-65 (its parameters), the panel clock (temporal mode 3, work guide C13) 66-71, the boost's
     # zone rule (C12b) 72-74 + word 75 = 0 (the flank fade's flags until 2026-11-12), the zone lattice's extent
     # (fractional pitch, docs/fald-fractional-pitch.md)
-    # 76/77 + two pads, the zone statistic (FLD5, P10) 80-84 + three pads — FALD_CB_BYTES 352 = 88 words
+    # 76/77 + two pads, the zone statistic (FLD5, P10) 80-84 + three words the cbuffer calls pads (the starfield's fused graph
+    # and its length scale, below) — FALD_CB_BYTES 352 = 88 words
     cb = re.search(r"cbuffer FaldCB : register\(b0\) \{(.*?)\n\};", src, re.S).group(1)
     fields = re.findall(r"(?:uint|float) (\w+);", cb)
     assert len(fields) == 88 and fields[31] == "transfer" and fields[43] == "sdrGamma"
@@ -118,6 +119,11 @@ def test_python_reference_constants_match_the_hlsl_source():
     # read by passes 1c-0 / 1c only, under those names — the cbuffer keeps _pad44 / _pad45)
     assert "u[44] = in.clkRunSeq; u[45] = in.clkRestFlags;" in d3d_h
     assert "#define clkRunSeq _pad44" in src and "#define clkRestFlags _pad45" in src
+    # words 85-87, under their own names in the star passes only: the fused star graph's switch and run number, and starSpan =
+    # the starfield's length scale (always derived from the area_hi in effect); 0 with the starfield off
+    assert "#define starFuse _pad85" in src and "#define starRunSeq _pad86" in src and "#define starSpan _pad87" in src
+    assert "u[85] = in.starOn ? in.starFuse : 0u; u[86] = in.starOn ? in.starRunSeq : 0u;" in d3d_h
+    assert "u[87] = in.starOn ? FaldStarSpan(sc.areaHi) : 0u;" in d3d_h and '#include "fald_starfield.h"' in d3d_h
     cpp = (_SRC / "fald.cpp").read_text(encoding="utf-8")
     hook = _HOOK.read_text(encoding="utf-8")
     assert "FaldFillCBWords(in, words);" in cpp and "FaldUploadCBIfChanged(" in cpp
@@ -139,6 +145,7 @@ def test_starfield_defaults_and_smoothstep_constants_match_the_cpp_and_hlsl_sour
     body = re.search(r"struct FaldStarfieldSettings \{(.*?)\n\};", types_h, re.S).group(1)
     got = {k: v for k, v in re.findall(r"(?:bool|float|unsigned int) (\w+) = ([\w.]+?)f?;", body)}
     assert got.pop("enabled") == "false"                                            # experimental: default OFF
+    assert got.pop("autoTune") == "true"                                            # STAR TUNING: AUTO, resolved by the host
     want = {"even": sp.even, "targetGain": sp.target_gain, "targetSigma": sp.target_sigma, "keepNits": sp.keep_nits, "evenReach": sp.even_reach,
             "capNits": sp.cap_nits, "strength": sp.strength, "areaLo": sp.area_lo, "areaHi": sp.area_hi,
             "peakHi": sp.peak_hi, "reach": sp.reach, "nbLo": sp.nb_lo, "nbHi": sp.nb_hi}
@@ -170,19 +177,63 @@ def test_starfield_defaults_and_smoothstep_constants_match_the_cpp_and_hlsl_sour
     x = np.linspace(-1.0, 3.0, 41)
     assert np.array_equal(gpuemu.star_smooth(0.5, 2.0, x), starfield._smoothstep(0.5, 2.0, x))
     assert np.array_equal(gpuemu.star_smooth(1.0, 1.0, x), starfield._smoothstep(1.0, 1.0, x))   # lo == hi: a step, no NaN
-    # the limits of the two reaches and the INI / pipe ranges (shared by overlay and hook in shared/fald_panel.h)
-    panel_h = (_SRC.parent / "shared" / "fald_panel.h").read_text(encoding="utf-8")
-    assert f"FALD_STAR_EVEN_REACH_MAX = {gpuemu.STAR_EVEN_REACH_MAX}" in panel_h and f"FALD_STAR_REACH_MAX = {gpuemu.STAR_REACH_MAX}" in panel_h
+    # the cross-run probe's and the zone gate's constants (v2)
+    for name, want_v in (("PROBE_F0", 1.25), ("PROBE_F1", 2.0), ("GATE_INV", 10.0)):
+        hlsl = float(re.search(rf"static const float FALD_STAR_{name} = ([0-9.]+)f;", src).group(1))
+        assert hlsl == getattr(starfield, name) == getattr(gpuemu, "STAR_" + name) == want_v, name
+    assert "FLANK_NEAR_PX" not in src and not hasattr(starfield, "FLANK_NEAR_PX")     # now star_span(area_hi)
+    # the limits of the two reaches and the INI / pipe ranges (shared by overlay and hook in shared/fald_starfield.h)
+    star_h = (_SRC.parent / "shared" / "fald_starfield.h").read_text(encoding="utf-8")
+    assert f"FALD_STAR_EVEN_REACH_MAX = {gpuemu.STAR_EVEN_REACH_MAX};" in star_h and f"FALD_STAR_REACH_MAX = {gpuemu.STAR_REACH_MAX};" in star_h
     assert (sp.even, sp.target_sigma, sp.keep_nits) == (0.8, 0.0, 100.0)             # the round-7 defaults: geometric mean + the absolute floor
     from dlc.desktoplut_mock import _FALD_STAR_DEFAULTS
-    assert {k: float(v) for k, v in _FALD_STAR_DEFAULTS.items() if k != "enabled"} == \
+    assert _FALD_STAR_DEFAULTS["auto"] is True
+    assert {k: float(v) for k, v in _FALD_STAR_DEFAULTS.items() if k not in ("enabled", "auto")} == \
         {f.name: float(getattr(sp, f.name)) for f in __import__("dataclasses").fields(sp)}
     for line in ("even = clampF(even, 0.0f, 1.0f, 0.8f);", "targetSigma = clampF(targetSigma, 0.0f, 4.0f, 0.0f);",
                  "keepNits = clampF(keepNits, 0.0f, 10000.0f, 100.0f);",
                  "targetGain = clampF(targetGain, 0.05f, 2.0f, 1.0f);", "capNits = clampF(capNits, 0.0f, 10000.0f, 0.0f);",
                  "strength = clampF(strength, 0.0f, 1.0f, 1.0f);", "nbLo = clampF(nbLo, 0.0f, 1.0f, 0.15f);",
                  "nbHi = clampF(nbHi, 0.0f, 1.0f, 0.30f);"):
-        assert line in panel_h, line
+        assert line in star_h, line
+
+
+@pytest.mark.skipif(not _SHADER.exists(), reason="DesktopLUT C++ tree not next to DLC")
+def test_the_auto_resolver_is_the_cpp_one():
+    """dlc.fald.starfield.resolve_auto / half_ring / star_span against the text of shared/fald_starfield.h: every step of the
+    C++ in its order (the numbers themselves: test_fald_starfield.py and the C++ suite), and the v1 fallback values."""
+    from dlc.fald import starfield as S
+    h = (_SRC.parent / "shared" / "fald_starfield.h").read_text(encoding="utf-8")
+    body = re.search(r"inline FaldStarResolved FaldStarfieldResolve\(.*?\{(.*?)\n\}", h, re.S).group(1)
+    steps = ("!f.valid || f.cols == 0u || f.rows == 0u || f.latW == 0u || f.latH == 0u || !(f.white > 0.0f) || !(f.area0 > 0.0f)",
+             "const double cell = ((double)f.latW * (double)f.latH) / zones;",
+             "double hi = 160.0 * std::sqrt(cell / 3600.0);",
+             "hi = (std::min)({ (std::max)(hi, 32.0), 1024.0, 0.35 * cell, 0.40 * (double)f.area0 });",
+             "hi = (std::max)(std::floor(hi + 0.5), 12.0);",
+             "const double lo = (std::max)(std::floor(hi / 4.0 + 0.5), 8.0);",
+             "std::clamp(std::floor((std::sqrt(zones / 8.0) - 1.0) / 2.0 + 0.5), 2.0, (double)FALD_STAR_EVEN_REACH_MAX);",
+             "const double haze = (double)(std::max)(f.tmin, 0.0f) * white;", "const double cap = 0.82 * white;",
+             "(haze <= 0.0) ? cap : (haze < 0.326 * 1e6 ? (std::min)(white * std::pow(0.326 / haze, 1.0 / 0.6), cap) : 0.0);",
+             "keep = (std::min)((std::max)(keep, 100.0), cap);", "keep = 5.0 * std::floor(keep / 5.0 + 0.5);",
+             "std::clamp(f.halfRing, (uint32_t)1u, (uint32_t)FALD_STAR_REACH_MAX);", "out.span = FaldStarSpan((float)hi);")
+    at = [body.index(s) for s in steps]
+    assert at == sorted(at)
+    res = re.search(r"struct FaldStarResolved \{(.*?)\n\};", h, re.S).group(1)
+    got = {k: float(v) for k, v in re.findall(r"(\w+) = ([\d.]+)(?:f|u)[,;]", res)}
+    v1 = S.StarfieldAutoResolved()
+    assert got == {"areaLo": v1.area_lo, "areaHi": v1.area_hi, "keepNits": v1.keep_nits, "reach": v1.reach,
+                   "evenReach": v1.even_reach, "span": v1.span}
+    ring = re.search(r"inline uint32_t FaldStarHalfRing\(.*?\{(.*?)\n\}", h, re.S).group(1)
+    assert "ring[dj > di ? dj : di] += (double)*k;" in ring and "if (cum >= 0.48 * total) return r;" in ring
+    assert "if (!(total > 0.0)) return 2u;" in ring and "maxRing >= FALD_STAR_RINGS_MAX) return 2u;" in ring
+    assert "FALD_STAR_RINGS_MAX = 128u;" in h
+    span = re.search(r"inline uint32_t FaldStarSpan\(float areaHi\) \{(.*?)\n\}", h, re.S).group(1)
+    assert "std::floor(std::sqrt((double)(areaHi > 0.0f ? areaHi : 0.0f)))" in span
+    assert "(side < 4.0 ? 4.0 : (side > 31.0 ? 31.0 : side))" in span
+    # the facts come from the panel file's own words (fald_panel.h), the kernel's half-light ring from its kTrue
+    panel_h = (_SRC.parent / "shared" / "fald_panel.h").read_text(encoding="utf-8")
+    assert "FaldStarHalfRing(p.kTrue.data(), p.kTrue.size(), p.sub, p.reachTrueC, p.reachTrueR)" in panel_h
+    assert "f.area0 = p.area0; f.tmin = p.tmin; f.white = p.white;" in panel_h
 
 
 def test_scrgb_to_nits_gamma_equals_code_to_nits_of_the_composed_code():

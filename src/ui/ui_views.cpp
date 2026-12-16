@@ -911,7 +911,7 @@ void InspectFald(const Snapshot& snap, const DisplayRow& r, const Stage& /*st*/,
         PostTo(r, [edit](int mon) { act::EditFaldShared(mon, edit); });
     };
     SharedCaption("BOTH MODES",
-                  "PEDESTAL, LED LAG, STARFIELD, STAR TARGET and VIEW apply to HDR and SDR at once.\n"
+                  "PEDESTAL, LED LAG, STARFIELD, STAR TUNING, STAR TARGET and VIEW apply to HDR and SDR at once.\n"
                   "The panel file, its details and GPU above are this mode's own.");
 
     // COLOUR needs a pedestal colour in the file (FLD2 and later); an FLD1 file has none, so COLOUR would change nothing.
@@ -945,7 +945,15 @@ void InspectFald(const Snapshot& snap, const DisplayRow& r, const Stage& /*st*/,
     // Starfield balancing (fald.h, rules in fald_shader.h): the switch and the fields that have a row; the rest
     // are INI / pipe only. The fields stay in place, disabled, while it is off.
     const FaldStarfieldSettings& sf = f.star;
-    auto starField = [&shared](act::FaldStarField field, float v) {
+    auto starField = [&shared, &r](act::FaldStarField field, float v) {
+        if (field == act::FaldStarField::Reach || field == act::FaldStarField::Keep) {
+            // If the other mode was in AUTO (e.g. via INI / pipe), copy its resolved AUTO values before switching to CUSTOM.
+            PostTo(r, [field, v](int mon) {
+                act::SetFaldStarTuning(mon, false);
+                act::EditFaldShared(mon, [field, v](FaldSettings& s) { return act::SetFaldStarField(s.star, field, v); });
+            });
+            return;
+        }
         shared([field, v](FaldSettings& s) { return act::SetFaldStarField(s.star, field, v); });
     };
     row = BeginRow("STARFIELD");
@@ -967,16 +975,40 @@ void InspectFald(const Snapshot& snap, const DisplayRow& r, const Stage& /*st*/,
     ImGui::EndDisabled();
     EndRow(row);
 
+    // AUTO derives the five panel-dependent numbers from this mode's panel file (shared/fald_starfield.h); the stored
+    // ones stay as they are and come back with CUSTOM. The switch sets both modes, each from its own file.
+    const act::FaldStarEffective star5 = act::FaldStarEffectiveOf(sf, r.faldStarFacts[hdr ? 1 : 0]);
+    row = BeginRow("STAR TUNING");
+    const std::string starTip =
+        "AUTO: the numbers that depend on the panel come from its panel file.\n"
+        "CUSTOM: your own numbers. It starts from the AUTO ones.\n\n"
+        "In effect in this mode (" +
+        std::string(!sf.autoTune ? "custom" : r.faldStarFacts[hdr ? 1 : 0].valid ? "auto" : "auto, no usable panel file: defaults") + "):\n" +
+        "Star area " + Fmt("%.0f", star5.v.areaLo) + " to " + Fmt("%.0f", star5.v.areaHi) + " px\xC2\xB2, line length " +
+        Fmt("%.0f", star5.v.span) + " px\n" +
+        "Solid content searched " + Fmt("%.0f", star5.v.reach) + " zones each side\n" +
+        "REACH " + Fmt("%.0f", star5.v.evenReach) + " zones, KEEP " + Fmt("%.0f", star5.v.keepNits) + " nits";
+    RowTip(row, starTip.c_str());
+    RowPlace(row);
+    ImGui::BeginDisabled(!sf.enabled);
+    static const char* kStarTuning[] = { "AUTO", "CUSTOM" };
+    const int tuning = Segmented("##fald_star_auto", kStarTuning, 2, sf.autoTune ? 0 : 1, 72);
+    ImGui::EndDisabled();
+    if (tuning >= 0) PostTo(r, [tuning](int mon) { act::SetFaldStarTuning(mon, tuning == 0); });
+    EndRow(row);
+
     row = BeginRow("STAR TARGET");
     RowTip(row, "Where the peaks are pulled to: the local mean of the star-like peaks.\n"
                 "SPREAD: standard deviations above that mean, 0 to 4 (0 = the mean).\n"
                 "REACH: zones each side the mean looks at, 0 to 12.\n"
-                "KEEP: the target never falls below this.");
+                "KEEP: the target never falls below this.\n"
+                "With STAR TUNING on AUTO, REACH and KEEP come from the panel file.");
     ImGui::BeginDisabled(!sf.enabled);
-    float spread = sf.targetSigma, reach = (float)sf.evenReach, keep = sf.keepNits;
+    float spread = sf.targetSigma, reach = (float)star5.v.evenReach, keep = star5.v.keepNits;
     FieldLabel(row, "SPREAD");
     if (NumberInput("##fald_star_spread", &spread, "%.2f", 56)) starField(act::FaldStarField::Spread, spread);
     RowNext(row);
+    ImGui::BeginDisabled(sf.autoTune);   // in place, showing the AUTO numbers
     FieldLabel(row, "REACH");
     if (NumberInput("##fald_star_reach", &reach, "%.0f", 44)) starField(act::FaldStarField::Reach, reach);
     RowNext(row);
@@ -984,6 +1016,7 @@ void InspectFald(const Snapshot& snap, const DisplayRow& r, const Stage& /*st*/,
     if (NumberInput("##fald_star_keep", &keep, "%.1f", 64)) starField(act::FaldStarField::Keep, keep);
     RowNext(row);
     RowText(row, "nits", pal::InkDim, Font::Label, kSizeLabel);
+    ImGui::EndDisabled();
     ImGui::EndDisabled();
     EndRow(row);
 
@@ -1140,7 +1173,7 @@ std::string RefreshTrimTip(const RefreshTrimStatus& t) {
     return tip;
 }
 
-void InspectGrayscale(const DisplayRow& r, const Stage& /*st*/, bool hdr, ViewState& vs) {
+void InspectGrayscale(const Snapshot& snap, const DisplayRow& r, const Stage& /*st*/, bool hdr, ViewState& vs) {
     const MHCSettings& mhc = hdr ? r.settings.hdrMHC : r.settings.sdrMHC;
     const GrayscaleSettings& gs = mhc.correctionGrayscale;
 
@@ -1197,14 +1230,56 @@ void InspectGrayscale(const DisplayRow& r, const Stage& /*st*/, bool hdr, ViewSt
         EndRow(row);
 
         row = BeginRow("DESKTOP GAMMA");
-        RowTip(row, "SDR content in HDR as gamma 2.2 at the Windows SDR white level.\n"
-                    "The whitelist turns it off while a listed app runs.");
-        if (RowButtons(row, "dg_wl", { "WHITELIST" }) == 0) OpenWhitelist(vs, 1);
-        RowPlace(row);
-        bool dg = false;
-        if (OnOff("##dg_on", mhc.desktopGammaEnabled, &dg)) PostTo(r, [dg](int mon) { act::MhcSetDesktopGamma(mon, dg); });
-        RowNext(row);
-        RowText(row, mhc.desktopGammaEnabled ? Fmt("2.2 @ %.0f nits", mhc.dgSdrWhiteNits) : std::string(), pal::InkDim);
+        if (snap.hookSdrGammaLive) {
+            std::string tip = "SDR content in HDR as pure gamma 2.2 per-surface inside DWM's BoostSDRLuminance shader.\n"
+                              "Native HDR10 PQ is untouched, MHC desktop gamma is held out while running, and the whitelist is ignored.\n"
+                              "Switching here live-toggles DWM without swapping MHC profiles.";
+            if (snap.hookSdrGammaAcmGuard)
+                tip += "\nACM guard active: connected ACM SDR displays stay untouched.";
+            if (mhc.desktopGammaEnabled)
+                tip += Fmt("\nExit/fallback MHC profile: 2.2 @ %.0f nits.", mhc.dgSdrWhiteNits);
+            tip += "\nTurn PER-SURFACE 2.2 off in Settings \xE2\x80\xBA ENGINE to use MHC scanout gamma instead.";
+            RowTip(row, tip.c_str());
+            ImGui::BeginDisabled(true);
+            (void)RowButtons(row, "dg_wl", { "WHITELIST" });
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Ignored while PER-SURFACE 2.2 is enabled (native HDR10 PQ is already untouched).");
+            RowPlace(row);
+            bool dg = false;
+            const bool liveOn = !snap.hookSdrGammaPaused;
+            ImGui::BeginDisabled(snap.calibrating);
+            if (OnOff("##dg_on", liveOn, &dg)) Post([dg]() { act::SetPerSurfaceSdrGammaLive(dg); });
+            ImGui::EndDisabled();
+            RowNext(row);
+            // "2.2 (DWM hook)" only once the hook confirmed the splice (Active). Anything else that holds this row —
+            // handing back, a splice left by an earlier DLL, waiting on a retry — is the switch armed, not 2.2 shown.
+            const char* note = !liveOn ? "OFF (DWM hook)"
+                             : snap.hookSdrGammaState == Cp4LiveState::Active
+                                 ? (snap.hookSdrGammaAcmGuard ? "2.2 (DWM hook \xC2\xB7 ACM guarded)" : "2.2 (DWM hook)")
+                             : (snap.hookSdrGammaState == Cp4LiveState::Arming ||
+                                snap.hookSdrGammaState == Cp4LiveState::Engaging) ? "2.2 (switching\xE2\x80\xA6)"
+                             : "ARMED (DWM hook)";
+            RowText(row, note, liveOn ? pal::InkDim : pal::InkFaint);
+        } else {
+            // What is on screen, not the saved setting alone: the desktop gamma hotkey switches one display off
+            // (dgHotkeyOff) and leaves the setting. The row then reads off, and ON ends the hotkey's off.
+            const bool dgOn = mhc.desktopGammaEnabled && !mhc.dgHotkeyOff;
+            const bool dgHotkeyOff = mhc.desktopGammaEnabled && mhc.dgHotkeyOff;
+            RowTip(row, dgHotkeyOff
+                ? "SDR content in HDR as gamma 2.2 at the Windows SDR white level.\n"
+                  "The whitelist turns it off while a listed app runs.\n"
+                  "Off by the desktop gamma hotkey: ON, or the hotkey, brings it back."
+                : "SDR content in HDR as gamma 2.2 at the Windows SDR white level.\n"
+                  "The whitelist turns it off while a listed app runs.");
+            if (RowButtons(row, "dg_wl", { "WHITELIST" }) == 0) OpenWhitelist(vs, 1);
+            RowPlace(row);
+            bool dg = false;
+            if (OnOff("##dg_on", dgOn, &dg)) PostTo(r, [dg](int mon) { act::MhcSetDesktopGamma(mon, dg); });
+            RowNext(row);
+            if (dgHotkeyOff) RowText(row, "OFF (hotkey)", pal::InkFaint);
+            else RowText(row, dgOn ? Fmt("2.2 @ %.0f nits", mhc.dgSdrWhiteNits) : std::string(), pal::InkDim);
+        }
         EndRow(row);
 
         // The refresh-rate trim (refresh_trim.h): always drawn in HDR, only its value changes (no layout shift).
@@ -1236,7 +1311,7 @@ void DrawInspector(const Snapshot& snap, const DisplayRow& r, const Stage& st, b
     case StageId::Fald:        InspectFald(snap, r, st, hdr, vs); break;
     case StageId::ShaderTweak: InspectShaderTweak(r, st, hdr); break;
     case StageId::Primaries:   InspectPrimaries(r, st, hdr, vs); break;
-    case StageId::Grayscale:   InspectGrayscale(r, st, hdr, vs); break;
+    case StageId::Grayscale:   InspectGrayscale(snap, r, st, hdr, vs); break;
     default: break;
     }
 }
@@ -1537,29 +1612,46 @@ constexpr float kSdrGammaGap = 12.0f;
 float SdrGammaOfferWidth() { return SwitchWidth(kSdrGammaLabel) + Px(kSdrGammaGap) + Snap(Px(kButtonW)); }
 
 void DrawSdrGammaOffer(const Snapshot& snap, const DisplayRow& r, GammaOffer offer, const TitleRow& title, ViewState& vs) {
-    const bool on = offer == GammaOffer::On;
+    const bool surfaceLive = snap.hookSdrGammaLive;
+    // What is on screen, not the saved setting alone: the desktop gamma hotkey switches this display off (dgHotkeyOff)
+    // and leaves the setting and the profile. The switch then reads off, and switching it on only ends the hotkey's
+    // off (nothing to install: act::MhcSetDesktopGamma swaps the variant back in).
+    const bool hotkeyOff = !surfaceLive && offer == GammaOffer::On && r.settings.hdrMHC.dgHotkeyOff;
+    const bool on = surfaceLive ? !snap.hookSdrGammaPaused : (offer == GammaOffer::On && !hotkeyOff);
     const float y = Snap(title.cy - Px(kControlH) * 0.5f);
     ImGui::SetCursorScreenPos(ImVec2(Snap(title.noteX), y));
     ImGui::BeginDisabled(EditorOpen(vs) || snap.calibrating);
-    if (Switch("##sdr_g22", kSdrGammaLabel, on)) PostTo(r, [on](int mon) { act::SetSdrGamma22(mon, !on); });
+    if (Switch("##sdr_g22", kSdrGammaLabel, on)) {
+        if (surfaceLive) Post([on]() { act::SetPerSurfaceSdrGammaLive(!on); });
+        else if (hotkeyOff) PostTo(r, [](int mon) { act::MhcSetDesktopGamma(mon, true); });
+        else PostTo(r, [on](int mon) { act::SetSdrGamma22(mon, !on); });
+    }
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         std::string tip = snap.calibrating ? "Calibration in progress.\n" : "";
-        tip += "SDR content in HDR (desktop, apps, SDR video) at gamma 2.2, not Windows' sRGB curve, which lifts "
-               "dark greys.\nDesktop gamma, in an HDR MHC profile; it follows the Windows SDR brightness.\n"
-               "HDR games and video change too unless listed: WHITELIST.";
-        tip += "\n" + SdrGammaPeakNote(r.settings.hdrMHC, on, r.reportedPeakNits, r.edidPeakNits);
-        if (on) tip += Fmt("\nOn: 2.2 at %.0f nits. Off removes the profile again.", r.settings.hdrMHC.dgSdrWhiteNits);
-        if (on && !r.settings.hdrMHC.priorDefaultProfile.empty())
-            tip += "\nOff makes " + Utf8(r.settings.hdrMHC.priorDefaultProfile) + " the default again.";
+        if (surfaceLive) {
+            tip += "SDR content in HDR (desktop, apps, SDR video) at pure gamma 2.2 via DWM's BoostSDRLuminance shader.\n"
+                   "Native HDR10 PQ content is untouched and no MHC gamma profile is needed while running.";
+            if (snap.hookSdrGammaAcmGuard) tip += "\nACM guard active: connected ACM SDR displays stay untouched.";
+        } else {
+            tip += "SDR content in HDR (desktop, apps, SDR video) at gamma 2.2, not Windows' sRGB curve, which lifts "
+                   "dark greys.\nDesktop gamma, in an HDR MHC profile; it follows the Windows SDR brightness.\n"
+                   "HDR games and video change too unless listed: WHITELIST.";
+            tip += "\n" + SdrGammaPeakNote(r.settings.hdrMHC, on, r.reportedPeakNits, r.edidPeakNits);
+            if (on) tip += Fmt("\nOn: 2.2 at %.0f nits. Off removes the profile again.", r.settings.hdrMHC.dgSdrWhiteNits);
+            if (hotkeyOff) tip += "\nOff by the desktop gamma hotkey (the profile stays): on, or the hotkey, brings it back.";
+            if (on && !r.settings.hdrMHC.priorDefaultProfile.empty())
+                tip += "\nOff makes " + Utf8(r.settings.hdrMHC.priorDefaultProfile) + " the default again.";
+        }
         ImGui::SetTooltip("%s", tip.c_str());
     }
     ImGui::SetCursorScreenPos(ImVec2(Snap(ImGui::GetItemRectMax().x + Px(kSdrGammaGap)), y));
-    ImGui::BeginDisabled(EditorOpen(vs));
+    ImGui::BeginDisabled(EditorOpen(vs) || surfaceLive);
     if (Button("##sdr_g22_wl", "WHITELIST", kButtonW)) OpenWhitelist(vs, 1);
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip("Apps that switch it off while they run.\nList HDR games and video players here.");
+        ImGui::SetTooltip(surfaceLive ? "Ignored while PER-SURFACE 2.2 is enabled (native HDR10 PQ is already untouched)."
+                                      : "Apps that switch it off while they run.\nList HDR games and video players here.");
 }
 
 void DrawPipelinePage(const Snapshot& snap, ViewState& vs) {
@@ -1741,10 +1833,58 @@ void SettingsEngine(const Snapshot& snap, ViewState& vs) {
     if (OnOff("##set_dither", g_hdrDither.load(), &v)) Post([v]() { act::SetHdrDither(v); });
     EndRow(row);
 
+    row = BeginRow("PER-SURFACE 2.2");
+    RowTip(row, "DWM hook: rewrites DWM's BoostSDRLuminance shader live so SDR windows in HDR render at pure\n"
+                "gamma 2.2 while native HDR10 PQ stays untouched (ignores the Desktop Gamma whitelist).\n"
+                "Automatically holds MHC desktop gamma out while active and restores it on exit.");
+    RowPlace(row);
+    ImGui::BeginDisabled(!snap.hookMode || snap.calibrating);
+    if (OnOff("##set_sdr_g22", snap.hookSdrGamma22, &v)) Post([v]() { act::SetDwmHookSdrGamma22(v); });
+    ImGui::EndDisabled();
+    if (snap.hookMode && snap.hookSdrGamma22) {
+        RowNext(row);
+        // LIVE only once the hook confirmed the splice. Everything else with the switch on is ARMED: waiting for an
+        // HDR display, for the hook, for a retry, or (a DLL that cannot switch live) for DWM's next device.
+        // (hookSdrGammaLive no longer tells a passive DLL from those: it says "DWM applies it or is handing over".)
+        const char* stText = snap.hookSdrGammaPaused ? "PAUSED"
+                           : snap.hookSdrGammaState == Cp4LiveState::Active
+                               ? (snap.hookSdrGammaAcmGuard ? "LIVE \xC2\xB7 ACM GUARDED" : "LIVE")
+                           : (snap.hookSdrGammaState == Cp4LiveState::Arming ||
+                              snap.hookSdrGammaState == Cp4LiveState::Engaging) ? "SWITCHING\xE2\x80\xA6"
+                           : "ARMED";
+        RowText(row, stText, snap.hookSdrGammaPaused ? pal::InkFaint : pal::InkDim, Font::Label, kSizeLabel);
+    }
+    EndRow(row);
+
+    row = BeginRow("SELECTIVE IFLIP");
+    RowTip(row, "DWM hook (Windows 11 25H2): allows fullscreen games on the Passthrough whitelist and\n"
+                "uncalibrated displays to use native Independent Flip / G-SYNC VRR while other displays stay calibrated.\n"
+                "Re-injects the hook when changed.");
+    RowPlace(row);
+    ImGui::BeginDisabled(!snap.hookMode || snap.calibrating);
+    if (OnOff("##set_iflip", snap.hookSelectiveIFlip, &v)) Post([v]() { act::SetDwmHookSelectiveIFlip(v); });
+    ImGui::EndDisabled();
+    EndRow(row);
+
+    // Both engines read these two (the overlay's shader as well as the hook's): not disabled outside hook mode.
+    row = BeginRow("BT.2390 CHROMA");
+    RowTip(row, "HDR tone mapping: applies ITU-R BT.2390 Annex 5 ICtCp chroma scaling\n"
+                "to prevent highlight hue shifts when rolling off bright saturated colors.");
+    RowPlace(row);
+    if (OnOff("##set_bt2390", snap.hookBt2390Chroma, &v)) Post([v]() { act::SetDwmHookBt2390ChromaScale(v); });
+    EndRow(row);
+
+    row = BeginRow("ACM WIDE GAMUT");
+    RowTip(row, "ACM SDR: preserves out-of-sRGB scRGB wide-gamut colors across 3D LUTs\n"
+                "instead of clamping to the sRGB cube.");
+    RowPlace(row);
+    if (OnOff("##set_acm_wide", snap.hookAcmWideResidual, &v)) Post([v]() { act::SetDwmHookAcmWideResidual(v); });
+    EndRow(row);
+
     auto listText = [](const std::wstring& raw) { return raw.empty() ? std::string("\xE2\x80\x94") : Utf8(raw); };
     row = BeginRow("PASSTHROUGH");
     RowTip(row, "Overlay mode: hides the overlay while a whitelisted app is active (keeps VRR/G-Sync).\n"
-                "Does not apply to DWM hook mode; turn DWM HOOK off to restore VRR.");
+                "DWM hook mode: requires SELECTIVE IFLIP above to pass whitelisted fullscreen games through for VRR.");
     if (RowButtons(row, "set_vrr", { "WHITELIST" }) == 0) OpenWhitelist(vs, 2);
     RowPlace(row);
     if (OnOff("##set_vrr_on", g_vrrWhitelistEnabled.load(), &v)) Post([v]() { act::SetVrrWhitelistEnabled(v); });
@@ -1753,9 +1893,16 @@ void SettingsEngine(const Snapshot& snap, ViewState& vs) {
     EndRow(row);
 
     row = BeginRow("DESKTOP GAMMA");
-    RowTip(row, "Desktop gamma turns off while a whitelisted app runs.");
+    RowTip(row, snap.hookSdrGammaLive
+        ? "Ignored while PER-SURFACE 2.2 is active (native HDR10 PQ is already untouched).\n"
+          "Still applies as the fallback if PER-SURFACE 2.2 or DWM HOOK is switched off."
+        : "Desktop gamma turns off while a whitelisted app runs.");
     if (RowButtons(row, "set_gwl", { "WHITELIST" }) == 0) OpenWhitelist(vs, 1);
-    RowText(row, listText(g_gammaWhitelistRaw), g_gammaWhitelistRaw.empty() ? pal::InkFaint : pal::InkDim);
+    if (snap.hookSdrGammaLive) {
+        RowText(row, "IGNORED (PER-SURFACE 2.2)", pal::InkFaint, Font::Label, kSizeLabel);
+    } else {
+        RowText(row, listText(g_gammaWhitelistRaw), g_gammaWhitelistRaw.empty() ? pal::InkFaint : pal::InkDim);
+    }
     EndRow(row);
 
     SettingsTwinRouting(snap);
@@ -1836,8 +1983,11 @@ void SettingsHotkeys() {
     struct Hotkey { const char* label; const char* id; int hotkey; const std::atomic<bool>* on; const std::atomic<char>* key;
                     const char* tip; };
     const Hotkey keys[] = {
-        { "DESKTOP GAMMA", "##hk_gamma", HOTKEY_GAMMA, &g_hotkeyGammaEnabled, &g_hotkeyGammaKey, nullptr },
-        { "HDR", "##hk_hdr", HOTKEY_HDR_TOGGLE, &g_hotkeyHdrEnabled, &g_hotkeyHdrKey, nullptr },
+        { "DESKTOP GAMMA", "##hk_gamma", HOTKEY_GAMMA, &g_hotkeyGammaEnabled, &g_hotkeyGammaKey,
+          "Toggle SDR-in-HDR gamma 2.2 on the focused display (follows mouse like the HDR hotkey).\n"
+          "Live-switches BoostSDRLuminance when PER-SURFACE 2.2 is enabled." },
+        { "HDR", "##hk_hdr", HOTKEY_HDR_TOGGLE, &g_hotkeyHdrEnabled, &g_hotkeyHdrKey,
+          "Toggle Windows HDR on the focused display (follows mouse cursor when no window is focused)." },
         { "ANALYSIS", "##hk_analysis", HOTKEY_ANALYSIS, &g_hotkeyAnalysisEnabled, &g_hotkeyAnalysisKey, nullptr },
         { "FALD", "##hk_fald", HOTKEY_FALD_TOGGLE, &g_hotkeyFaldEnabled, &g_hotkeyFaldKey,
           "Quick A/B toggle for FALD on the focused display when a panel file is loaded. Off by default." },

@@ -130,6 +130,12 @@
     <ClCompile Include="src\dwm_inject.cpp" />
     <ClCompile Include="src\dwm_hook_staging.cpp" />
     <ClCompile Include="src\dwm_hook_build.cpp" />
+    <ClCompile Include="src\dwm_etw_monitor.cpp" />
+    <ClCompile Include="src\dwm_symbol_resolver.cpp" />
+    <ClCompile Include="src\dwm_diagnostics.cpp" />
+    <ClCompile Include="src\hw_lut_sink.cpp" />
+    <ClCompile Include="src\hw_lut_adlx.cpp" />
+    <ClCompile Include="src\hw_lut_igcl.cpp" />
     <ClCompile Include="src\dwmcore_scan.cpp" />
     <ClCompile Include="src\desktoplut_ipc_server.cpp" />
     <ClCompile Include="shared\fald_panel.cpp" />
@@ -188,6 +194,12 @@
     <ClInclude Include="src\display_power.h" />
     <ClInclude Include="src\dwm_hook_stability.h" />
     <ClInclude Include="src\dwm_hook_build.h" />
+    <ClInclude Include="src\dwm_etw_monitor.h" />
+    <ClInclude Include="src\dwm_symbol_resolver.h" />
+    <ClInclude Include="src\dwm_diagnostics.h" />
+    <ClInclude Include="src\hw_lut_sink.h" />
+    <ClInclude Include="src\hw_lut_adlx.h" />
+    <ClInclude Include="src\hw_lut_igcl.h" />
     <ClInclude Include="src\dwmcore_scan.h" />
     <ClInclude Include="shared\dwm_hook_patterns.h" />
     <ClInclude Include="shared\dwm_hook_scan.h" />
@@ -275,6 +287,10 @@
     <ClInclude Include="src\ui\ui_window.h" />
     <ClInclude Include="shared\dirty_cover.h" />
     <ClInclude Include="shared\dwm_hook_config.h" />
+    <ClInclude Include="shared\dwm_hook_dxbc.h" />
+    <ClInclude Include="shared\dwm_hook_resolution.h" />
+    <ClInclude Include="shared\dwm_hook_scan.h" />
+    <ClInclude Include="shared\dwm_hook_selective_policy.h" />
     <ClInclude Include="shared\fald_bytecode.h" />
     <ClInclude Include="shared\fald_change.h" />
     <ClInclude Include="shared\fald_clock_rest.h" />

@@ -49,6 +49,12 @@ unsigned int FaldPanelClockSettleFrames(float closure) {
 }
 bool FaldPanelClockStep(FaldTemporalState* r, long long nowQpc, long long qpcFreq, float closure, int parity, float refreshMs) {
     closure = FaldPanelClockClosure(closure); parity = FaldPanelClockParity(parity);
+    if (r->clkUsingHwRefresh || r->hwRefreshValid) {
+        // Switching from HW-refresh stepping back to QPC stepping invalidates prior origin/grid state.
+        r->stateValid = false;
+        r->hwRefreshValid = false;
+        r->clkUsingHwRefresh = false;
+    }
     if (closure != r->clkClosure || parity != r->clkParity || refreshMs != r->clkRefreshMs) r->stateValid = false;
     r->clkClosure = closure; r->clkParity = parity; r->clkRefreshMs = refreshMs;
     const double period = (double)refreshMs;
@@ -101,6 +107,54 @@ bool FaldPanelClockStep(FaldTemporalState* r, long long nowQpc, long long qpcFre
     }
     if (k > 0ull) FaldPanelClockFactors(r->clkIndex, k, closure, parity, r->clkFactor, r->clkW);   // k = 0: the previous
     r->clkElapsed = k; r->clkIndex = n; r->clkSeeded = false;                                      // run's words stand
+    return false;
+}
+
+bool FaldPanelClockStepHwRefresh(FaldTemporalState* r, unsigned long long hwRefreshCount,
+                                 float closure, int parity, float refreshMs) {
+    closure = FaldPanelClockClosure(closure); parity = FaldPanelClockParity(parity);
+    const bool validRefresh = std::isfinite(refreshMs) && refreshMs > 0.0f;
+    const float cleanRefreshMs = validRefresh ? refreshMs : 0.0f;
+    if (!r->clkUsingHwRefresh || !validRefresh ||
+        closure != r->clkClosure || parity != r->clkParity || cleanRefreshMs != r->clkRefreshMs) {
+        r->stateValid = false;
+        r->hwRefreshValid = false;
+    }
+    r->clkClosure = closure; r->clkParity = parity; r->clkRefreshMs = cleanRefreshMs;
+    r->clkUsingHwRefresh = true;
+    if (!validRefresh || !r->stateValid || !r->hwRefreshValid || hwRefreshCount < r->hwRefreshLast) {
+        r->hwRefreshValid = validRefresh;
+        r->hwRefreshLast = hwRefreshCount;
+        r->clkIndex = hwRefreshCount;
+        r->clkElapsed = 0;
+        r->clkSeeded = true;
+        r->clkResidual = 0.0;
+        r->clkGain = 1.0;
+        r->clkLevelsValid = false;
+        r->clkRestKnown = false;
+        r->stateValid = validRefresh;
+        FaldPanelClockFactors(hwRefreshCount, 1, closure, parity, r->clkFactor, r->clkW);
+        return true;
+    }
+    const unsigned long long k = hwRefreshCount - r->hwRefreshLast;
+    if (k == 0ull && r->clkSeeded) {
+        // Still inside the seeding refresh: driveFiltTex/clkEstTex are not written yet, so replace the seed
+        // instead of transitioning to bindMaps=true on unwritten textures (matches FaldPanelClockStep n == 0).
+        r->clkElapsed = 0;
+        r->clkSeeded = true;
+        r->clkResidual = 0.0;
+        r->clkGain = 1.0;
+        r->clkLevelsValid = false;
+        r->clkRestKnown = false;
+        return true;
+    }
+    r->hwRefreshLast = hwRefreshCount;
+    r->clkResidual = 0.0;
+    r->clkGain = 1.0;
+    if (k > 0ull) FaldPanelClockFactors(r->clkIndex, k, closure, parity, r->clkFactor, r->clkW);
+    r->clkElapsed = k;
+    r->clkIndex = hwRefreshCount;
+    r->clkSeeded = false;
     return false;
 }
 FaldClockPlan FaldPanelClockPlan(bool seeded, unsigned long long elapsed) {
@@ -205,6 +259,8 @@ bool FaldTemporalSettlePending(const FaldTemporalState* r) {
 void FaldTemporalIdle(FaldTemporalState* r) {
     if (!r) return;
     r->stateValid = false;
+    r->hwRefreshValid = false;
+    r->clkUsingHwRefresh = false;
     r->settleLeft = 0;
     r->lastRunQpc = 0;
     r->clkLevelsValid = false; r->clkRestKnown = false;

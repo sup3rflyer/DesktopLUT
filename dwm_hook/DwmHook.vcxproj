@@ -110,6 +110,7 @@
     <ClCompile Include="hook_lut.cpp" />
     <ClCompile Include="hook_fald.cpp" />
     <ClCompile Include="hook_render.cpp" />
+    <ClCompile Include="hook_sdr_gamma.cpp" />
     <ClCompile Include="..\shared\fald_panel.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">NotUsing</PrecompiledHeader>
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|x64'">NotUsing</PrecompiledHeader>
@@ -178,6 +179,8 @@
     <ClInclude Include="..\shared\dwm_hook_paths.h" />
     <ClInclude Include="..\shared\dwm_hook_lut_bin.h" />
     <ClInclude Include="..\shared\dwm_hook_security.h" />
+    <ClInclude Include="..\shared\dwm_hook_resolution.h" />
+    <ClInclude Include="..\shared\dwm_hook_dxbc.h" />
     <ClInclude Include="..\shared\fald_panel.h" />
     <ClInclude Include="..\shared\fald_panel_live.h" />
     <ClInclude Include="..\shared\fald_temporal.h" />
@@ -191,6 +194,8 @@
     <ClInclude Include="hook_log.h" />
     <ClInclude Include="hook_lut.h" />
     <ClInclude Include="hook_render.h" />
+    <ClInclude Include="hook_sdr_gamma.h" />
+    <ClInclude Include="hook_sdr_gamma_bytecode.h" />
     <ClInclude Include="hook_shader_bytecode.h" />
     <ClInclude Include="hook_shader.h" />
   </ItemGroup>

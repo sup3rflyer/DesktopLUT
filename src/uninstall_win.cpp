@@ -5,8 +5,10 @@
 #include "uninstall_win.h"
 
 #include "displayconfig.h"
+#include "dwm_etw_monitor.h"
 #include "dwm_hook_staging.h"   // the hook folder, the old %SystemRoot%\Temp names, by-handle deletes
 #include "dwm_inject.h"
+#include "hw_lut_sink.h"
 #include "globals.h"
 #include "gui.h"
 #include "gui_mhc.h"
@@ -204,8 +206,17 @@ public:
 
     int UnloadHook(std::wstring& err) override {
         // Always: a DLL a crashed run left in dwm.exe is found by its module name, in every dwm.exe. Also deletes the
-        // staged DLL and closes the shared memory (dwm_inject.cpp).
+        // staged DLL, closes the shared memory (dwm_inject.cpp), stops any orphaned diagnostic ETW session, and resets
+        // any experimental vendor HW 3D LUTs that this process actually applied (never wipes third-party vendor LUTs).
+        CleanupOrphanedDwmEtwSession();
+        ResetAllActiveHwLutSinks(false);
         const bool was = DwmHookMayBeResident();
+        // SDR gamma 2.2 switched live through the hook: its spliced shaders are evicted before the DLL goes, so
+        // remove-everything leaves nothing of DesktopLUT's in dwm.exe's shader cache. In the app StopEngine's
+        // StopProcessing already did this (a second call finds nothing spliced and returns at once); the command line
+        // has no hook of its own to talk to (the instance it made exit withdrew the switch in its own teardown).
+        // 400 ms at most; a miss is not a failure of the removal (the DLL still unloads).
+        DisengageCp4LiveSync(g_gui.hwndMain, 400);
         err = UninjectDwmHook(false);
         if (!err.empty()) return -1;
         return was ? 1 : 0;

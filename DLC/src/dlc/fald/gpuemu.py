@@ -25,7 +25,7 @@ Starfield balancing (work guide S1; the rules = the module docstring of :mod:`dl
 (:meth:`Emu.star_stat` = S0 ``g_faldStarStatSource``; :meth:`Emu.star_plan` = S1 ``g_faldStarWeightSource`` + S2
 ``g_faldStarPlanSource``) and then feeds ``Balance(source)`` (:meth:`Emu.balance`, the HLSL ``Balance``: the zone
 fields sampled bilinearly between zone centres, clamped — the same sampler maths as the fine-grid fields —, the
-speck-zone flag of the pixel's OWN zone loaded nearest) to everything downstream: both statistic rounds, the boost
+gate G of the pixel's OWN zone loaded nearest) to everything downstream: both statistic rounds, the boost
 flags, Correct, the output. ``star=None`` runs none of it (the previous emulator, bit for bit). The reference works on
 the model's scale-5 raster, the emulator on full-resolution pixels: they agree on raster-aligned content (>= 5-px
 features), where the centre pixel of every 5 x 5 block has exactly the raster pixel's bilinear coordinates.
@@ -52,21 +52,24 @@ import numpy as np
 from scipy.signal import convolve2d
 
 from .panelfile import boost_of_count
-from .starfield import StarfieldParams
+from .starfield import StarfieldParams, star_span
 from .temporal import MODE_BOTH, MODE_OFF, MODE_TRUE_ONLY, alpha_from_tau
 
 f32 = np.float32
 KNEE_START = 0.9          # FALD_KNEE_START / FALD_KNEE_CAP_TRUST (fald_shader.h; correct.py pins them equal)
 KNEE_CAP_TRUST = 1.0
 STAR_SPECK_LO = 0.25      # FALD_STAR_SPECK_LO (fald_shader.h Balance; starfield.SPECK_LO)
-STAR_EVEN_REACH_MAX = 12  # FALD_STAR_EVEN_REACH_MAX / FALD_STAR_REACH_MAX (fald.h; FaldStarfieldClamp)
+STAR_EVEN_REACH_MAX = 12  # FALD_STAR_EVEN_REACH_MAX / FALD_STAR_REACH_MAX (shared/fald_starfield.h FaldSanitizeStarfieldFields)
 STAR_REACH_MAX = 4
 STAR_FLAT_ABS = 1e-6      # FALD_STAR_FLAT_ABS / _REL (fald_shader.h star statistic; starfield.FLAT_ABS / FLAT_REL): a zone whose
-STAR_FLAT_REL = 0.02      # peak is not more than max(ABS, REL * peak) above its darkest pixel has no speck: not star-like
+STAR_FLAT_REL = 0.02      # peak is not more than max(ABS, REL * peak) above its background has no speck: not star-like
 ZONE_SLICE_PX = 4096      # FALD_ZONE_SLICE_PX (fald_shader.h, work guide C14): pixels per thread group of a zone sweep
 STAR_PULL_EPS = 1e-5      # FALD_STAR_PULL_EPS (starfield.PULL_EPS): a pull ending this close to the pixel itself is no pull
 STAR_GATE_LO, STAR_GATE_HI = 1.0, 2.0   # FALD_STAR_GATE_LO / _HI (starfield.GATE_LO / GATE_HI): the pull threshold over target / background
-STAR_FLANK_PX, STAR_FLANK_NEAR_PX = 2, 12   # FALD_STAR_FLANK_PX / _NEAR_PX (starfield.FLANK_PX / FLANK_NEAR_PX): one feature straddling a border
+STAR_FLANK_PX = 2         # FALD_STAR_FLANK_PX (starfield.FLANK_PX; the other side's reach is CB word 87 starSpan = star_span(area_hi))
+STAR_PROBE_F0, STAR_PROBE_F1 = 1.25, 2.0   # FALD_STAR_PROBE_F0 / _F1 (starfield.PROBE_F0 / PROBE_F1): the probe met something brighter
+STAR_PROBE_MAX = 64       # the probe's groupshared slots per direction (S0 pN = min(2 starSpan, 64))
+STAR_GATE_INV = 10.0      # FALD_STAR_GATE_INV (starfield.GATE_INV): the zone gate G = saturate(10 sparse)
 SAMPLER_HW, SAMPLER_WARP = "hw", "warp"     # how the device forms a bilinear sampler's sub-texel fraction (sampler_truncates)
 
 
@@ -509,9 +512,12 @@ class Emu:
     def star_stat(self, img, sp: StarfieldParams):
         """S0, g_faldStarStatSource on the SOURCE frame, float32 (starfield.py docstring items 1-5): peak, lit sum,
         sparse, solid per zone from the layer's floored statistic, and — over ALL the zone's pixels, no drive-floor
-        gate — the background b (darkest pixel), the un-gated sum and the effective lit area ABOVE the background
-        a_eff = (sum - b n) / (peak_all - b); spk = the speck-zone flag. A zone whose peak is within max(STAR_FLAT_ABS,
-        STAR_FLAT_REL x peak) of its background is flat: not star-like, never divided."""
+        gate — the background b = max(darkest pixel, 0.75 max(geometric mean - 4 eps, 0)), the un-gated sum, the lit area
+        ABOVE the background inside the zone a_eff = (sum - b n) / (peak_all - b), and with the cross-run probe's the
+        feature's whole ``area``; gate = the zone gate G (spk = G > 0). A zone whose peak is within max(STAR_FLAT_ABS,
+        STAR_FLAT_REL x peak) of its background is flat: not star-like, never divided.
+        The textures: stat (t16) = peak, gate, sparse, solid; bg (t19) = ln_b, arg, total, area."""
+        eps = np.maximum(self.ctxEps, f32(1e-6))                       # HLSL bgEps
         s = np.minimum(img.max(axis=0), self.white)
         if not self.fractional:
             s = s[self.oy: self.oy + self.latH, self.ox: self.ox + self.latW]
@@ -523,7 +529,8 @@ class Emu:
             b = blocks.min(axis=(1, 3)).astype(np.float32)
             sum_all = blocks.astype(np.float32).sum(axis=(1, 3), dtype=np.float32)
             n = f32(self.cw * self.ch)
-            drive, _ = self.zone_drive(blocks, peak, total)
+            lsum = np.log(np.maximum(blocks, eps)).astype(np.float32).sum(axis=(1, 3), dtype=np.float32)   # gLnS: every file
+            drive, _ = self._zone_drive_from_sums(peak, total, n, lsum)
             flat = blocks.astype(np.float32).transpose(0, 2, 1, 3).reshape(self.rows, self.cols, -1)
             ly_, lx_ = np.divmod(np.arange(self.ch * self.cw), self.cw)
             key = np.maximum(np.abs(2 * lx_ - (self.cw - 1)) * self.ch, np.abs(2 * ly_ - (self.ch - 1)) * self.cw).astype(np.int64)
@@ -553,39 +560,80 @@ class Emu:
                     peak_all[r, c] = float(blk.max())
                     b[r, c] = float(blk.min())
                     sum_all[r, c] = float(blk.sum(dtype=np.float32))
-                    if self.statKind == 1:
-                        lsum[r, c] = float(np.log(np.maximum(blk, self.ctxEps)).astype(np.float32).sum(dtype=np.float32))
+                    lsum[r, c] = float(np.log(np.maximum(blk, eps)).astype(np.float32).sum(dtype=np.float32))
                     flat = blk.reshape(-1)
                     ly_, lx_ = np.divmod(np.arange(zh * zw), zw)
                     key = np.maximum(np.abs(2 * lx_ - (zw - 1)) * zh, np.abs(2 * ly_ - (zh - 1)) * zw).astype(np.int64)
                     order = key * (zw * zh) + (zw * zh - 1 - np.arange(zh * zw))
                     arg[r, c] = int(np.argmax(np.where(flat >= flat.max(), order, -1)))
-            drive, _ = self._zone_drive_from_sums(peak, total, n, lsum if self.statKind == 1 else None)
+            drive, _ = self._zone_drive_from_sums(peak, total, n, lsum)
         has = peak > 0
-        span = (peak_all - b).astype(np.float32)
-        speck = span > np.maximum(f32(STAR_FLAT_ABS), f32(STAR_FLAT_REL) * peak_all)
-        a_eff = np.where(speck, (sum_all - b * n) / np.maximum(span, f32(1e-12)), f32(0.0)).astype(np.float32)
-        sparse = np.where(has & speck, 1.0 - star_smooth(sp.area_lo, sp.area_hi, a_eff), 0.0)
+        gm = np.exp((lsum / n).astype(np.float32)).astype(np.float32)
+        b = np.maximum(b, f32(0.75) * np.maximum(gm - f32(4.0) * eps, f32(0.0))).astype(np.float32)
+        d_span = (peak_all - b).astype(np.float32)
+        speck = d_span > np.maximum(f32(STAR_FLAT_ABS), f32(STAR_FLAT_REL) * peak_all)
+        a_eff = np.where(speck, (sum_all - b * n) / np.maximum(d_span, f32(1e-12)), f32(0.0)).astype(np.float32)
+        area, line_factor = self.star_probe(s, arg, peak_all, b, d_span, has & speck & (a_eff < f32(sp.area_hi)), a_eff,
+                                            star_span(sp.area_hi))
+        sparse = np.where(has & speck, (f32(1.0) - self._ss32(sp.area_lo, sp.area_hi, area)) * line_factor, f32(0.0)).astype(np.float32)
         if sp.peak_hi > 0.0:
-            sparse = sparse * (1.0 - star_smooth(sp.peak_hi, 2.0 * sp.peak_hi, peak))
+            sparse = (sparse * (f32(1.0) - self._ss32(sp.peak_hi, 2.0 * sp.peak_hi, peak))).astype(np.float32)
+        gate = np.clip(f32(STAR_GATE_INV) * sparse, f32(0.0), f32(1.0)).astype(np.float32)
         solid = np.where(has, (1.0 - sparse) * drive, 0.0)
         ln_b = np.log(np.maximum(b, f32(1e-12))).astype(np.float32)
-        return {"peak": peak, "total": total, "sparse": sparse.astype(np.float32), "solid": solid.astype(np.float32),
-                "b": b, "ln_b": ln_b, "sum_all": sum_all, "a_eff": a_eff, "arg": arg,
-                "spk": has & speck & (a_eff < f32(sp.area_hi))}
+        return {"peak": peak, "total": total, "sparse": sparse, "solid": solid.astype(np.float32),
+                "b": b, "ln_b": ln_b, "sum_all": sum_all, "a_eff": a_eff, "area": area, "arg": arg, "gate": gate,
+                "spk": gate > 0}
+
+    @staticmethod
+    def _ss32(lo, hi, x):
+        """StarSmooth in float32 throughout (HLSL: t t (3 - 2 t), the denominator floored at 1e-12)."""
+        lo, hi = f32(lo), f32(hi)
+        t = np.clip((np.asarray(x, dtype=np.float32) - lo) / np.maximum(hi - lo, f32(1e-12)), f32(0.0), f32(1.0)).astype(np.float32)
+        return (t * t * (f32(3.0) - f32(2.0) * t)).astype(np.float32)
+
+    def star_probe(self, s, arg, peak_all, b, d_span, need, a_eff, span):
+        """S0's cross-run probe (starfield.py docstring item 3), float32: from each ``need`` zone's brightest pixel (``arg``,
+        zone-local index) +x, -x, +y, -y up to min(2 span, 64) px over the lattice pixels ``s`` (latH, latW); a run ends at the
+        first pixel below b + 0.5 d_span or outside. Returns (area, lineFactor): a_eff and 1 where nothing is probed."""
+        area, line_factor = a_eff.copy(), np.ones_like(a_eff)
+        r, c = np.nonzero(need)
+        n = min(2 * int(span), STAR_PROBE_MAX)
+        if r.size == 0 or n <= 0:
+            return area, line_factor
+        s = np.asarray(s, dtype=np.float32)
+        ly, lx = np.divmod(arg[r, c], self.zw[c])
+        ay, ax = np.asarray(self.y_edges)[r] + ly, np.asarray(self.x_edges)[c] + lx
+        thr = (b[r, c] + f32(0.5) * d_span[r, c]).astype(np.float32)
+        steps = np.arange(1, n + 1)
+        runs, tops = [], []
+        for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0)):             # dir 0..3 = +x, -x, +y, -y
+            qy, qx = ay[:, None] + dy * steps, ax[:, None] + dx * steps
+            inside = (qy >= 0) & (qy < s.shape[0]) & (qx >= 0) & (qx < s.shape[1])
+            ps = np.where(inside, s[np.clip(qy, 0, s.shape[0] - 1), np.clip(qx, 0, s.shape[1] - 1)], f32(-1.0))
+            alive = np.logical_and.accumulate(ps >= thr[:, None], axis=1)
+            runs.append(alive.sum(axis=1).astype(np.float32))
+            tops.append(np.where(alive, ps, f32(0.0)).max(axis=1).astype(np.float32))
+        h, v = f32(1.0) + (runs[0] + runs[1]), f32(1.0) + (runs[2] + runs[3])
+        mx = np.maximum(np.maximum(tops[0], tops[1]), np.maximum(tops[2], tops[3]))
+        own = f32(1.0) - self._ss32(STAR_PROBE_F0, STAR_PROBE_F1, mx / np.maximum(peak_all[r, c], f32(1e-12)))
+        line = own * self._ss32(float(span), float(2 * int(span)), np.maximum(h, v))
+        area[r, c] = np.maximum(a_eff[r, c], own * f32(0.78539816) * h * v)
+        line_factor[r, c] = f32(1.0) - line
+        return area, line_factor
 
     def star_plan(self, st, sp: StarfieldParams):
         """g_faldStarWeightSource (S1) + g_faldStarPlanSource (S2), float32: the tapered protection field, the zone
         weights, the target and the fields the pixels read (starfield.py module docstring, items 6-9)."""
         peak = st["peak"]
-        spk = st["spk"]              # the SPECK-ZONE flag: carry / peak field / own-zone gate key on it
+        gate = st["gate"]            # G, the zone gate (starStat.y): carry / peak field / own-zone gate follow it
         near = np.zeros_like(st["solid"], dtype=np.float32)             # S1: max over d <= reach + 1 of solid x k(d)
         for d in range(int(sp.reach) + 2):
             k = f32(min(max((int(sp.reach) + 1 - d) * 0.5, 0.0), 1.0))
             near = np.maximum(near, (k * _box32(st["solid"], d, np.maximum)).astype(np.float32))
         w0 = (st["sparse"] * f32(sp.strength)).astype(np.float32)
         w = (w0 * (1.0 - star_smooth(sp.nb_lo, sp.nb_hi, near))).astype(np.float32)
-        flank, equal = self.star_flank(peak, st["arg"])                 # S1: the spill of a brighter neighbour's star
+        flank, equal = self.star_flank(peak, st["arg"], star_span(sp.area_hi))   # S1: the spill of a brighter neighbour's star
         # ... carries no weight in the target average; equal-peak partners (a flat-topped straddler) share one vote
         wt = np.where(flank, f32(0.0), w / (f32(1.0) + equal.astype(np.float32))).astype(np.float32)
         lp = np.log(np.maximum(peak, f32(1e-12))).astype(np.float32)
@@ -603,15 +651,17 @@ class Emu:
             target = np.minimum(target, f32(sp.cap_nits))
         target = np.minimum(target, f32(self.white))
         target = np.where(wsum > 0, target, peak).astype(np.float32)
-        s3 = _box32(st["sparse"], 1, np.add); n3 = _box32(spk.astype(np.float32), 1, np.add)
-        # a zone without a speck carries its 3x3 speck neighbours' mean w0 x its own non-protection (sparse > 0 only in
-        # speck zones); the protection itself is NOT in this field: it is interpolated on its own (near) per pixel
-        carry = s3 * f32(sp.strength) / np.maximum(n3, f32(1.0)) * (1.0 - star_smooth(sp.nb_lo, sp.nb_hi, st["solid"]))
-        w_field = np.where(spk, w0, carry).astype(np.float32)
+        s3 = _box32(st["sparse"], 1, np.add); n3 = _box32(gate, 1, np.add)
+        # below G = 1 a zone takes its 3x3 neighbours' G-weighted mean w0 x its own non-protection (sparse > 0 only where
+        # G > 0), blended by G; the protection itself is NOT in this field: it is interpolated on its own (near) per pixel
+        carry = (s3 * f32(sp.strength) / np.maximum(n3, f32(1.0)) * (1.0 - star_smooth(sp.nb_lo, sp.nb_hi, st["solid"]))).astype(np.float32)
+        full = gate >= f32(1.0)                                        # an explicit branch: lerp(a, b, 1) need not be b
+        w_field = np.where(full, w0, carry + gate * (w0 - carry)).astype(np.float32)
         ln_t = np.log(np.maximum(np.where(target > 0, target, f32(self.white)), f32(1e-12))).astype(np.float32)
-        ln_pk = np.where(spk, lp, ln_t).astype(np.float32)
+        ln_pk = np.where(full, lp, ln_t + gate * (lp - ln_t)).astype(np.float32)
         return {"w": w, "w0": w0, "wt": wt, "flank": flank, "near": near, "target": target, "w_field": w_field, "ln_t": ln_t,
-                "ln_pk": ln_pk, "spk": spk, "ln_b": st["ln_b"]}     # plan (t15): w_field (= w0_field), ln_t, 0, ln_pk; plan2 (t18): ln_b, near, spk, w
+                "ln_pk": ln_pk, "gate": gate, "spk": st["spk"],
+                "ln_b": st["ln_b"]}     # plan (t15): w_field (= w0_field), ln_t, 0, ln_pk; plan2 (t18): ln_b, near, gate, w
 
     @staticmethod
     def _box32_centred_var(wt, wlp, mean, r):
@@ -628,10 +678,10 @@ class Emu:
                 out = (out + pw[r + dy: r + dy + rows, r + dx: r + dx + cols] * k * d * d).astype(np.float32)
         return out
 
-    def star_flank(self, peak, arg):
+    def star_flank(self, peak, arg, span):
         """S1's flank flag (starfield.py docstring item 7): the zone's brightest pixel within STAR_FLANK_PX of the edge /
-        corner shared with a neighbour of LARGER peak whose own brightest pixel lies within STAR_FLANK_NEAR_PX of that
-        edge (and, along the edge, within STAR_FLANK_NEAR_PX of this zone's); + the number of neighbours that fulfil the same
+        corner shared with a neighbour of LARGER peak whose own brightest pixel lies within ``span`` px (CB word 87 starSpan)
+        of that edge (and, along the edge, within span px of this zone's); + the number of neighbours that fulfil the same
         geometry with an EQUAL peak."""
         zw_grid = np.broadcast_to(self.zw[None, :], peak.shape)
         zh_grid = np.broadcast_to(self.zh[:, None], peak.shape)
@@ -651,17 +701,17 @@ class Emu:
                 nx, ny = px[sl], py[sl]
                 nzw, nzh = pzw[sl], pzh[sl]
                 if dx == 1:
-                    ok &= (lx >= zw_grid - STAR_FLANK_PX) & (nx < STAR_FLANK_NEAR_PX)
+                    ok &= (lx >= zw_grid - STAR_FLANK_PX) & (nx < span)
                 elif dx == -1:
-                    ok &= (lx < STAR_FLANK_PX) & (nx >= nzw - STAR_FLANK_NEAR_PX)
+                    ok &= (lx < STAR_FLANK_PX) & (nx >= nzw - span)
                 else:
-                    ok &= np.abs(lx - nx) <= STAR_FLANK_NEAR_PX
+                    ok &= np.abs(lx - nx) <= span
                 if dy == 1:
-                    ok &= (ly >= zh_grid - STAR_FLANK_PX) & (ny < STAR_FLANK_NEAR_PX)
+                    ok &= (ly >= zh_grid - STAR_FLANK_PX) & (ny < span)
                 elif dy == -1:
-                    ok &= (ly < STAR_FLANK_PX) & (ny >= nzh - STAR_FLANK_NEAR_PX)
+                    ok &= (ly < STAR_FLANK_PX) & (ny >= nzh - span)
                 else:
-                    ok &= np.abs(ly - ny) <= STAR_FLANK_NEAR_PX
+                    ok &= np.abs(ly - ny) <= span
                 flank |= ok & (pp[sl] > peak)
                 equal += (ok & (pp[sl] == peak)).astype(int)
         return flank, equal
@@ -669,18 +719,14 @@ class Emu:
     def balance(self, img, plan, sp: StarfieldParams):
         """HLSL Balance for every lattice pixel (the per-pixel formula of the starfield.py docstring): (balanced
         (3, H, W), scale (H, W)); untouched pixels keep scale exactly 1 (the HLSL returns ``img`` itself there)."""
+        own = np.zeros((self.H, self.W), dtype=np.float32)              # the own-zone gate: a nearest-zone Load of G
+        own[self.oy: self.oy + self.latH, self.ox: self.ox + self.latW] = \
+            np.repeat(np.repeat(plan["gate"], self.zh, axis=0), self.zw, axis=1)
         # the protection is interpolated on its own and applied per pixel
-        w_px = self.sample_zone(plan["w_field"]) * (1.0 - star_smooth(sp.nb_lo, sp.nb_hi, self.sample_zone(plan["near"])))
+        w_px = own * self.sample_zone(plan["w_field"]) * (1.0 - star_smooth(sp.nb_lo, sp.nb_hi, self.sample_zone(plan["near"])))
         ln_t = self.sample_zone(plan["ln_t"])
         m = img.max(axis=0)
-        own = np.zeros((self.H, self.W), dtype=bool)                    # the own-zone gate: a nearest-zone Load of spk
-        if not self.fractional:
-            own[self.oy: self.oy + self.latH, self.ox: self.ox + self.latW] = \
-                np.repeat(np.repeat(plan["spk"], self.ch, axis=0), self.cw, axis=1)
-        else:
-            own[self.oy: self.oy + self.latH, self.ox: self.ox + self.latW] = \
-                np.repeat(np.repeat(plan["spk"], self.zh, axis=0), self.zw, axis=1)
-        live = (w_px > 0.0) & (m > 0.0) & own & self.in_lattice
+        live = (own > 0.0) & (w_px > 0.0) & (m > 0.0) & self.in_lattice
         safe = np.maximum(m, 1e-12)
         t_px = np.exp(ln_t)
         b_px = np.exp(self.sample_zone(plan["ln_b"]))                      # >= 1e-12: a black sky gates fully open

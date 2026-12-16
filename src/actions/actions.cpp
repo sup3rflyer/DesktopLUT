@@ -18,6 +18,7 @@
 #include "desktoplut_ipc_server.h"   // IsCalibrationOrLiveEditActive
 #include "windows_tonemap.h"
 #include "ui/ui_model.h"   // HdrMhcOnlyDesktopGamma (pure)
+#include <dwmapi.h>        // DWMWA_EXTENDED_FRAME_BOUNDS: the focused window's visible bounds (FocusedLiveMonitor)
 #include <cmath>
 #include <cstdio>
 #include <cwchar>
@@ -50,6 +51,15 @@ float Clamp(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v
 
 FaldSettings& FaldOf(MonitorSettings& ms, bool hdr) { return hdr ? ms.hdrColorCorrection.fald : ms.sdrColorCorrection.fald; }
 MHCSettings& MhcOf(MonitorSettings& ms, bool hdr) { return hdr ? ms.hdrMHC : ms.sdrMHC; }
+
+// True when at least one display has HDR desktop gamma configured AND not currently held off by the per-display hotkey.
+bool AnyDesktopGammaActive() {
+    std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+    for (const auto& ms : g_gui.monitorSettings) {
+        if (ms.hdrMHC.desktopGammaEnabled && !ms.hdrMHC.dgHotkeyOff) return true;
+    }
+    return false;
+}
 
 // Push a live colour-correction change for one mode to whichever engine runs it.
 void PushCorrection(int mon, bool hdr, bool reevaluateOverlay) {
@@ -109,9 +119,21 @@ Result SetLutPath(int mon, bool hdr, const std::wstring& path) {
         if (!path.empty()) (hdr ? ms.hdrLutBypass : ms.sdrLutBypass) = false;   // a cube just picked is meant to be seen
     }
     SaveSettings();
-    // The hook reads cube files only when it is injected; re-setting the same path is a reload.
-    if (g_gui.isRunning) RestartLiveLayers();
-    else ReconcileLiveLayers("3D LUT");
+    // Hot-swap 3D LUT via shared section when the resident hook supports it (zero re-inject, zero blink,
+    // preserves twin routing); fall back to RestartLiveLayers() if the resident DLL predates live delivery.
+    // A cube cleared that was the last live-layer need: nothing is delivered — the reconcile stops the live layers
+    // (the hook is ejected), and a live "clear" sent a moment before that eject was never acknowledged and left its
+    // 150 ms recompose to flash over a desktop nothing shades any more. (While the live layers are busy — a
+    // calibration, a live edit, a start in flight — the reconcile only defers, so the clear still goes live.)
+    if (path.empty() && !LiveLayersNeeded() && !LiveLayersBusy()) {
+        ReconcileLiveLayers("3D LUT cleared");
+    } else if (g_gui.isRunning && g_dwmHookMode.load() && IsDwmHookActive() && LutFileChangedLive(mon, hdr)) {
+        ReconcileLiveLayers("3D LUT live");
+    } else if (g_gui.isRunning) {
+        RestartLiveLayers();
+    } else {
+        ReconcileLiveLayers("3D LUT");
+    }
     Finish(mon);
     return Done();
 }
@@ -155,9 +177,90 @@ void SetDwmHookMode(bool on) {
     if (on) g_dwmHookStability.OnUserReEnable();
     if (on) notify::Resolve(-1, L"hook", L"hook-off");   // "DWM Hook switched off" is over: the user switched it on
     g_dwmHookMode.store(on);
+    g_sdrGammaHotkeyPaused.store(false, std::memory_order_release);
     SaveSettings();
     if (g_gui.isRunning) RestartLiveLayers();
     else ReconcileLiveLayers("engine");   // the FALD layer's need differs per engine (the hook's needs a panel file)
+    // The pause of the per-surface switch ended with the engine change (cleared above; also the hook's fall-back to
+    // the overlay, which comes through here): the pause kept desktop gamma out of every HDR MHC variant, and nothing
+    // else brings it back before the next verify tick. (Waits by itself while a start is under way or DWM still holds
+    // the splice: the verify tick and the hook watchdog come back to it.)
+    ReconcileMhcDesktopGammaPerm();
+    Finish(-1);
+}
+
+void SetDwmHookSdrGamma22(bool on) {
+    if (g_dwmHookSdrGamma22.load() == on) return;
+    g_dwmHookSdrGamma22.store(on, std::memory_order_release);
+    g_sdrGammaHotkeyPaused.store(false, std::memory_order_release);
+    // Keep MHC fallback preference in sync with active (non-hotkey-off) monitors (clearing any prior hotkey pause).
+    const bool anyDg = AnyDesktopGammaActive();
+    g_userDesktopGammaMode.store(anyDg);
+    if (!g_gammaWhitelistActive.load()) g_desktopGammaMode.store(anyDg);
+    SaveSettings();
+    if (on && g_dwmHookMode.load()) {
+        if (g_gui.isRunning && IsDwmHookActive()) {
+            // If the resident DLL already hooked CreatePixelShader at attach, engage live with zero re-inject;
+            // otherwise re-inject so resolution.dat + CreatePixelShader detour attach cleanly.
+            if (IsDwmHookSdrGammaArmed()) TickCp4LiveStateMachine("setting");
+            else RestartLiveLayers();
+        } else {
+            ReconcileLiveLayers("sdr gamma 2.2");
+        }
+    } else {
+        // Live-evict back to stock sRGB and hand desktop gamma cleanly back to MHC PERM_DG (zero re-inject).
+        TickCp4LiveStateMachine("setting");
+        ReconcileLiveLayers("sdr gamma 2.2");
+    }
+    Finish(-1);
+}
+
+void SetPerSurfaceSdrGammaLive(bool on) {
+    if (IsCalibrationOrLiveEditActive()) return;
+    // The pause is an input of its own to everything that decides desktop gamma: the live machine (no splice), the MHC
+    // plan (no HDR variant with desktop gamma: gui_mhc.cpp SdrGammaKeepsMhcDgOut / CollectDgPermSyncs) and the overlay
+    // shader (IsDwmSdrGammaSplicedCached). g_userDesktopGammaMode / g_desktopGammaMode are NOT touched: they stay the
+    // user's desktop-gamma mode. (The pause used to clear them to keep the variants out; a display change's settings
+    // re-attach, or anything else that re-derives them from the configuration, then put desktop gamma back under a
+    // "paused" switch, and a resume could leave the mode off.)
+    g_sdrGammaHotkeyPaused.store(!on, std::memory_order_release);
+    TickCp4LiveStateMachine("per-surface toggle");
+    // A machine at rest publishes nothing (a passive DLL: the flag is the config's alone): the pause reaches the
+    // config here. Never waited for; an injection that holds the lock publishes the same state itself.
+    if (g_gui.isRunning && g_dwmHookMode.load()) TryUpdateDwmHookSharedConfig();
+    // Paused: any variant that still carries desktop gamma (a passive DLL never took it out, the ACM guard's low-boost
+    // display) leaves now. Resumed: whatever no splice or hold keeps out comes back.
+    ReconcileMhcDesktopGammaPerm();
+    if (g_overlayWakeEvent) SetEvent(g_overlayWakeEvent);   // an overlay drawing desktop gamma itself follows the pause
+    Finish(-1);
+}
+
+void SetDwmHookSelectiveIFlip(bool on) {
+    if (g_dwmHookSelectiveIFlip.load() == on) return;
+    g_dwmHookSelectiveIFlip.store(on, std::memory_order_release);
+    SaveSettings();
+    // Selective iFlip stages resolution.dat and installs its DirectFlip vtable hooks at DLL attach.
+    if (g_gui.isRunning && g_dwmHookMode.load()) RestartLiveLayers();
+    Finish(-1);
+}
+
+void SetDwmHookBt2390ChromaScale(bool on) {
+    if (g_dwmHookBt2390ChromaScale.load() == on) return;
+    g_dwmHookBt2390ChromaScale.store(on, std::memory_order_release);
+    SaveSettings();
+    UpdateDwmHookSharedConfig();
+    // The overlay engine reads the switch too (its tone map): an auto-sleeping overlay redraws with it now.
+    if (g_overlayWakeEvent) SetEvent(g_overlayWakeEvent);
+    Finish(-1);
+}
+
+void SetDwmHookAcmWideResidual(bool on) {
+    if (g_dwmHookAcmWideResidual.load() == on) return;
+    g_dwmHookAcmWideResidual.store(on, std::memory_order_release);
+    SaveSettings();
+    UpdateDwmHookSharedConfig();
+    // The overlay engine reads the switch too (its ACM SDR path): an auto-sleeping overlay redraws with it now.
+    if (g_overlayWakeEvent) SetEvent(g_overlayWakeEvent);
     Finish(-1);
 }
 
@@ -542,8 +645,9 @@ bool SetFaldStarField(FaldStarfieldSettings& s, FaldStarField field, float v) {
     case FaldStarField::Reach: {
         const float r = std::floor(v + 0.5f);
         const unsigned int n = r >= (float)FALD_STAR_EVEN_REACH_MAX ? FALD_STAR_EVEN_REACH_MAX : (unsigned int)r;
-        const bool changed = s.evenReach != n;
+        const bool changed = s.evenReach != n || s.autoTune;
         s.evenReach = n;
+        s.autoTune = false;   // a number of the user's own: CUSTOM
         return changed;
     }
     case FaldStarField::Even:     v = Clamp(v, 0.0f, 1.0f); break;
@@ -553,9 +657,116 @@ bool SetFaldStarField(FaldStarfieldSettings& s, FaldStarField field, float v) {
     }
     float& t = field == FaldStarField::Even ? s.even : field == FaldStarField::Strength ? s.strength
              : field == FaldStarField::Spread ? s.targetSigma : s.keepNits;
-    const bool changed = t != v;
+    bool changed = t != v;
     t = v;
+    if (field == FaldStarField::Keep && s.autoTune) {   // likewise
+        s.autoTune = false;
+        changed = true;
+    }
     return changed;
+}
+
+bool SetFaldStarAuto(FaldSettings& s, bool autoTune, const FaldStarPanelFacts& facts) {
+    FaldStarfieldSettings& st = s.star;
+    if (st.autoTune == autoTune) return false;
+    st.autoTune = autoTune;
+    if (!autoTune && facts.valid && FaldStarIsV1Defaults(st.keepNits, st.evenReach, st.areaLo, st.areaHi, st.reach)) {
+        const FaldStarResolved res = FaldStarfieldResolve(facts);
+        st.keepNits = res.keepNits;
+        st.evenReach = res.evenReach;
+        st.areaLo = res.areaLo;
+        st.areaHi = res.areaHi;
+        st.reach = res.reach;
+    }
+    return true;
+}
+
+Result SetFaldStarTuning(int mon, bool autoTune) {
+    if (!ValidMonitor(mon)) return Done(false);
+    std::wstring path[2];
+    FaldStarPanelFacts facts[2];
+    if (!autoTune) {   // only a switch to CUSTOM reads the files, and never under the settings lock
+        bool anyAuto = false;
+        {
+            std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+            if (mon >= (int)g_gui.monitorSettings.size()) return Done(false);
+            MonitorSettings& ms = g_gui.monitorSettings[mon];
+            for (int h = 0; h < 2; h++) {
+                const FaldSettings& f = FaldOf(ms, h == 1);
+                if (f.star.autoTune) { anyAuto = true; path[h] = f.paramsPath; }
+            }
+        }
+        if (!anyAuto) return Done(false);
+        for (int h = 0; h < 2; h++)
+            if (!path[h].empty()) facts[h] = FaldStarFactsForFile(path[h]);
+    }
+    return EditFaldShared(mon, [&](FaldSettings& s) {
+        for (int h = 0; h < 2; h++)
+            if (!autoTune && s.paramsPath == path[h]) return SetFaldStarAuto(s, autoTune, facts[h]);
+        return SetFaldStarAuto(s, autoTune, FaldStarPanelFacts{});   // AUTO, or the file was swapped meanwhile
+    });
+}
+
+FaldStarPanelFacts FaldStarFactsForFile(const std::wstring& path) {
+    struct Entry {
+        std::wstring path;
+        unsigned long long size = 0, mtime = 0;
+        ULONGLONG readAt = 0;
+        FaldStarPanelFacts facts;
+    };
+    static std::mutex mutex;
+    static std::vector<Entry> cache;              // the panel files in use: a handful
+    constexpr size_t kMaxEntries = 16;
+    constexpr ULONGLONG kRetryUnusableMs = 5000;  // a file caught while another program held or wrote it is read again
+
+    unsigned long long size = 0, mtime = 0;
+    if (path.empty() || !FaldPanelFileStamp(path, size, mtime)) return {};
+    const ULONGLONG now = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (const Entry& e : cache)
+            if (e.path == path && e.size == size && e.mtime == mtime &&
+                (e.facts.valid || now - e.readAt < kRetryUnusableMs))
+                return e.facts;
+    }
+    // Stamped before the read: a write racing it shows as a new stamp on the next call. Read outside the cache's lock:
+    // two threads may read the same new file once each, neither waits for the other.
+    Entry fresh;
+    fresh.path = path;
+    fresh.size = size;
+    fresh.mtime = mtime;
+    fresh.readAt = now;
+    FaldPanelParams params;
+    std::string err;
+    if (LoadFaldPanelParams(path, params, err)) fresh.facts = FaldStarPanelFactsFrom(params);
+    const FaldStarPanelFacts facts = fresh.facts;
+    std::lock_guard<std::mutex> lock(mutex);
+    for (Entry& e : cache)
+        if (e.path == path) {
+            e = std::move(fresh);
+            return facts;
+        }
+    if (cache.size() >= kMaxEntries) cache.erase(cache.begin());
+    cache.push_back(std::move(fresh));
+    return facts;
+}
+
+FaldStarEffective FaldStarEffectiveOf(const FaldStarfieldSettings& s, const FaldStarPanelFacts& facts) {
+    FaldStarEffective out;
+    if (s.autoTune) {
+        out.v = FaldStarfieldResolve(facts);
+        out.source = facts.valid ? "auto" : "fallback";
+        return out;
+    }
+    FaldStarfieldSettings c = s;
+    FaldStarfieldClamp(c);
+    out.v.areaLo = c.areaLo;
+    out.v.areaHi = c.areaHi;
+    out.v.keepNits = c.keepNits;
+    out.v.reach = c.reach;
+    out.v.evenReach = c.evenReach;
+    out.v.span = FaldStarSpan(c.areaHi);
+    return out;
 }
 
 Result EditFaldShared(int mon, const std::function<bool(FaldSettings&)>& edit) {
@@ -817,13 +1028,15 @@ void ReloadRefreshTrim() {
 
 Result MhcSetDesktopGamma(int mon, bool on) {
     if (!ValidMonitor(mon)) return Done(false);
-    bool mhcEnabled, wasOn;
+    bool mhcEnabled, wasOn, wasHotkeyOff;
     const bool userModeBefore = g_userDesktopGammaMode.load(), modeBefore = g_desktopGammaMode.load();
     {
         std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
         MHCSettings& mhc = g_gui.monitorSettings[mon].hdrMHC;
         wasOn = mhc.desktopGammaEnabled;
+        wasHotkeyOff = mhc.dgHotkeyOff;
         mhc.desktopGammaEnabled = on;
+        mhc.dgHotkeyOff = false;   // the switch ends the hotkey's per-display off, whichever way it is set
         mhcEnabled = mhc.enabled;
     }
     // No MHC profile yet: generate an identity one to carry the desktop gamma.
@@ -836,16 +1049,31 @@ Result MhcSetDesktopGamma(int mon, bool on) {
         mhcEnabled = mhc.enabled;
         haveProfile = !mhc.profileName.empty();
     }
-    const bool dgActive = on && mhcEnabled;
-    g_userDesktopGammaMode.store(dgActive);
-    if (!g_gammaWhitelistActive.load()) g_desktopGammaMode.store(dgActive);
+    // Derive the global desktop-gamma mode across ALL displays so toggling one HDR display off (or failing to
+    // create an identity profile on one display) never strips PERM_DG from another HDR display on the next reconcile.
+    bool anyDg = false;
+    {
+        std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+        for (int i = 0; i < (int)g_gui.monitorSettings.size(); i++) {
+            const MHCSettings& s = g_gui.monitorSettings[i].hdrMHC;
+            const bool monActive = (i == mon) ? (on && mhcEnabled) : (s.desktopGammaEnabled && !s.dgHotkeyOff);
+            if (monActive) { anyDg = true; break; }
+        }
+    }
+    g_userDesktopGammaMode.store(anyDg);
+    if (!g_gammaWhitelistActive.load()) g_desktopGammaMode.store(anyDg);
     // Swap to the cached permutation with / without DG (instant, no regenerate). If the variant cannot be built or
     // associated the previous profile stays, and so does the setting: it must never claim a gamma the screen lacks.
     if (haveProfile) {
         if (!SwapMhcPermBits(mon, true, on ? MHCSettings::PERM_DG : 0, on ? 0 : MHCSettings::PERM_DG)) {
             {
                 std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
-                if (ValidMonitor(mon)) g_gui.monitorSettings[mon].hdrMHC.desktopGammaEnabled = wasOn;
+                if (ValidMonitor(mon)) {
+                    // Both, as they were: a display the hotkey had switched off (set, but off on screen) must not
+                    // read "on" after a swap-in that failed.
+                    g_gui.monitorSettings[mon].hdrMHC.desktopGammaEnabled = wasOn;
+                    g_gui.monitorSettings[mon].hdrMHC.dgHotkeyOff = wasHotkeyOff;
+                }
             }
             g_userDesktopGammaMode.store(userModeBefore);
             if (!g_gammaWhitelistActive.load()) g_desktopGammaMode.store(modeBefore);
@@ -928,8 +1156,8 @@ Result SetSdrGamma22(int mon, bool on) {
         std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
         g_gui.monitorSettings[mon].hdrMHC.desktopGammaEnabled = false;
     }
-    // The global flag follows what is still configured (another display may keep its desktop gamma).
-    const bool anyDg = AnyDesktopGammaConfigured();
+    // The global flag follows what is still active (another display may keep its desktop gamma).
+    const bool anyDg = AnyDesktopGammaActive();
     g_userDesktopGammaMode.store(anyDg);
     if (!g_gammaWhitelistActive.load()) g_desktopGammaMode.store(anyDg);
     // The profile existed only for the gamma: the Remove path takes it away (the identity profile is associated first,
@@ -980,7 +1208,7 @@ Result MhcSetStageBypass(int mon, bool hdr, MhcStage stage, bool bypass) {
         if (flag == bypass) return Done(false);
         flag = bypass;
         installed = m.enabled && !m.profileName.empty();
-        perm = ComputeMhcPermutation(m, hdr);
+        perm = ComputeMhcPermutation(m, hdr, mon);
     }
     // The variant without the stage (built on first use, cached after) replaces the installed one. If it
     // cannot be built the switch goes back: the setting must never disagree with what is on screen.
@@ -1131,65 +1359,42 @@ void RegisterOne(const HotkeyDef& h) {
     notify::PostCondition(notify::Sev::Warning, -1, L"hotkey", h.name, text);
 }
 
-// Some display with desktop gamma configured is in HDR now (a fresh DisplayConfig + DXGI query: a key press only).
-bool DesktopGammaDisplayInHdr() {
-    std::vector<int> configured;
-    {
-        std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
-        for (int i = 0; i < (int)g_gui.monitorSettings.size(); i++)
-            if (g_gui.monitorSettings[i].hdrMHC.desktopGammaEnabled) configured.push_back(i);
-    }
-    for (int i : configured) {
-        if (i >= (int)g_gui.monitors.size()) continue;
-        DisplayInfo di;
-        if (GetDisplayInfoForMonitor(i, di) && IsDisplayInHdrMode(di, g_gui.monitors[i])) return true;
-    }
-    return false;
+// Does the foreground window say which display the user is at? Only an application's window on ONE display does.
+// The desktop does not (the shell window, Progman / WorkerW: one window across every display — its centre is the
+// middle of the virtual desktop, so with nothing focused the hotkeys always hit the same display, whichever one the
+// user was at), nor the taskbar, nor a window that spans displays (its centre may sit on either, or on the seam).
+// `rc` receives the window's visible bounds.
+bool ForegroundWindowNamesOneDisplay(HWND fg, RECT& rc) {
+    if (!fg || IsIconic(fg) || fg == GetShellWindow()) return false;
+    wchar_t cls[64] = {};
+    if (GetClassNameW(fg, cls, 64) > 0 &&
+        (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 || wcscmp(cls, L"Shell_TrayWnd") == 0))
+        return false;
+    // The visible bounds, not GetWindowRect: a maximised or snapped window's invisible resize border overhangs its
+    // display by 7 px and more (it scales with the DPI) and would read as "spans the neighbour" on every such window.
+    if (FAILED(DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc))) && !GetWindowRect(fg, &rc))
+        return false;
+    if (rc.right <= rc.left || rc.bottom <= rc.top) return false;
+    if (IsZoomed(fg)) return true;   // maximised: on one display by definition
+    // Both corners, 4 px in (a window dragged a pixel or two over the seam still counts as on its display).
+    const LONG inset = 4;
+    if (rc.right - rc.left <= 2 * inset || rc.bottom - rc.top <= 2 * inset) return true;   // too small to span
+    const POINT topLeft = { rc.left + inset, rc.top + inset };
+    const POINT bottomRight = { rc.right - 1 - inset, rc.bottom - 1 - inset };
+    return MonitorFromPoint(topLeft, MONITOR_DEFAULTTONEAREST) == MonitorFromPoint(bottomRight, MONITOR_DEFAULTTONEAREST);
 }
 
-void ToggleDesktopGammaHotkey() {
-    switch (DecideGammaHotkey(AnyDesktopGammaConfigured(), DesktopGammaDisplayInHdr())) {
-    case GammaHotkey::NotSetUp:
-        ShowOSD(L"Desktop gamma: not set up");
-        return;
-    case GammaHotkey::NoHdrDisplay:
-        return;   // nothing visible to change (as before): SDR shows no desktop gamma
-    case GammaHotkey::Toggle:
-        break;
-    }
-    const bool newMode = !g_desktopGammaMode.load();
-    g_desktopGammaMode.store(newMode);
-    // The user's choice: the whitelist respects it.
-    g_userDesktopGammaMode.store(newMode);
-    // Toggled while a whitelisted app runs: the override lasts until that app exits.
-    if (g_gammaWhitelistActive.load()) {
-        std::lock_guard<std::mutex> lock(g_gammaWhitelistMutex);
-        g_gammaWhitelistOverrideProcess = g_gammaWhitelistMatch;
-        for (wchar_t& c : g_gammaWhitelistOverrideProcess) c = towlower(c);
-        g_gammaWhitelistMatch.clear();
-        g_gammaWhitelistUserOverride.store(true);
-        g_gammaWhitelistActive.store(false);
-        std::wcout << L"Gamma whitelist: user override active until " << g_gammaWhitelistOverrideProcess << L" exits"
-                   << std::endl;
-    }
-    SwapDgForAllMonitors(newMode);   // the HDR MHC profiles' variants with / without it
-    std::cout << "Gamma mode: " << (newMode ? "Desktop (2.2)" : "Content (sRGB)") << std::endl;
-    ShowOSD(newMode ? L"Gamma: 2.2" : L"Gamma: sRGB");
-    if (g_overlayWakeEvent) SetEvent(g_overlayWakeEvent);   // an overlay carrying desktop gamma (no profile) redraws
-}
-
-// The live display holding the focused window (its centre), else the cursor: the HDR hotkey's rule
-// (ToggleHdrOnFocusedMonitor). -1 = none of the live displays.
+// The live display holding the focused window (its centre) when that window names one display
+// (ForegroundWindowNamesOneDisplay), else the one the cursor is on: shared by the Desktop Gamma and FALD hotkeys
+// (ToggleDesktopGammaHotkey, ToggleFaldHotkey). -1 = none live.
 int FocusedLiveMonitor() {
     POINT pt = {};
     bool found = false;
-    if (HWND fg = GetForegroundWindow()) {
-        RECT rc;
-        if (!IsIconic(fg) && GetWindowRect(fg, &rc)) {
-            pt.x = (rc.left + rc.right) / 2;
-            pt.y = (rc.top + rc.bottom) / 2;
-            found = true;
-        }
+    RECT rc = {};
+    if (ForegroundWindowNamesOneDisplay(GetForegroundWindow(), rc)) {
+        pt.x = (rc.left + rc.right) / 2;
+        pt.y = (rc.top + rc.bottom) / 2;
+        found = true;
     }
     if (!found && !GetCursorPos(&pt)) return -1;
     const HMONITOR hm = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
@@ -1198,6 +1403,103 @@ int FocusedLiveMonitor() {
     for (size_t i = 0; i < g_gui.monitors.size() && i < g_gui.monitorSettings.size(); i++)
         if (g_gui.monitors[i] == hm) return (int)i;
     return -1;
+}
+
+void ToggleDesktopGammaHotkey() {
+    const int mon = FocusedLiveMonitor();
+    HMONITOR targetHmon = nullptr;
+    bool monDgConfigured = false;
+    bool monDgHotkeyOff = false;
+    if (mon >= 0) {
+        std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+        if (mon < (int)g_gui.monitors.size() && mon < (int)g_gui.monitorSettings.size()) {
+            targetHmon = g_gui.monitors[(size_t)mon];
+            monDgConfigured = g_gui.monitorSettings[(size_t)mon].hdrMHC.desktopGammaEnabled;
+            monDgHotkeyOff = g_gui.monitorSettings[(size_t)mon].hdrMHC.dgHotkeyOff;
+        }
+    }
+
+    // Fresh DisplayConfig + DXGI HDR query on the focused/cursor display (mirrors ToggleHdrOnFocusedMonitor).
+    bool monInHdr = false;
+    if (mon >= 0 && targetHmon) {
+        DisplayInfo di;
+        if (GetDisplayInfoForMonitor(mon, di) && IsDisplayInHdrMode(di, targetHmon)) monInHdr = true;
+    }
+
+    // Per-surface DWM hook SDR Gamma 2.2 (CP4): works whenever the focused/cursor display is in HDR,
+    // ignores the legacy global gamma whitelist, and live-toggles BoostSDRLuminance with zero MHC swap.
+    // This branch is taken while DWM applies the gamma or the switch is handing over
+    // (Cp4SuppressesGammaWhitelist), and ALWAYS while the user's pause is on: the pause is this branch's own state, so
+    // the same key must be what ends it — the legacy branch below would flip a display's MHC desktop gamma under a
+    // paused switch instead. With the switch on but nothing spliced (hook detached, a passive DLL, a rolled-back
+    // engage) the MHC variant is what is on screen, and the legacy branch toggles that.
+    const bool cp4Paused = g_dwmHookMode.load() && g_dwmHookSdrGamma22.load() &&
+                           g_sdrGammaHotkeyPaused.load(std::memory_order_acquire);
+    if (Cp4SuppressesGammaWhitelist() || cp4Paused) {
+        if (IsCalibrationOrLiveEditActive()) return;
+        if (mon < 0 || !monInHdr) return;
+        const bool newOn = g_sdrGammaHotkeyPaused.load(std::memory_order_acquire);
+        SetPerSurfaceSdrGammaLive(newOn);
+        std::cout << "Gamma mode (DWM hook): " << (newOn ? "Desktop (2.2)" : "Content (sRGB)") << std::endl;
+        ShowOSD(newOn ? L"Gamma: 2.2" : L"Gamma: sRGB", targetHmon);
+        return;
+    }
+
+    switch (DecideGammaHotkey(AnyDesktopGammaConfigured(), monInHdr)) {
+    case GammaHotkey::NotSetUp:
+        ShowOSD(L"Desktop gamma: not set up", targetHmon);
+        return;
+    case GammaHotkey::NoHdrDisplay:
+        return;   // focused/cursor display is not in HDR: nothing visible to change there
+    case GammaHotkey::Toggle:
+        break;
+    }
+    if (mon < 0 || !monDgConfigured) {
+        ShowOSD(L"Desktop gamma: not set up", targetHmon);
+        return;
+    }
+
+    const bool wasOn = g_desktopGammaMode.load() && !monDgHotkeyOff;
+    const bool newMode = !wasOn;
+    bool clearedWhitelistOverride = false;
+    if (newMode && g_gammaWhitelistActive.load()) {
+        std::lock_guard<std::mutex> lock(g_gammaWhitelistMutex);
+        g_gammaWhitelistOverrideProcess = g_gammaWhitelistMatch;
+        for (wchar_t& c : g_gammaWhitelistOverrideProcess) c = towlower(c);
+        g_gammaWhitelistMatch.clear();
+        g_gammaWhitelistUserOverride.store(true);
+        g_gammaWhitelistActive.store(false);
+        clearedWhitelistOverride = true;
+        std::wcout << L"Gamma whitelist: user override active until " << g_gammaWhitelistOverrideProcess << L" exits"
+                   << std::endl;
+    }
+
+    bool anyOnNow = false;
+    bool monHasProfile = false;
+    {
+        std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+        if (mon < (int)g_gui.monitorSettings.size()) {
+            MHCSettings& m = g_gui.monitorSettings[(size_t)mon].hdrMHC;
+            m.dgHotkeyOff = !newMode;
+            monHasProfile = m.enabled && !m.profileName.empty();
+        }
+        for (const auto& s : g_gui.monitorSettings) {
+            if (s.hdrMHC.desktopGammaEnabled && !s.hdrMHC.dgHotkeyOff) { anyOnNow = true; break; }
+        }
+    }
+    g_desktopGammaMode.store(anyOnNow);
+    g_userDesktopGammaMode.store(anyOnNow);
+
+    if (clearedWhitelistOverride) {
+        SwapDgForAllMonitors(anyOnNow);
+    } else if (monHasProfile) {
+        SwapMhcPermBits(mon, true, newMode ? MHCSettings::PERM_DG : 0, newMode ? 0 : MHCSettings::PERM_DG);
+    } else if (newMode) {
+        SwapDgForAllMonitors(true);
+    }
+    std::cout << "Gamma mode (monitor " << mon << "): " << (newMode ? "Desktop (2.2)" : "Content (sRGB)") << std::endl;
+    ShowOSD(newMode ? L"Gamma: 2.2" : L"Gamma: sRGB", targetHmon);
+    if (g_overlayWakeEvent) SetEvent(g_overlayWakeEvent);   // an overlay carrying desktop gamma (no profile) redraws
 }
 
 void ToggleFaldHotkey() {

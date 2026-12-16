@@ -30,6 +30,7 @@
 PFN_DCompositionWaitForCompositorClock g_pfnWaitForCompositorClock = nullptr;
 PFN_DCompositionGetFrameId g_pfnDCompGetFrameId = nullptr;
 PFN_DCompositionGetStatistics g_pfnDCompGetStatistics = nullptr;
+PFN_DCompositionGetTargetStatistics g_pfnDCompGetTargetStatistics = nullptr;
 
 void InitCompositorClock() {
     HMODULE hDcomp = GetModuleHandleW(L"dcomp.dll");
@@ -49,8 +50,11 @@ void InitCompositorClock() {
             GetProcAddress(hDcomp, "DCompositionGetFrameId");
         g_pfnDCompGetStatistics = (PFN_DCompositionGetStatistics)
             GetProcAddress(hDcomp, "DCompositionGetStatistics");
+        g_pfnDCompGetTargetStatistics = (PFN_DCompositionGetTargetStatistics)
+            GetProcAddress(hDcomp, "DCompositionGetTargetStatistics");
         if (g_pfnDCompGetFrameId && g_pfnDCompGetStatistics) {
-            std::cout << "Frame pacer: DComposition frame statistics API available" << std::endl;
+            std::cout << "Frame pacer: DComposition frame statistics API available"
+                      << (g_pfnDCompGetTargetStatistics ? " (+ per-target refreshCount)" : "") << std::endl;
         }
     }
 }

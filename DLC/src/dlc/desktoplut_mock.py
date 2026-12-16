@@ -7,6 +7,7 @@ import math
 import time
 from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -181,15 +182,60 @@ _FALD_STAR_KEYS: dict[str, tuple[float, float, bool, str]] = {
     "target_sigma": (0.0, 4.0, False, "target_sigma must be 0..4"),
     "keep_nits": (0.0, 10000.0, False, "keep_nits must be 0..10000 (0 = no floor)"),
 }
-_FALD_STAR_DEFAULTS: dict[str, Any] = {"enabled": False, "even": 0.8, "target_gain": 1.0, "target_sigma": 0.0, "keep_nits": 100.0, "even_reach": 8,
+_FALD_STAR_DEFAULTS: dict[str, Any] = {"enabled": False, "auto": True,
+                                       "even": 0.8, "target_gain": 1.0, "target_sigma": 0.0, "keep_nits": 100.0, "even_reach": 8,
                                        "cap_nits": 0.0, "strength": 1.0, "area_lo": 40.0, "area_hi": 160.0, "peak_hi": 0.0,
                                        "reach": 2, "nb_lo": 0.15, "nb_hi": 0.30}
+# STAR TUNING (the interface's AUTO / CUSTOM; pipe key `auto`): AUTO takes these five from the panel file
+# (shared/fald_starfield.h FaldStarfieldResolve = dlc.fald.starfield.resolve_auto); the stored numbers stay as they are.
+_FALD_STAR_GOVERNED = ("keep_nits", "even_reach", "area_lo", "area_hi", "reach")
 
 
 def _fald_star(entry: dict[str, Any] | None) -> dict[str, Any]:
-    """The pair's starfield settings (defaults where never set), ints for the two reaches."""
+    """The pair's STORED starfield settings (defaults where never set), ints for the two reaches."""
     st = {**_FALD_STAR_DEFAULTS, **((entry or {}).get("star") or {})}
-    return {k: (bool(v) if k == "enabled" else int(v) if k in ("even_reach", "reach") else float(v)) for k, v in st.items()}
+    return {k: (bool(v) if k in ("enabled", "auto") else int(v) if k in ("even_reach", "reach") else float(v)) for k, v in st.items()}
+
+
+@lru_cache(maxsize=16)
+def _fald_star_resolved_at(path: str, size: int, mtime_ns: int) -> dict[str, Any] | None:
+    """AUTO's numbers for the panel file as stamped, None when it is no usable one."""
+    try:        # the engine extra's numpy: without it (the dependency-free spine) no panel file can be read
+        from dlc.fald.panelfile import read_panel_file
+        from dlc.fald.starfield import resolve_auto_for_panel
+    except ImportError:
+        return None
+    try:
+        res = resolve_auto_for_panel(read_panel_file(path, strict_runtime=True))
+    except (OSError, ValueError):
+        return None
+    return {"keep_nits": res.keep_nits, "even_reach": res.even_reach, "area_lo": res.area_lo, "area_hi": res.area_hi,
+            "reach": res.reach, "span": res.span}
+
+
+def _fald_star_resolved(path: str) -> dict[str, Any] | None:
+    """C++ ``act::FaldStarFactsForFile`` + ``FaldStarfieldResolve``: read once per file stamp; None = no usable panel file."""
+    if not path:
+        return None
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return None
+    return _fald_star_resolved_at(str(path), st.st_size, st.st_mtime_ns)
+
+
+def _fald_star_effective(entry: dict[str, Any] | None) -> dict[str, Any]:
+    """C++ ``act::FaldStarEffectiveOf`` (state.get ``fald_star_effective``): the governed numbers in effect + the length scale
+    ``span`` (px) that follows from area_hi."""
+    star = _fald_star(entry)
+    if star["auto"]:
+        res = _fald_star_resolved(str((entry or {}).get("params_path") or ""))
+        if res is not None:
+            return {"source": "auto", **res}
+        return {"source": "fallback", "keep_nits": 100.0, "even_reach": 8, "area_lo": 40.0, "area_hi": 160.0, "reach": 2, "span": 12}
+    from dlc.fald.starfield import star_span
+    # (the stored numbers passed the pipe's ranges: C++'s clamp changes none of them)
+    return {"source": "custom", **{k: star[k] for k in _FALD_STAR_GOVERNED}, "span": star_span(star["area_hi"])}
 
 
 def _fald_file_problem(path: Path, is_hdr: bool, what: str) -> str | None:
@@ -231,7 +277,8 @@ def _fald_state_keys(entry: dict[str, Any] | None, enabled: bool = False, is_hdr
     # starfield balancing (2026-09-19, work guide S1; runtime.fald_starfield): the switch + every numeric field
     star = _fald_star(entry)
     out["fald_starfield"] = star["enabled"]
-    out.update({f"fald_star_{k}": v for k, v in star.items() if k != "enabled"})
+    out.update({f"fald_star_{k}": v for k, v in star.items() if k != "enabled"})   # fald_star_auto + the STORED numbers ...
+    out["fald_star_effective"] = _fald_star_effective(entry)                          # ... and the governed ones in effect
     # the always-on core's rule (shared/fald_core_mode.h): KC5 = 4, the only rule that ships (the A/B test modes, their
     # runtime.fald_core_mode and the flank fade's state fields went 2026-11-12)
     out["fald_core_mode"] = 4
@@ -1177,25 +1224,40 @@ class MockDesktopLutServer:
                             "settle_frames_60hz": settle})
         if method == "runtime.fald_starfield":
             # C++ DoFaldStarfield (2026-09-19, work guide S1): starfield balancing, partial updates, persisted per mode.
-            # Everything is validated before anything is stored; refusals word for word.
-            num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
-            en = params.get("enabled")
+            # Everything is validated before anything is stored; refusals word for word, in the C++ order.
+            num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+            en, au = params.get("enabled"), params.get("auto")
             if "enabled" in params and not isinstance(en, bool):
                 return DesktopLutResponse(ok=False, error="enabled must be a boolean")
+            if "auto" in params and not isinstance(au, bool):
+                return DesktopLutResponse(ok=False, error="auto must be a boolean")
             if "lift" in params:                    # retired 2026-10-26: refused, never silently ignored
                 return DesktopLutResponse(ok=False, error="lift was retired: the starfield only pulls peaks down")
             given: dict[str, Any] = {}
             for name, (lo, hi, integer, text) in _FALD_STAR_KEYS.items():
                 v = params.get(name)
-                if not num(v):
+                if v is None:
                     continue
-                if not (lo <= v <= hi) or (integer and v != int(v)):
+                if not num(v) or not (lo <= v <= hi) or (integer and v != int(v)):
                     return DesktopLutResponse(ok=False, error=text)
                 given[name] = int(v) if integer else float(v)
-            if "enabled" not in params and not given:
+            if "enabled" not in params and "auto" not in params and not given:
                 return DesktopLutResponse(ok=False, error="missing parameter: enabled, even, target_gain, target_sigma, keep_nits, even_reach, cap_nits, "
-                                                          "strength, area_lo, area_hi, peak_hi, reach, nb_lo or nb_hi")
-            st = {**_fald_star(fs), **given}
+                                                          "strength, area_lo, area_hi, peak_hi, reach, nb_lo, nb_hi or auto")
+            governed = any(k in given for k in _FALD_STAR_GOVERNED)
+            if au and governed:
+                return DesktopLutResponse(ok=False, error="auto cannot be combined with keep_nits, even_reach, area_lo, area_hi or reach")
+            st = _fald_star(fs)
+            if governed:                            # a client older than AUTO keeps its numbers: CUSTOM
+                st["auto"] = False
+            elif au is not None and au != st["auto"]:
+                # C++ act::SetFaldStarAuto: AUTO overwrites no stored number; CUSTOM starts from AUTO's while they are v1's
+                st["auto"] = au
+                if not au and all(abs(st[k] - _FALD_STAR_DEFAULTS[k]) <= 1e-3 for k in _FALD_STAR_GOVERNED):   # FaldStarIsV1Defaults
+                    res = _fald_star_resolved(str(fs.get("params_path") or ""))
+                    if res is not None:
+                        st.update({k: res[k] for k in _FALD_STAR_GOVERNED})
+            st.update(given)
             if "enabled" in params:
                 st["enabled"] = en
             if st["area_hi"] < st["area_lo"]:       # the pairs stay ordered after a partial update (the stored partner counts)

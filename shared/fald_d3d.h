@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "fald_panel.h"      // FaldPanelParams, FALD_CB_BYTES, FaldConvTableLayout
+#include "fald_starfield.h"  // FaldStarSpan (CB word 87)
 #include "fald_shader.h"     // FALD_ZONE_PART_BYTES
 #include "fald_change.h"     // FALD_ARGS_BYTES
 #include "fald_temporal.h"   // FaldTemporalSettings
@@ -55,16 +56,18 @@ inline bool FaldMakeRWTexture(ID3D11Device* dev, UINT w, UINT h, ID3D11Texture2D
     return true;
 }
 
-// The zone sweeps' slice partials (fald_shader.h ZonePart): `count` records (the caller sizes it with
-// FaldZonePartRecords), FALD_ZONE_PART_BYTES each, UAV only.
-inline bool FaldMakeZonePartBuffer(ID3D11Device* dev, UINT count, ID3D11Buffer** buf, ID3D11UnorderedAccessView** uav) {
+// Slice partials of a zone sweep (fald_shader.h ZonePart): `count` records, FALD_ZONE_PART_BYTES each. With `srv` the
+// buffer can also be read as an SRV: the fused star sweep's partials (starPart: u2 of its SLICE variant, t21 of its COMBINE
+// variant, whose eight UAV slots are taken), FaldStarPartRecords records.
+inline bool FaldMakeZonePartBufferSRV(ID3D11Device* dev, UINT count, ID3D11Buffer** buf, ID3D11UnorderedAccessView** uav,
+                                      ID3D11ShaderResourceView** srv) {
     static_assert(FALD_ZONE_PART_BYTES == 32u, "the HLSL's ZonePart is float4 + uint4");
     if (!dev) return false;
     const UINT stride = FALD_ZONE_PART_BYTES;
     D3D11_BUFFER_DESC bd = {};
     bd.ByteWidth = count * stride;
     bd.Usage = D3D11_USAGE_DEFAULT;
-    bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS | (srv ? D3D11_BIND_SHADER_RESOURCE : 0u);
     bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
     bd.StructureByteStride = stride;
     if (FAILED(dev->CreateBuffer(&bd, nullptr, buf))) return false;
@@ -72,7 +75,18 @@ inline bool FaldMakeZonePartBuffer(ID3D11Device* dev, UINT count, ID3D11Buffer**
     ud.Format = DXGI_FORMAT_UNKNOWN;
     ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
     ud.Buffer.NumElements = count;
-    return SUCCEEDED(dev->CreateUnorderedAccessView(*buf, &ud, uav));
+    if (FAILED(dev->CreateUnorderedAccessView(*buf, &ud, uav))) return false;
+    if (!srv) return true;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+    sd.Format = DXGI_FORMAT_UNKNOWN;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    sd.Buffer.FirstElement = 0;
+    sd.Buffer.NumElements = count;
+    return SUCCEEDED(dev->CreateShaderResourceView(*buf, &sd, srv));
+}
+// The statistic pass's and S0's partials (the caller sizes it with FaldZonePartRecords): UAV only.
+inline bool FaldMakeZonePartBuffer(ID3D11Device* dev, UINT count, ID3D11Buffer** buf, ID3D11UnorderedAccessView** uav) {
+    return FaldMakeZonePartBufferSRV(dev, count, buf, uav, nullptr);
 }
 
 // An immutable float buffer with an R32F view (the boost LUT, the conv kernel tables).
@@ -126,6 +140,38 @@ inline bool FaldMakeCounterBuffer(ID3D11Device* dev, UINT count, ID3D11Buffer** 
     ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
     ud.Buffer.NumElements = count;
     return SUCCEEDED(dev->CreateUnorderedAccessView(*buf, &ud, uav));
+}
+
+// A typed R32_UINT buffer the GPU writes (RWBuffer<uint>) and reads (Buffer<uint>), zeroed at creation: the fused star
+// graph's zone gate (starGate, FaldStarGateWords uints: t20 / the UAV slots of S2, S3 and the decide pass) and its zone
+// list (starList, one uint per zone: S3's u1, bound over t38 for round 0's star-list sweep). The zeros: as
+// FaldMakeCounterBuffer (a nothrow array at the build, freed before returning).
+inline bool FaldMakeTypedUintBuffer(ID3D11Device* dev, UINT count, ID3D11Buffer** buf, ID3D11UnorderedAccessView** uav,
+                                    ID3D11ShaderResourceView** srv) {
+    if (!dev || count == 0u) return false;
+    uint32_t* zero = new (std::nothrow) uint32_t[count]();
+    if (!zero) return false;
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = count * 4u;
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init = {};
+    init.pSysMem = zero;
+    const bool made = SUCCEEDED(dev->CreateBuffer(&bd, &init, buf));
+    delete[] zero;
+    if (!made) return false;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.Format = DXGI_FORMAT_R32_UINT;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    ud.Buffer.FirstElement = 0;
+    ud.Buffer.NumElements = count;
+    if (FAILED(dev->CreateUnorderedAccessView(*buf, &ud, uav))) return false;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+    sd.Format = DXGI_FORMAT_R32_UINT;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    sd.Buffer.FirstElement = 0;
+    sd.Buffer.NumElements = count;
+    return SUCCEEDED(dev->CreateShaderResourceView(*buf, &sd, srv));
 }
 
 // The touched-zone list (fald_shader.h zoneList, t38): a dynamic buffer of `count` uints the host maps per run / present.
@@ -248,8 +294,9 @@ inline std::string FaldAdapterKeyFromDevice(ID3D11Device* dev) {
 // ---------------------------------------------------------------------------------------------
 // The constant buffer (fald_shader.h FaldCB, FALD_CB_BYTES = 88 words)
 // ---------------------------------------------------------------------------------------------
-// The starfield balancing's clamped settings (CB words 52-65). The overlay fills it from FaldResources::star, the hook
-// from its sanitised DwmHookFaldTuning: the same values reach the CB in both.
+// The starfield balancing's clamped settings (CB words 52-65; word 87 = FaldStarSpan(areaHi) is derived here, never passed).
+// The overlay fills it from FaldResources::star, the hook from its sanitised DwmHookFaldTuning: the same values reach the CB
+// in both.
 struct FaldCBStar {
     float even = 0.0f, targetGain = 0.0f, capNits = 0.0f;
     float strength = 0.0f, areaLo = 0.0f, areaHi = 0.0f, peakHi = 0.0f;
@@ -274,6 +321,9 @@ struct FaldCBParams {
     float clkW[2] = { 0.0f, 0.0f };            // words 66 / 67
     float clkFactor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };   // words 68-71
     uint32_t runMode = 0;                      // word 79 (fald_change.h FaldRunModeWord)
+    // words 85 / 86, written only while starOn: the starfield's graph (0 = S0 + round 0's whole sweep, 1 = the fused graph,
+    // 2 = the fused graph on a HELD run) and the run's number for the zone stamps (+ 1 per run; fald_change.h)
+    uint32_t starFuse = 0, starRunSeq = 0;
 };
 
 static_assert(FALD_CB_BYTES / 4u >= 88u, "FaldFillCBWords writes words 0..87");
@@ -324,9 +374,14 @@ inline void FaldFillCBWords(const FaldCBParams& in, uint32_t out[FALD_CB_BYTES /
     // the zone lattice's extent (words 76/77; cols * cellW / rows * cellH for an integer pitch): the zones' own spans
     // (docs/fald-fractional-pitch.md); word 79: the run's path (fald_change.h FaldRunModeWord)
     u[76] = p.latW; u[77] = p.latH; u[78] = 0u; u[79] = in.runMode;
-    // the zone statistic (words 80-84; FLD5 = P10 ctxpow, every older file = the area law: the ctx words unread)
+    // the zone statistic (words 80-84; FLD5 = P10 ctxpow, every older file = the area law — ctxM0/ctxGLit/ctxFloor unread;
+    // ctxEps is also read by starfield S0/S0F's blended background on every file, defaulting to 0.05)
     u[80] = p.statKind; f[81] = p.ctxM0; f[82] = p.ctxGLit; f[83] = p.ctxFloor;
-    f[84] = p.ctxEps; u[85] = 0u; u[86] = 0u; u[87] = 0u;
+    f[84] = p.ctxEps;
+    // the fused star graph (words 85 / 86: fald_shader.h starFuse, starRunSeq) and the star passes' length scale in px
+    // (word 87: starSpan, from the areaHi in effect); all three 0 with the starfield off
+    u[85] = in.starOn ? in.starFuse : 0u; u[86] = in.starOn ? in.starRunSeq : 0u;
+    u[87] = in.starOn ? FaldStarSpan(sc.areaHi) : 0u;
 }
 
 // Write `words` into `cb` unless the buffer already holds them (shadow: what the last successful upload wrote). An
@@ -352,7 +407,9 @@ inline void FaldUploadCBIfChanged(ID3D11DeviceContext* ctx, ID3D11Buffer* cb, co
 //   the words  debugMode, pedMode, starOn, gainFused, convVariant, core2Mode (core2On ? core2Flags : 0)
 //              [, panelGen  — only when hasPanelGen],
 //   the star block (starBytes bytes at `star`; none when null),
-//   the temporal settings (FaldTemporalSettings, 12 bytes, no padding).
+//   the temporal settings (FaldTemporalSettings, 12 bytes, no padding)
+//   [, one word FALD_SETTINGS_KEY_FUSED — only while the starfield runs the fused graph (starFuse): switching graphs forces
+//   a full run, which is what makes the zone gate and the standing textures belong to one graph].
 // The key is compared only with the same host's previous key, never across hosts. The two hosts feed it differently,
 // and each keeps exactly the key it hashed before the extraction (a different key set would change which runs take the
 // full path):
@@ -365,7 +422,9 @@ struct FaldSettingsKeyIn {
     bool hasPanelGen = false; uint32_t panelGen = 0;
     const void* star = nullptr; size_t starBytes = 0;
     const FaldTemporalSettings* temporal = nullptr;   // required
+    bool starFuse = false;                            // the fused star graph runs (false = exactly the key without it)
 };
+static const uint32_t FALD_SETTINGS_KEY_FUSED = 0x46555345u;
 // The hook's star block, in the order it always hashed (two mixes of 44 + 8 bytes = one mix of these 52).
 struct FaldSettingsKeyStarHook {
     float f[11];   // even, targetGain, targetSigma, keepNits, capNits, strength, areaLo, areaHi, peakHi, nbLo, nbHi
@@ -384,5 +443,6 @@ inline unsigned long long FaldComputeSettingsKey(const FaldSettingsKeyIn& in) {
     FaldFnv1aMix(h, words, (in.hasPanelGen ? 7u : 6u) * sizeof(uint32_t));
     if (in.star && in.starBytes) FaldFnv1aMix(h, in.star, in.starBytes);
     if (in.temporal) FaldFnv1aMix(h, in.temporal, sizeof(*in.temporal));
+    if (in.starFuse) FaldFnv1aMix(h, &FALD_SETTINGS_KEY_FUSED, sizeof(FALD_SETTINGS_KEY_FUSED));
     return h;
 }

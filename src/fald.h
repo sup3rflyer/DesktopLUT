@@ -33,16 +33,20 @@ struct FaldResources;
 
 // Starfield balancing (EXPERIMENT, default off; work guide ticket S1). The complete rules: the header above
 // g_faldStarStatSource in fald_shader.h = the module docstring of DLC dlc/fald/starfield.py (the reference). In short:
-// a zone with star-like content (a small lit area ABOVE the zone's darkest pixel) has its peak pulled part of the way
+// a zone with star-like content (a small lit area ABOVE the zone's background, and no line) has its peak pulled part of the way
 // (`even`, log domain) toward the local TARGET = exp(mean + targetSigma std of ln peak) of the star-like peaks around it
 // (tapered window, flank zones of a straddling star excluded), never below keepNits, optionally under an absolute
 // ceiling (nothing is brightened: the lift was retired 2026-10-26); solid content protects its neighbourhood through a tapered field (`reach` zones fully, one more at
-// half) that is interpolated per pixel; per pixel ONE hue-preserving scale, only in zones that hold a speck, the zone
-// fields bilinear between zone centres. The balanced frame is what the rest of the layer sees (statistic rounds, boost
-// flags, Correct, output). Off = no resources, no dispatches, the shaders' results bit-identical. Limits of the two reaches:
-// FALD_STAR_EVEN_REACH_MAX (12) and FALD_STAR_REACH_MAX (4), in shared/fald_panel.h beside the one clamp both paths run.
+// half) that is interpolated per pixel; per pixel ONE hue-preserving scale, only as far as the pixel's own zone is a star
+// zone (its gate), the zone fields bilinear between zone centres. The balanced frame is what the rest of the layer sees
+// (statistic rounds, boost flags, Correct, output). Off = no resources, no dispatches, the shaders' results bit-identical.
+// AUTO (FaldStarfieldSettings::autoTune): areaLo / areaHi / reach / evenReach / keepNits come from the panel file
+// (shared/fald_starfield.h FaldStarfieldResolve), resolved by the HOST on either path — here per run (FaldRunPasses), for the
+// hook where the tuning tail is packed (dwm_inject.cpp); the passes and the DLL only ever see the values in effect.
+// Limits of the two reaches: FALD_STAR_EVEN_REACH_MAX (12) and FALD_STAR_REACH_MAX (4), in shared/fald_starfield.h beside
+// the one clamp both paths run.
 // Clamp every field to its documented range (NaN -> the default; area / neighbour pairs kept ordered lo <= hi):
-// shared/fald_panel.h FaldSanitizeStarfieldFields, the same clamp the hook applies to the tuning tail.
+// shared/fald_starfield.h FaldSanitizeStarfieldFields, the same clamp the hook applies to the tuning tail.
 void FaldStarfieldClamp(FaldStarfieldSettings& s);
 
 // Temporal drive state ("LED lag"): constants, the time law, the panel clock, the settle hold and the per-run
@@ -145,7 +149,8 @@ struct FaldResources : FaldTemporalState {   // the temporal bookkeeping fields:
     ID3D11Texture2D* fields0Tex = nullptr; ID3D11UnorderedAccessView* fields0UAV = nullptr; ID3D11ShaderResourceView* fields0SRV = nullptr;
     ID3D11Texture2D* gain0Tex = nullptr;  ID3D11UnorderedAccessView* gain0UAV = nullptr;  ID3D11ShaderResourceView* gain0SRV = nullptr;
     ID3D11Buffer* zoneListBuf = nullptr; ID3D11ShaderResourceView* zoneListSRV = nullptr;   // dynamic, cols * rows uints
-    ID3D11Buffer* changeFlagsBuf = nullptr; ID3D11UnorderedAccessView* changeFlagsUAV = nullptr;   // 3 uints, zeroed
+    ID3D11Buffer* changeFlagsBuf = nullptr; ID3D11UnorderedAccessView* changeFlagsUAV = nullptr;   // FALD_CHANGE_FLAGS + cols * rows
+                                           // uints, zeroed: the flags, then the fused star graph's zone stamps (fald_change.h)
     ID3D11Buffer* argsLateBuf = nullptr; ID3D11UnorderedAccessView* argsLateUAV = nullptr;   // the LATE arguments (fald_change.h)
     ID3D11Buffer* argsBuf = nullptr; ID3D11UnorderedAccessView* argsUAV = nullptr;   // FALD_ARGS_BYTES, raw, indirect
     uint32_t runMode = 0;                  // CB word 79 of the next FillCB (fald_shader.h runMode)
@@ -164,22 +169,39 @@ struct FaldResources : FaldTemporalState {   // the temporal bookkeeping fields:
     unsigned int zoneSlices = 1;
     ID3D11Buffer* zonePartBuf = nullptr; ID3D11UnorderedAccessView* zonePartUAV = nullptr;
     // starfield balancing: five zone textures (created on the first frame the option is on, released when it goes off;
-    // all cols x rows RGBA32F; channel layout = the rules header in fald_shader.h). S0 writes stat (peak, speck-zone
-    // flag, sparse, solid) and bg; S1 writes w (wt = target weight, wt * ln peak, flank flag, speck-zone flag) and plan2; S2 writes plan
+    // all cols x rows RGBA32F; channel layout = the rules header in fald_shader.h). S0 writes stat (peak, gate,
+    // sparse, solid) and bg; S1 writes w (wt = target weight, wt * ln peak, flank flag, gate) and plan2; S2 writes plan
     // (w0_field, ln target, 0, ln peak). The statistic rounds and the pixel pass read plan (t15) and plan2 (t18).
+    // gate: 0 = no star zone, 1 = fully one, continuous between.
     ID3D11Texture2D* starStatTex = nullptr; ID3D11UnorderedAccessView* starStatUAV = nullptr; ID3D11ShaderResourceView* starStatSRV = nullptr;
     ID3D11Texture2D* starWTex = nullptr;    ID3D11UnorderedAccessView* starWUAV = nullptr;    ID3D11ShaderResourceView* starWSRV = nullptr;
     ID3D11Texture2D* starPlanTex = nullptr; ID3D11UnorderedAccessView* starPlanUAV = nullptr; ID3D11ShaderResourceView* starPlanSRV = nullptr;
-    // bg = (ln b, the brightest pixel's index ly * zw + lx, lit sum, a_eff), b = the zone's darkest pixel (S0 -> S1;
-    // evidence in the dump)
+    // bg = (ln b, the brightest pixel's index ly * zw + lx, lit sum, area), b = the zone's background, area = the feature's
+    // lit area in px^2 after the cross-border probe (S0 -> S1; evidence in the dump)
     ID3D11Texture2D* starBgTex = nullptr;   ID3D11UnorderedAccessView* starBgUAV = nullptr;   ID3D11ShaderResourceView* starBgSRV = nullptr;
-    // plan2 = the second field texture the pixels read: (ln b, tapered protection `near`, speck-zone flag, w) — .xy
+    // plan2 = the second field texture the pixels read: (ln b, tapered protection `near`, gate, w) — .xy
     // bilinear (a pull never goes below the background; the protection is applied per pixel), .z nearest (own-zone gate)
     ID3D11Texture2D* starPlan2Tex = nullptr; ID3D11UnorderedAccessView* starPlan2UAV = nullptr; ID3D11ShaderResourceView* starPlan2SRV = nullptr;
+    // The FUSED star graph (the rules above g_faldStarFuseSource in fald_shader.h): S0 and round 0's statistic in one sweep,
+    // then round 0's balanced sweep over the zones Balance can change alone. Its buffers live and die with the textures above
+    // and are OPTIONAL: without them (or its shaders, or above FALD_STAR_FUSE_ZONES_MAX zones) the starfield runs unfused.
+    // starGate = per zone the threshold below which Balance is the identity, the word "some zone acts", per zone the act flag
+    // (FaldStarGateWords uints; S3 writes it, both statistic rounds and the pixel pass read it at t20); starList = the zones
+    // S3 lists for round 0's balanced sweep (bound over t38 there); starPart = S0F's slice partials (zones of several slices
+    // only: FaldStarPartRecords, u2 of the SLICE variant, t21 of the COMBINE one).
+    ID3D11Buffer* starGateBuf = nullptr; ID3D11UnorderedAccessView* starGateUAV = nullptr; ID3D11ShaderResourceView* starGateSRV = nullptr;
+    ID3D11Buffer* starListBuf = nullptr; ID3D11UnorderedAccessView* starListUAV = nullptr; ID3D11ShaderResourceView* starListSRV = nullptr;
+    ID3D11Buffer* starPartBuf = nullptr; ID3D11UnorderedAccessView* starPartUAV = nullptr; ID3D11ShaderResourceView* starPartSRV = nullptr;
+    uint32_t starRunSeq = 0;                 // CB word 86: the number of the run for the zone stamps, + 1 per fused run (held runs
+                                             // keep it), never 0 in one
+    uint32_t starFuse = 0;                   // CB word 85 of the current run: 0 unfused, 1 fused, 2 fused and held
     bool starOn = false;                     // the balancing runs this frame (setting on AND the textures exist): CB word 35
     bool starFailLogged = false;
     unsigned int starRetryCounter = 0;       // frames since the star textures failed to create (retry every ~300, like Build)
-    struct StarCB {                          // the clamped settings of the last FaldRunPasses (CB words 52-65, dump)
+    FaldStarPanelFacts starFacts;            // what AUTO reads of `params` (fald_panel.h FaldStarPanelFactsFrom): made once at
+                                             // Build — it walks kTrue —, {} (= the v1 numbers) after ReleaseAll
+    struct StarCB {                          // the settings IN EFFECT of the last FaldRunPasses: AUTO resolved, clamped (CB
+                                             // words 52-65, the settings key, the dump)
         float even = 0.8f, targetGain = 1.0f, capNits = 0.0f;
         float strength = 1.0f, areaLo = 40.0f, areaHi = 160.0f, peakHi = 0.0f;
         float nbLo = 0.15f, nbHi = 0.30f; uint32_t reach = 2, evenReach = 8;
@@ -231,6 +253,10 @@ struct FaldShaderSources {
     const char* common; const char* stat; const char* conv; const char* gain; const char* blur; const char* gainBlur;
     const char* panelClock; const char* starStat; const char* starWeight; const char* starPlan; const char* decide;
     const char* zoneCombineDefine; const char* pixel;
+    // the fused star graph (S0F with its two variants' defines, S3), optional: a set that leaves them null — the frozen one —
+    // has no such passes and its starfield runs unfused (FaldResources::starFuse 0)
+    const char* starFuse = nullptr; const char* starFuseSliceDefine = nullptr; const char* starFuseCombineDefine = nullptr;
+    const char* starList = nullptr;
 };
 FaldShaderSources FaldDefaultShaderSources();
 bool InitFaldShadersFrom(const FaldShaderSources& src);
@@ -310,7 +336,9 @@ enum FaldCorePass : unsigned int {
     FALD_PASS_STAR_S0 = 0, FALD_PASS_STAR_S1, FALD_PASS_STAR_S2, FALD_PASS_CLOCK,
     FALD_PASS_STAT0, FALD_PASS_CONV0, FALD_PASS_GAIN0, FALD_PASS_BLURH0, FALD_PASS_BLURV0, FALD_PASS_COPY0,
     FALD_PASS_STAT1, FALD_PASS_CONV1, FALD_PASS_GAIN1, FALD_PASS_BLURH1, FALD_PASS_BLURV1, FALD_PASS_COPY1,
-    FALD_PASS_COMMIT, FALD_PASS_PIXEL, FALD_PASS_DECIDE_S, FALD_PASS_DECIDE0, FALD_PASS_DECIDE1, FALD_PASS_COUNT
+    FALD_PASS_COMMIT, FALD_PASS_PIXEL, FALD_PASS_DECIDE_S, FALD_PASS_DECIDE0, FALD_PASS_DECIDE1,
+    FALD_PASS_STAR_S3,                     // the fused star graph's zone gate + list (its S0F counts as FALD_PASS_STAR_S0)
+    FALD_PASS_COUNT
 };
 const char* FaldCorePassName(unsigned int pass);
 struct FaldCorePassHook {
@@ -325,3 +353,12 @@ extern FaldCorePassHook* g_faldCorePassHook;
 // Set returns true when the list changed.
 bool FaldSetExemptRects(const std::vector<FaldExemptRect>& desktop);
 std::vector<FaldExemptRect> FaldExemptRects();
+
+// Hardware cursor rect & visibility query on a monitor (CP4): feeds cursor-zone awareness for FALD
+// without altering the frozen default FALD pipeline.
+struct FaldCursorHint {
+    bool visibleOnMonitor = false;
+    int left = 0, top = 0, right = 0, bottom = 0;   // monitor-local pixel rect, clamped to [0..monW, 0..monH]
+    int hotX = 0, hotY = 0;                         // monitor-local hotspot
+};
+bool QueryCursorRectOnMonitor(int monLeft, int monTop, int monW, int monH, FaldCursorHint& out);

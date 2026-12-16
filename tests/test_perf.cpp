@@ -698,6 +698,11 @@ TEST_CASE("perf: static shader cost table (DLUT_PERF_STATIC)") {
             { "fald.star_stat.cs", common + g_faldStarStatSource, "cs_5_0" },
             { "fald.star_weight.cs", common + g_faldStarWeightSource, "cs_5_0" },
             { "fald.star_plan.cs", common + g_faldStarPlanSource, "cs_5_0" },
+            // the fused star graph: S0 + round 0's statistic in one sweep (one-slice zones; its slice / combine pair), S3
+            { "fald.star_fuse.cs", common + g_faldStarFuseSource, "cs_5_0" },
+            { "fald.star_fuse_slice.cs", std::string(g_faldStarFuseSliceDefine) + common + g_faldStarFuseSource, "cs_5_0" },
+            { "fald.star_fuse_combine.cs", std::string(g_faldStarFuseCombineDefine) + common + g_faldStarFuseSource, "cs_5_0" },
+            { "fald.star_list.cs", common + g_faldStarListSource, "cs_5_0" },
             { "fald.panel_clock.cs", common + g_faldPanelClockSource, "cs_5_0" },
             { "fald.panel_clock_watch.cs", common + g_faldPanelClockWatchSource, "cs_5_0" },
         };
@@ -1867,7 +1872,7 @@ TEST_CASE("perf: the FALD layer as it ships, per pass (DLUT_PERF_FALD)") {
                         kind = FaldTestLastRunKind(m); args = FaldTestArgs(m); lateArgs = FaldTestLateArgs(m); gov = FaldTestCoreGovState(m);
                         FaldReturn(m);
                     }
-                    probe.Resolve(args, lateArgs, kind == 1u);
+                    probe.Resolve(args, lateArgs);
                     kinds[kind & 3u]++;
                     double sum = 0.0;
                     for (unsigned int p = 0; p < FALD_HP_COUNT; p++) {
@@ -2243,7 +2248,7 @@ TEST_CASE("perf: the FALD layer on a desktop's schedule, per content change (DLU
                     kind = FaldTestLastRunKind(m); args = FaldTestArgs(m); lateArgs = FaldTestLateArgs(m); o.settleLeft = FaldTestSettleLeft(m);
                     FaldReturn(m);
                 }
-                probe.Resolve(args, lateArgs, kind == 1u);
+                probe.Resolve(args, lateArgs);
                 o.costly = kind == 0u || probe.ran[FALD_HP_CONV0] || probe.ran[FALD_HP_CONV1];
                 if (trace && tracing) {
                     uint32_t wd[4] = {};

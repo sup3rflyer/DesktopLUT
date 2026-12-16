@@ -1,7 +1,8 @@
 """Starfield balancing in GPU order (work guide S1): the emulator's star passes + Balance (dlc/fald/gpuemu.py — the HLSL
-of src/fald_shader.h line for line, FULL resolution) against the reference ``starfield.balance_image`` (the model's
+of shared/fald_shader.h line for line, FULL resolution) against the reference ``starfield.balance_image`` (the model's
 scale-5 raster). Every pattern is raster-aligned (features >= 5 px): the centre pixel of each 5 x 5 block then has
-exactly the raster pixel's bilinear zone coordinates, so the two must agree there to float32 rounding. Also: the
+exactly the raster pixel's bilinear zone coordinates, so the two must agree there to float32 rounding. (The ``fine`` rig
+runs the reference at scale 1 too: every pixel compared, features of one pixel.) Also: the
 option off is the previous emulator bit for bit, and the HLSL / C++ text carries the reference's constants."""
 from __future__ import annotations
 
@@ -22,7 +23,7 @@ from dlc.fald.starfield import StarfieldParams, _bilinear_zones, balance_image  
 
 _SRC = Path(__file__).resolve().parents[2] / "src"
 _SHADER = _SRC.parent / "shared" / "fald_shader.h"   # shared by the overlay and the DWM hook since e7f542f
-_SHARED = _SRC.parent / "shared"                      # fald_panel.h: FALD_CB_BYTES (e7f542f)
+_SHARED = _SRC.parent / "shared"                      # fald_panel.h: FALD_CB_BYTES (e7f542f); fald_starfield.h: limits, span
 _HOOK = _SRC.parent / "dwm_hook" / "hook_fald.cpp"    # the DWM hook's passes, pass for pass the overlay's (src/fald.cpp)
 DIM, WHITE = 100.0, 1846.0
 
@@ -49,6 +50,16 @@ def rig(tmp_path_factory):
     p = _small_params()
     m = FaldModel(p)
     path = tmp_path_factory.mktemp("star") / "panel.bin"
+    export_panel_params(m, path)
+    return m, Emu(read_panel_file(path), width=p.width, height=p.height)
+
+
+@pytest.fixture(scope="module")
+def fine(tmp_path_factory):
+    """The same panel with the reference at FULL resolution (scale 1)."""
+    p = _small_params(scale=1)
+    m = FaldModel(p)
+    path = tmp_path_factory.mktemp("star_fine") / "panel.bin"
     export_panel_params(m, path)
     return m, Emu(read_panel_file(path), width=p.width, height=p.height)
 
@@ -90,7 +101,8 @@ def _assert_parity(rig, img, sp, rel=2e-5, native=False):
     assert np.allclose(st["peak"], ref["peak"], rtol=1e-6) and np.allclose(st["sparse"], ref["sparse"], atol=1e-4)
     assert np.allclose(st["b"], ref["b"], rtol=1e-6, atol=0) and np.allclose(st["solid"], ref["solid"], atol=2e-3)   # solid: LUT vs analytic drive
     # a_eff = (sum - b n) / (peak - b) in float32: the un-gated sum of a lit sky is large and the difference small
-    assert np.allclose(st["a_eff"], ref["a_eff"], rtol=2e-4, atol=0.05)
+    assert np.allclose(st["a_eff"], ref["a_eff"], rtol=2e-4, atol=0.05) and np.allclose(st["area"], ref["area"], rtol=2e-4, atol=0.05)
+    assert np.allclose(st["gate"], ref["gate"], atol=1e-3)                                # G = 10 x sparse, capped
     assert np.allclose(plan["w"], ref["w"], atol=1e-5) and np.allclose(plan["w_field"], ref["w_field"], atol=1e-5)
     assert np.allclose(plan["target"], ref["target"], rtol=1e-5)
     assert np.allclose(plan["near"], ref["near"], atol=2e-3) and np.array_equal(plan["spk"], ref["spk"])   # the tapered protection field, the flag
@@ -181,18 +193,93 @@ def test_dim_specks_and_the_sky_match_the_reference_and_are_never_brightened(rig
         assert np.all(out["img"] <= src)
 
 
-def test_a_one_pixel_ui_line_is_left_alone(rig):
-    """The bug that retired the lift (2026-10-26), at full resolution (the reference model works at 1/5 scale and cannot
-    draw a 1-px line): a 1-px line across an 80 x 45 zone covers 80 px^2, under area_hi 160, so its zones ARE speck
-    zones — and the lift raised dim UI dividers toward the 100-nit floor with a zone-graded gradient along the line.
-    With the shipped defaults a dim line, and the whole frame around it, is now bit-identical."""
-    m, emu = rig
-    nits = np.zeros((3, emu.H, emu.W))
+def _fine_scene(m, rects, nits, sky=0.0):
+    """100-400-nit 2 x 2 px stars in the outer zones of a full-resolution frame, ``rects`` (y, x, h, w) at ``nits`` inside."""
+    rng = np.random.default_rng(7)
+    g = np.full((m.h, m.w), float(sky))
+    for r in range(12):
+        for c in range(12):
+            if 3 <= r < 9 and 3 <= c < 9:
+                continue
+            y, x = r * 45 + rng.integers(4, 39), c * 80 + rng.integers(4, 74)
+            g[y:y + 2, x:x + 2] = np.exp(rng.uniform(np.log(100.0), np.log(400.0)))
+    shape = np.zeros(g.shape, dtype=bool)
+    for y, x, h, w in rects:
+        g[y:y + h, x:x + w] = nits
+        shape[y:y + h, x:x + w] = True
+    return np.repeat(g[None], 3, axis=0), shape
+
+
+def _fine_parity(fine, img, sp):
+    """As _assert_parity, every pixel of the frame compared."""
+    m, emu = fine
+    ref, out = balance_image(m, img, sp), emu.run(_scrgb(img, 1), fp16_out=False, star=sp)
+    st, plan, scale = out["star"]["stat"], out["star"]["plan"], out["star"]["scale"]
+    for k in ("b", "area", "a_eff", "peak"):
+        assert np.allclose(st[k], ref[k], rtol=2e-4, atol=0.05 if k in ("area", "a_eff") else 1e-9), k
+    assert np.allclose(st["sparse"], ref["sparse"], atol=1e-4) and np.allclose(st["gate"], ref["gate"], atol=1e-3)
+    assert np.array_equal(plan["flank"], ref["flank"]) and np.allclose(plan["w_field"], ref["w_field"], atol=1e-4)
+    lp = np.log(np.maximum(ref["peak"], 1e-12))
+    assert np.allclose(plan["ln_pk"], np.where(ref["gate"] >= 1, lp, plan["ln_t"] + ref["gate"] * (lp - plan["ln_t"])), atol=1e-3)
+    assert np.allclose(scale, ref["scale"], rtol=2e-4) and np.array_equal(scale == 1.0, ref["scale"] == 1.0)
+    return ref, out
+
+
+def test_a_one_pixel_ui_line_is_left_alone(fine):
+    """1-px UI strokes at full resolution. v1 took a line across an 80 x 45 zone (80 px^2, under area_hi 160) for a speck: the
+    lift raised dim dividers with a zone-graded gradient (retired 2026-10-26) and the pull darkened bright ones to x0.3. The
+    probe (v2) calls it a line: its zones are no star zones, and the line is bit-identical at any level."""
+    m, emu = fine
     y = 6 * 45 + 20
+    nits = np.zeros((3, emu.H, emu.W))
     nits[:, y, 80:880] = 12.0                                                           # a 12-nit divider across 10 zones
     out = emu.run(emu.nits_to_scrgb(nits), fp16_out=False, star=StarfieldParams())
-    assert out["star"]["stat"]["spk"][6, 1:11].all()                                    # still classified as specks ...
-    assert np.array_equal(out["img"], out["star"]["src"])                               # ... and never touched
+    assert out["star"]["stat"]["a_eff"][6, 1:11] == pytest.approx(80.0, rel=1e-5)
+    assert not out["star"]["stat"]["spk"][6].any() and np.array_equal(out["img"], out["star"]["src"])
+    for nits in (300.0, 1000.0):
+        for rects in ([(y, 5 * 80 - 60, 1, 220)], [(y, 4 * 80 - 8, 1, 108)],                  # through 3 zones / with 8-px stubs
+                      [(200, 330, 1, 200), (299, 330, 1, 200), (200, 330, 100, 1), (200, 529, 100, 1)]):       # a window border
+            img, shape = _fine_scene(m, rects, nits)
+            ref, out = _fine_parity(fine, img, StarfieldParams())
+            assert np.array_equal(out["img"][:, shape], out["star"]["src"][:, shape]), (nits, rects)
+            assert out["star"]["scale"].min() < 0.9                                     # the stars around it are balanced
+
+
+@pytest.mark.parametrize("sky", [0.0, 5.0])
+def test_small_shapes_match_the_reference_at_every_pixel(fine, sky):
+    """Stars of 2 .. 14 px, on zone corners and borders, dashes between star and line, a blob leaving the size range (a gate
+    between 0 and 1), and a dead pixel on a lit sky."""
+    m, _ = fine
+    y, x = 6 * 45, 6 * 80
+    partial = 0
+    for rects in ([(y + 20, x + 40, 2, 2)], [(y - 3, x - 3, 6, 6)], [(y + 15, x - 5, 10, 10)], [(y + 12, x + 65, 12, 13)],
+                  [(y + 12, x + 66, 13, 12)], [(y + 12, x + 66, 14, 14)], [(y + 20, x + 20, 1, 16)], [(y + 20, x - 10, 1, 20)],
+                  [(y + 20, x + 20, 2, 2), (y + 20, x + 52, 2, 2)]):
+        img, _ = _fine_scene(m, rects, 1000.0, sky)
+        if sky:
+            img[:, y + 40, x + 5] = 0.0                                                 # a dead pixel in the shape's zone
+        ref, out = _fine_parity(fine, img, StarfieldParams())
+        g = out["star"]["stat"]["gate"]
+        partial += int(np.any((g > 0.0) & (g < 1.0)))
+    assert partial >= 1
+
+
+def test_the_probe_at_a_fractional_pitch_walks_the_frame_not_the_zone(tmp_path):
+    """Zones of unequal size (word 31, docs/fald-fractional-pitch.md): the same shapes get the same probe readings as at a
+    whole-pixel pitch, wherever the zone borders fall."""
+    export_panel_params(FaldModel(_small_params()), tmp_path / "frac.bin", frame=(1001, 547))     # 83.42 x 45.58-px zones
+    emu = Emu(read_panel_file(tmp_path / "frac.bin"), width=1001, height=547)
+    assert emu.fractional and len(set(emu.zw)) == 2
+    x6, y6 = emu.ox + emu.x_edges[6], emu.oy + emu.y_edges[6]
+    for rects, h, v, gate in (([(y6 - 3, x6 - 3, 6, 6)], 6, 6, 1.0), ([(y6 + 20, x6 - 60, 1, 120)], 25, 1, 0.0)):
+        nits = np.zeros((3, emu.H, emu.W))
+        for y, x, hh, ww in rects:
+            nits[:, y:y + hh, x:x + ww] = 1000.0
+        st = emu.star_stat(nits, StarfieldParams())
+        lit = st["peak"] > 0.0
+        assert lit.sum() >= 2 and np.all(st["gate"][lit] == gate)
+        if gate:
+            assert np.allclose(st["area"][lit], 0.78539816 * h * v, rtol=1e-6)          # the whole star in each of its zones
 
 
 def test_a_star_next_to_a_solid_window_is_protected(rig):
@@ -379,7 +466,7 @@ def test_dim_lattice_gradient_and_flat_zones_match_the_reference(rig):
     st = out["star"]["stat"]
     assert st["sparse"][3, 3] > 0.9 and st["sparse"][0, 0] == 0.0 and st["sparse"][11, 11] == 0.0   # dim star / gradient / flat
     assert st["a_eff"][11, 11] == 0.0                                                                # flat: the quotient is never formed
-    assert st["sparse"][5, 5] == pytest.approx(ref["sparse"][5, 5], abs=1e-4) and 0.85 < st["sparse"][5, 5] < 0.95
+    assert st["sparse"][5, 5] == pytest.approx(ref["sparse"][5, 5], abs=1e-4) and 0.97 < st["sparse"][5, 5] < 0.99   # (v1: 0.92)
 
 
 def test_a_window_on_a_lit_sky_protects_and_the_pull_stops_at_the_background(rig):
@@ -474,12 +561,13 @@ def test_grainy_sky_matches_the_reference_and_only_star_pixels_change(rig, sky, 
 
 @pytest.mark.parametrize("sky", [0.0, 1.0, 5.0])
 def test_soft_star_profile_is_monotone_in_the_emulator(rig, sky):
-    """E at full resolution: an 1800-nit 5-px core, a 50 % cross, 20 % diagonals, a 5 % outer cross."""
+    """E at full resolution: an 1800-nit 5-px core, a 49 % cross (just below the probe's half level: 25 px² across, 99 px² of
+    light), 20 % diagonals, a 5 % outer cross."""
     m, _ = rig
     img = _field(m, outliers=(), sky=sky)
     y, x = 5 * m.ch + m.ch // 2, 5 * m.cw + m.cw // 2
     groups = [[(0, 0)], [(0, 1), (0, -1), (1, 0), (-1, 0)], [(1, 1), (1, -1), (-1, 1), (-1, -1)], [(0, 2), (0, -2), (2, 0), (-2, 0)]]
-    for frac, g in zip((1.0, 0.5, 0.2, 0.05), groups):
+    for frac, g in zip((1.0, 0.49, 0.2, 0.05), groups):
         for dy, dx in g:
             img[:, y + dy, x + dx] = max(1800.0 * frac, sky)
     for sp in (SP(), SP(area_lo=100.0, area_hi=400.0)):
@@ -748,6 +836,7 @@ def test_clamp_star_is_the_cpp_clamp():
 # ------------------------------------------------------------------------------------------------ HLSL / C++ mirrors
 @pytest.mark.skipif(not _SHADER.exists(), reason="DesktopLUT C++ tree not next to DLC")
 def test_hlsl_star_passes_mirror_the_reference():
+    from dlc.fald import starfield as _sf
     src = _SHADER.read_text(encoding="utf-8")
     part = lambda name: re.search(name + r' = R"\((.*?)\)";', src, re.S).group(1)
     common, stat, pixel = part("g_faldCommonSource"), part("g_faldStatSource"), part("g_faldPixelSource")
@@ -762,14 +851,14 @@ def test_hlsl_star_passes_mirror_the_reference():
     # the pull stops at the interpolated zone background and never ends above the pixel itself
     assert "outM = max(outM, min(bPx, safe));" in bal
     assert "if (!(m > 0.0f)) return img;" in bal and "if (!(wPx > 0.0f)) return img;" in bal
-    # the protection is interpolated on its own and applied per pixel; the own-zone gate is a NEAREST load of the flag
+    # the protection is interpolated on its own and applied per pixel; the own-zone gate G is a NEAREST load, a factor on the weight
     assert "float2 p2 = starPlan2Tex.SampleLevel(linearClamp, uv, 0).xy;" in bal
-    assert "float wPx = plan.x * (1.0f - StarSmooth(starNbLo, starNbHi, p2.y));" in bal
+    assert "float wPx = gate * plan.x * (1.0f - StarSmooth(starNbLo, starNbHi, p2.y));" in bal
     # the zone index in INTEGER math (as view 9; the zone of the pixel's centre at a possibly fractional pitch,
     # docs/fald-fractional-pitch.md), the cheap early-outs (black pixel, own-zone gate) BEFORE the two taps
     assert "uint2 zone = ZoneOfPixel(px);" in bal
     assert "return uint2(((2u * l.x + 1u) * cols) / (2u * latW), ((2u * l.y + 1u) * rows) / (2u * latH));" in common
-    assert "if (!(starPlan2Tex.Load(int3((int2)zone, 0)).z > 0.5f)) return img;" in bal
+    assert "float gate = starPlan2Tex.Load(int3((int2)zone, 0)).z;" in bal and "if (!(gate > 0.0f)) return img;" in bal
     assert bal.index("if (!(m > 0.0f)) return img;") < bal.index("starPlan2Tex.Load(") < bal.index("starPlanTex.SampleLevel(")
     # the MONOTONE pull: threshold T' = lerp(ln max(t, b + SPECK_LO span), ln t, g); no gate inside the exponent
     assert "float g = StarSmooth(FALD_STAR_GATE_LO, FALD_STAR_GATE_HI, tPx / bPx);" in bal
@@ -800,37 +889,63 @@ def test_hlsl_star_passes_mirror_the_reference():
     assert "max(abs(2 * lx - ((int)zw - 1)) * (int)zh, abs(2 * ly - ((int)zh - 1)) * (int)zw)" in sstat
     assert "if (StarBetter(gMaxAll[tid.x], gArg[tid.x], gMaxAll[tid.x + stride], gArg[tid.x + stride], zw, zh)) {" in sstat
     assert "uint zw = ZoneEdgeX(cx + 1u) - x0, zh = ZoneEdgeY(cy + 1u) - y0;" in sstat
-    assert "bool speck = span > max(FALD_STAR_FLAT_ABS, FALD_STAR_FLAT_REL * peakAll);" in sstat
-    assert "float aEff = speck ? (sumAll0 - b * cnt) / max(span, 1e-12f) : 0.0f;" in sstat
-    assert "(has && speck) ? 1.0f - StarSmooth(starAreaLo, starAreaHi, aEff) : 0.0f" in sstat
+    # v2: the sum of ln s runs for every panel file, whatever its drive statistic; the fused sweep S0F holds the same zone rule
+    sfuse = part("g_faldStarFuseSource")
     # (2026-10-22: the two outputs are formed first and compared with the previous values on the partial path)
-    assert "float4 bgV = float4(log(max(b, 1e-12f)), (gCount[0] != 0u) ? (float)gArg[0] : 0.0f, total, aEff);" in sstat
     assert "starBgOut[uint2(cx, cy)] = bgV;" in sstat and "starStatOut[uint2(cx, cy)] = statV;" in sstat
-    # the speck-zone flag (lit peak above its own background) travels S0 -> S1 -> S2; carry and peak field key on it
-    assert "float4 statV = float4(peak, (has && speck && aEff < starAreaHi) ? 1.0f : 0.0f, sparse, solid);" in sstat   # (compared, then stored)
+    for sweep in (sstat, sfuse):
+        for line in (
+                "lnS += log(max(s, bgEps));",
+                # the blended background
+                "const float gm = (cntU != 0u) ? exp(gLnS[0] / cnt) : 0.0f;",
+                "const float b = (cntU != 0u) ? max(gMin[0], 0.75f * max(gm - 4.0f * bgEps, 0.0f)) : 0.0f;",
+                "const bool speck = dSpan > max(FALD_STAR_FLAT_ABS, FALD_STAR_FLAT_REL * peakAll);",
+                "const float aEff = speck ? (sumAll0 - b * cnt) / max(dSpan, 1e-12f) : 0.0f;",
+                # the cross-run probe: from the brightest pixel +x, -x, +y, -y, at most 2 starSpan px, inside lattice and frame
+                "const bool needProbe = has && speck && aEff < starAreaHi && starSpan > 0u;",
+                f"const uint pN = min(2u * starSpan, {gpuemu.STAR_PROBE_MAX}u);",
+                "const int qx = ax + ((dir == 0u) ? (int)stp : ((dir == 1u) ? -(int)stp : 0));",
+                "const int qy = ay + ((dir == 2u) ? (int)stp : ((dir == 3u) ? -(int)stp : 0));",
+                "qx >= (int)originX && qx < (int)(originX + latW) && qy >= (int)originY && qy < (int)(originY + latH)",
+                "const float thr = b + 0.5f * dSpan;", "if (ps2 < thr) break;",
+                "const float own = 1.0f - StarSmooth(FALD_STAR_PROBE_F0, FALD_STAR_PROBE_F1, mxRun / max(peakAll, 1e-12f));",
+                "const float lineF = own * StarSmooth((float)starSpan, (float)(2u * starSpan), max(h, v));",
+                "area = max(aEff, own * 0.78539816f * h * v);",
+                "(has && speck) ? (1.0f - StarSmooth(starAreaLo, starAreaHi, area)) * lineFactor : 0.0f;",
+                "StarSmooth(starPeakHi, 2.0f * starPeakHi, peak)",
+                # the zone gate G travels S0 -> S1 -> S2 and to Balance; carry, peak field and weight follow it
+                "const float gate = saturate(FALD_STAR_GATE_INV * sparse);",
+                "const float4 statV = float4(peak, gate, sparse, solid);",
+                "const float4 bgV = float4(log(max(b, 1e-12f)), (cntU != 0u) ? (float)arg0 : 0.0f, total, area);"):
+            assert line in sweep, line
+    for name, emu_v, ref_v, want in (("PROBE_F0", gpuemu.STAR_PROBE_F0, _sf.PROBE_F0, 1.25),
+                                     ("PROBE_F1", gpuemu.STAR_PROBE_F1, _sf.PROBE_F1, 2.0),
+                                     ("GATE_INV", gpuemu.STAR_GATE_INV, _sf.GATE_INV, 10.0)):
+        hlsl = float(re.search(rf"static const float FALD_STAR_{name} = ([0-9.]+)f;", common).group(1))
+        assert hlsl == emu_v == ref_v == want, name
+    assert _sf.PI_4 == 0.78539816
     # S1: flank zones carry no target weight (wt), keep their w (plan2.w)
     assert "starWOut[id.xy] = float4(wt, wt * log(max(st.r, 1e-12f)), flank ? 1.0f : 0.0f, st.g);" in sweight
     assert "float wt = flank ? 0.0f : w / (1.0f + partners);" in sweight                # equal-peak partners share one vote
-    # the flank test in each zone's OWN size: this zone's (zw0 / zh0) for its edge, the neighbour's (zw1 / zh1) for its index
-    assert "(lx >= zw0 - FALD_STAR_FLANK_PX && nx < FALD_STAR_FLANK_NEAR_PX)" in sweight
-    assert "(lx < FALD_STAR_FLANK_PX && nx >= zw1 - FALD_STAR_FLANK_NEAR_PX)" in sweight
-    assert "(ly >= zh0 - FALD_STAR_FLANK_PX && ny < FALD_STAR_FLANK_NEAR_PX)" in sweight
-    assert "(ly < FALD_STAR_FLANK_PX && ny >= zh1 - FALD_STAR_FLANK_NEAR_PX)" in sweight
+    # the flank test in each zone's OWN size: this zone's (zw0 / zh0) for its edge, the neighbour's (zw1 / zh1) for its index;
+    # starSpan (CB word 87 = star_span(area_hi), 12 px at the v1 area_hi) behind that edge
+    assert "(lx >= zw0 - FALD_STAR_FLANK_PX && nx < (int)starSpan)" in sweight
+    assert "(lx < FALD_STAR_FLANK_PX && nx >= zw1 - (int)starSpan)" in sweight
+    assert "(ly >= zh0 - FALD_STAR_FLANK_PX && ny < (int)starSpan)" in sweight
+    assert "(ly < FALD_STAR_FLANK_PX && ny >= zh1 - (int)starSpan)" in sweight
+    assert "(abs(lx - nx) <= (int)starSpan)" in sweight and "(abs(ly - ny) <= (int)starSpan)" in sweight
     assert "int nx = (int)(k1 % (uint)zw1), ny = (int)(k1 / (uint)zw1);" in sweight
     assert "if (!(np_ >= st.r && np_ > 0.0f)) continue;" in sweight
     assert "if (okx && oky) { if (np_ > st.r) flank = true; else partners += 1.0f; }" in sweight
     assert f"static const int FALD_STAR_FLANK_PX = {gpuemu.STAR_FLANK_PX};" in common
-    assert f"static const int FALD_STAR_FLANK_NEAR_PX = {gpuemu.STAR_FLANK_NEAR_PX};" in common
-    from dlc.fald import starfield as _sf
-    assert (_sf.FLANK_PX, _sf.FLANK_NEAR_PX) == (gpuemu.STAR_FLANK_PX, gpuemu.STAR_FLANK_NEAR_PX) == (2, 12)
-    assert "bool spk = sw.a > 0.5f;" in splan and "wsum += t.r * k; wl += t.g * k;" in splan
+    assert _sf.FLANK_PX == gpuemu.STAR_FLANK_PX == 2 and "FLANK_NEAR_PX" not in src and _sf.star_span(160.0) == 12
+    assert "float gate = sw.a;" in splan and "wsum += t.r * k; wl += t.g * k;" in splan
     assert "float k = (float)(E + 1 - max(abs(dx), abs(dy))) / (float)(E + 1);" in splan           # the tapered target window
     # the carry is on w0 = sparse * strength (the protection is NOT baked into the interpolated weight)
     # (2026-10-22, fald/core-speed: S2 stages starWTex's window in groupshared gW; .a of the staged texel = starWTex's)
     assert "s3 += starStatTex.Load(int3(x, y, 0)).b; n3 += gW[((int)tid.y + E + ey) * 40 + (int)tid.x + E + ex].a;" in splan
     assert "gW[ay * 40 + ax] = starWTex.Load(int3(x, y, 0));" in splan and "GroupMemoryBarrierWithGroupSync();" in splan
     assert "float carry = s3 * starStrength / max(n3, 1.0f) * (1.0f - StarSmooth(starNbLo, starNbHi, st.a));" in splan
-    assert "StarSmooth(starPeakHi, 2.0f * starPeakHi, peak)" in sstat
     assert "(1.0f - sparse) * DriveOf(min(peak, total / area0))" in sstat
     # S1: the TAPERED protection field over chebyshev distance <= reach + 1, k = clamp((reach + 1 - d) / 2, 0, 1)
     assert "int R = (int)starReach + 1;" in sweight
@@ -844,8 +959,11 @@ def test_hlsl_star_passes_mirror_the_reference():
     assert "target = exp(mean + starTargetSigma * sqrt(var)) * starTargetGain;" in splan
     assert splan.index("target = max(target, starKeepNits);") < splan.index("if (starCapNits > 0.0f) target = min(target, starCapNits);")
     assert "target = min(target, white);" in splan and "max(wsum" not in splan                      # <= white, no quotient floor
-    assert "float wField = spk ? st.b * starStrength : carry;" in splan and "starLift" not in splan
-    assert "starPlanOut[id.xy] = float4(wField, lnT, 0.0f, spk ? lp : lnT);" in splan
+    # blended by G, with G = 1 an explicit branch (a lerp at 1 is not bit-exact)
+    assert "float ownW = st.b * starStrength;" in splan and "starLift" not in splan
+    assert "float wField = (gate >= 1.0f) ? ownW : lerp(carry, ownW, gate);" in splan
+    assert "float lnPk = (gate >= 1.0f) ? lp : lerp(lnT, lp, gate);" in splan
+    assert "starPlanOut[id.xy] = float4(wField, lnT, 0.0f, lnPk);" in splan
     # C++ order: the plan of the source frame first, then the layer
     c = (_SRC / "fald.cpp").read_text(encoding="utf-8")
     # (2026-10-22: the full path's calls; the partial path runs S0 on the touched zones and the plan by the decide pass)
@@ -854,15 +972,18 @@ def test_hlsl_star_passes_mirror_the_reference():
     h = (_SRC / "fald.h").read_text(encoding="utf-8")
     panel_h = (_SHARED / "fald_panel.h").read_text(encoding="utf-8")
     assert "FALD_CB_BYTES = 352" in panel_h        # 88 words since the P10 statistic (FLD5, 2026-12-15)
-    assert f"FALD_STAR_EVEN_REACH_MAX = {gpuemu.STAR_EVEN_REACH_MAX}" in panel_h and f"FALD_STAR_REACH_MAX = {gpuemu.STAR_REACH_MAX}" in panel_h
+    star_h = (_SHARED / "fald_starfield.h").read_text(encoding="utf-8")     # the limits + the AUTO resolver (moved out of fald_panel.h)
+    assert '#include "fald_starfield.h"' in panel_h
+    assert f"FALD_STAR_EVEN_REACH_MAX = {gpuemu.STAR_EVEN_REACH_MAX};" in star_h and f"FALD_STAR_REACH_MAX = {gpuemu.STAR_REACH_MAX};" in star_h
+    assert (_sf.EVEN_REACH_MAX, _sf.REACH_MAX) == (gpuemu.STAR_EVEN_REACH_MAX, gpuemu.STAR_REACH_MAX)
     # ... and the DWM hook (acb94f5): the same order, the same t15 / t18 bindings, the same reach limits
     hk = _HOOK.read_text(encoding="utf-8")
     hrun = hk[hk.index("bool FaldRun("):]
     assert hrun.index("if (!partial) RunStar(m);") < hrun.index("if (!partial) RunStat(m, 0);")   # (the full path's calls)
     assert "m->starOn ? m->starPlanSRV : nullptr" in hk and "m->starOn ? m->starPlan2SRV : nullptr" in hk
     assert "FaldSanitizeStarfieldFields(" in c and "FaldSanitizeStarfieldFields(" in hk
-    assert "if (reach > FALD_STAR_REACH_MAX) reach = FALD_STAR_REACH_MAX;" in panel_h
-    assert "if (evenReach > FALD_STAR_EVEN_REACH_MAX) evenReach = FALD_STAR_EVEN_REACH_MAX;" in panel_h
+    assert "if (reach > FALD_STAR_REACH_MAX) reach = FALD_STAR_REACH_MAX;" in star_h
+    assert "if (evenReach > FALD_STAR_EVEN_REACH_MAX) evenReach = FALD_STAR_EVEN_REACH_MAX;" in star_h
 
 
 def test_every_reference_parameter_reaches_the_emulator():

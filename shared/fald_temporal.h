@@ -156,7 +156,18 @@ struct FaldTemporalState {
     bool clkTargetFromContent = false;       // a run with new content committed the target since the last clock run
     bool clkRestKnown = false;               // clock run clkRestSeq was at rest (a readback: a few runs late)
     unsigned long long clkRestRuns = 0;      // the clock runs readbacks reported at rest (the log, the tests)
+    // CP4: optional hardware scanout refresh counter from DCompositionGetTargetStatistics
+    // Note: `clkUsingHwRefresh` sits in the 7-byte alignment padding after `hwRefreshValid` (zero struct growth).
+    bool hwRefreshValid = false;
+    bool clkUsingHwRefresh = false;
+    unsigned long long hwRefreshLast = 0;
 };
+
+// Hardware-refresh-index step (CP4): when DCompositionGetTargetStatistics supplies the display's exact
+// hardware `refreshCount`, step the panel clock directly on exact hardware scanout parity (`hwRefreshCount & 1`)
+// with zero QPC rounding drift. Returns true on a seeding run, false on an advancing run (mirrors FaldPanelClockStep).
+bool FaldPanelClockStepHwRefresh(FaldTemporalState* r, unsigned long long hwRefreshCount,
+                                 float closure, int parity, float refreshMs);
 
 // Per-run bookkeeping of the panel clock (the caller passes the run's QPC time): applies the reset rules and the time
 // law above to stateValid / clkOriginQpc / clkGridMs / clkLockRuns / clkIndex / clkElapsed / clkSeeded / clkFactor /

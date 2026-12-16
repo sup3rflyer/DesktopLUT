@@ -3,6 +3,8 @@
 
 #include <algorithm>
 
+int g_faldStarFuseOverride = -1;
+
 // The shaders' ZoneOfPixel for one axis: the zone a lattice-local pixel's CENTRE lies in (fald_shader.h; fald_panel.h
 // FaldZoneOfPixel is its C++ twin, kept inline here so this file stays standalone).
 static unsigned int ZoneOf(unsigned int local, unsigned int count, unsigned int extent) {
@@ -11,7 +13,7 @@ static unsigned int ZoneOf(unsigned int local, unsigned int count, unsigned int 
 
 bool FaldTouchedZones(const FaldChangeRect* rects, int numRects, unsigned int originX, unsigned int originY, unsigned int latW,
                       unsigned int latH, unsigned int cols, unsigned int rows, unsigned int maxZones, std::vector<uint32_t>& out,
-                      std::vector<uint8_t>* scratch) {
+                      std::vector<uint8_t>* scratch, unsigned int inflatePx) {
     out.clear();
     if (cols == 0 || rows == 0 || latW == 0 || latH == 0) return false;
     // The per-zone seen marks: no heap in the steady state (this runs in DWM's present). A lattice up to
@@ -31,12 +33,15 @@ bool FaldTouchedZones(const FaldChangeRect* rects, int numRects, unsigned int or
         seen = ownSeen.data();
     }
     unsigned int n = 0;
+    const int64_t x0 = (int64_t)originX, y0 = (int64_t)originY, x1 = x0 + (int64_t)latW, y1 = y0 + (int64_t)latH;
+    const int64_t grow = (int64_t)inflatePx;
     for (int i = 0; i < numRects; i++) {
-        // clip to the lattice (half-open), in lattice-local pixels
-        const long long l = std::max<long long>(rects[i].left, (long long)originX) - (long long)originX;
-        const long long t = std::max<long long>(rects[i].top, (long long)originY) - (long long)originY;
-        const long long r = std::min<long long>(rects[i].right, (long long)originX + latW) - (long long)originX;
-        const long long b = std::min<long long>(rects[i].bottom, (long long)originY + latH) - (long long)originY;
+        if (rects[i].left >= rects[i].right || rects[i].top >= rects[i].bottom) continue;   // an empty rect stays empty, grown or not
+        // grow, then clip to the lattice (half-open), in lattice-local pixels
+        const int64_t l = std::max<int64_t>((int64_t)rects[i].left - grow, x0) - x0;
+        const int64_t t = std::max<int64_t>((int64_t)rects[i].top - grow, y0) - y0;
+        const int64_t r = std::min<int64_t>((int64_t)rects[i].right + grow, x1) - x0;
+        const int64_t b = std::min<int64_t>((int64_t)rects[i].bottom + grow, y1) - y0;
         if (r <= l || b <= t) continue;
         const unsigned int c0 = ZoneOf((unsigned int)l, cols, latW), c1 = ZoneOf((unsigned int)(r - 1), cols, latW);
         const unsigned int r0 = ZoneOf((unsigned int)t, rows, latH), r1 = ZoneOf((unsigned int)(b - 1), rows, latH);

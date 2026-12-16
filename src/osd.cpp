@@ -69,13 +69,21 @@ LRESULT CALLBACK OSDWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     return DefWindowProc(hwnd, msg, wParam, lParam);
 }
 
-void ShowOSD(const wchar_t* text) {
+void ShowOSD(const wchar_t* text, HMONITOR targetMon) {
     if (!g_osdHwnd || !g_gui.hwndMain) return;
 
-    // Pick the active monitor (foreground window's monitor, falling back to primary)
-    HWND fg = GetForegroundWindow();
-    HMONITOR hMon = fg ? MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY)
-                       : MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    // Pick the target monitor: explicit monitor first, else foreground window (non-minimized), else mouse cursor.
+    HMONITOR hMon = targetMon;
+    if (!hMon) {
+        HWND fg = GetForegroundWindow();
+        if (fg && !IsIconic(fg)) {
+            hMon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
+        } else {
+            POINT pt = {};
+            hMon = GetCursorPos(&pt) ? MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY)
+                                     : MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+        }
+    }
     MONITORINFO mi = { sizeof(mi) };
     RECT work = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
     if (hMon && GetMonitorInfoW(hMon, &mi)) work = mi.rcWork;

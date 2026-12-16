@@ -12,12 +12,18 @@
 #include "gui.h"
 #include "mhc_preview.h"   // MhcPreviewHolds
 #include "mhc_fallback.h"  // ResolveMhcStandingDisplay
+#include "desktoplut_ipc_server.h" // IsCalibrationSessionActive
+#include "uninstall_win.h"         // uninst::UninstallRan: no MHC swap after a remove-everything
 #include "fald.h"
 #include "lut.h"   // LoadLUT + SerializeBinaryLut: the staged LUT is the host's parse
 #include "../shared/dwm_hook_lut_bin.h"   // the staged LUT's format and name (.dlut)
 #include "dwmcore_scan.h"   // the pre-flight: the hook's anchor patterns in the on-disk dwmcore
+#include "dwm_symbol_resolver.h" // 3-tier symbol resolver -> luts\resolution.dat
+#include "whitelist.h"      // IsMonitorVrrPassthrough
+#include "displayconfig.h"  // QueryDisplayColorMode: authoritative ACM SDR detection
 #include "../shared/dwm_hook_paths.h"
 #include "../shared/dwm_hook_security.h"
+#include "../shared/cat16_warmth.h"
 #include "dwm_hook_staging.h"   // the hook folder (%ProgramData%\DesktopLUT) and the by-handle file operations
 
 #define WIN32_LEAN_AND_MEAN
@@ -28,6 +34,8 @@
 #include <dxgi1_6.h>
 #include <dwmapi.h>                    // DwmFlush: the FALD settle kicker's composition pacing
 #pragma comment(lib, "dwmapi.lib")
+#include <wtsapi32.h>                  // WTSEnumerateProcessesW: session-matched dwm.exe PID without SeDebugPrivilege
+#pragma comment(lib, "Wtsapi32.lib")
 #include <iostream>
 #include <string>
 #include <vector>
@@ -59,6 +67,28 @@ static std::atomic<bool> g_hookDllLoadedByUs{ false };
 // live since (dwm_hook_config.h, "FALD panel file live delivery"). Under g_dwmInjectMutex. Reset by every injection
 // (the DLL starts over from the staged files) and when the shared memory closes. What the hook HOLDS follows its
 // verdicts (FaldPanelTrack, shared/fald_panel_live.h); what the host WANTS there is the file it staged or sent last.
+// Parsed lattice + starfield facts of a hook panel file, computed ONCE from the in-memory bytes when staged or
+// delivered (never re-read from disk under g_dwmInjectMutex).
+struct HookFaldPanelInfo {
+    bool ok = false;
+    unsigned int cols = 0, rows = 0, sub = 0, wt = 0, ht = 0, we = 0, he = 0;
+    FaldStarPanelFacts starFacts;
+};
+
+static HookFaldPanelInfo ParseHookFaldPanelInfo(const void* data, size_t bytes) {
+    HookFaldPanelInfo out;
+    if (!data || bytes == 0) return out;
+    FaldPanelParams p;
+    std::string err;
+    if (!ParseFaldPanelParams(data, bytes, p, err)) return out;
+    out.cols = p.cols; out.rows = p.rows; out.sub = p.sub;
+    out.wt = 2 * p.reachTrueC + 1; out.ht = 2 * p.reachTrueR + 1;
+    out.we = 2 * p.reachEstC + 1; out.he = 2 * p.reachEstR + 1;
+    out.starFacts = FaldStarPanelFactsFrom(p);
+    out.ok = true;
+    return out;
+}
+
 struct HookFaldPanel {
     int left = 0, top = 0;
     bool hdr = false;
@@ -68,6 +98,10 @@ struct HookFaldPanel {
     bool wantStampValid = false;
     uint64_t wantHash = 0;                      // its content (a touch-only mtime change re-delivers nothing)
     bool wantHashValid = false;
+    HookFaldPanelInfo baseInfo;                 // parsed from the bytes of track.basePath (last staged or APPLIED file)
+    HookFaldPanelInfo heldInfo;                 // parsed from the bytes the DLL currently holds (staged, INGESTED, or APPLIED)
+    HookFaldPanelInfo sentInfo;                 // parsed from the bytes of the active/in-flight delivery (reverts to heldInfo on failure)
+    uint32_t infoEpoch = 0;                     // host-wide monotonic stamp (++g_faldPanelInfoEpoch) whenever active info changes
     unsigned long long badSize = 0, badMtime = 0;   // a re-export the host refused (not re-read until it changes)
     bool badValid = false;
     unsigned badPolls = 0;                      // polls that found that same refused stamp (warned once)
@@ -80,6 +114,7 @@ struct HookFaldPanel {
 static std::vector<HookFaldPanel> g_hookFaldPanels;
 static uint32_t g_faldPanelGenCounter = 0;      // host-wide, never 0 on the wire (section names carry our pid too)
 static uint32_t g_faldPanelEpoch = 0;
+static uint32_t g_faldPanelInfoEpoch = 0;       // host-wide monotonic epoch for HookFaldPanel::infoEpoch (never repeats across re-injections)
 static FaldPanelFallbackGuard g_faldPanelFallbacks;   // one fallback re-injection per failed file stamp, ever
 
 static void CloseHookFaldPanelSection(HookFaldPanel& e) {
@@ -108,8 +143,8 @@ static HookFaldPanel& HookFaldPanelAt(int left, int top, bool hdr) {
     return g_hookFaldPanels.back();
 }
 
-// The injected set names, for (left, top) and `hdr`, the panel file the hook holds there. An entry left with no file at
-// all stages nothing: DwmHookStagingSetsEqual treats it as absent. g_dwmInjectMutex held.
+// The injected set names, for (left, top) and `hdr`, the panel file / 3D LUT the hook holds there. An entry left
+// with no file at all stages nothing: DwmHookStagingSetsEqual treats it as absent. g_dwmInjectMutex held.
 static void SetInjectedFaldPath(int left, int top, bool hdr, const std::wstring& path) {
     DwmHookMonitorLUT* entry = nullptr;
     for (DwmHookMonitorLUT& e : g_injectedSet)
@@ -122,6 +157,71 @@ static void SetInjectedFaldPath(int left, int top, bool hdr, const std::wstring&
         entry = &g_injectedSet.back();
     }
     (hdr ? entry->hdrFaldPath : entry->sdrFaldPath) = path;
+}
+
+static void SetInjectedLutPath(int left, int top, bool hdr, const std::wstring& path) {
+    DwmHookMonitorLUT* entry = nullptr;
+    for (DwmHookMonitorLUT& e : g_injectedSet)
+        if (e.left == left && e.top == top) { entry = &e; break; }
+    if (!entry) {
+        if (path.empty()) return;
+        DwmHookMonitorLUT e;
+        e.left = left; e.top = top;
+        g_injectedSet.push_back(e);
+        entry = &g_injectedSet.back();
+    }
+    (hdr ? entry->hdrLutPath : entry->sdrLutPath) = path;
+}
+
+static std::wstring GetInjectedLutPath(int left, int top, bool hdr) {
+    for (const DwmHookMonitorLUT& e : g_injectedSet)
+        if (e.left == left && e.top == top) return hdr ? e.hdrLutPath : e.sdrLutPath;
+    return L"";
+}
+
+// Hot 3D LUT deliveries held by the resident hook, per (position, mode). Under g_dwmInjectMutex.
+// Reset on every injection (the DLL starts over from the staged .dlut files) and when shared memory closes.
+struct HookLiveLut {
+    int left = 0, top = 0;
+    bool hdr = false;
+    uint32_t gen = 0;              // the generation the shared config publishes here (0 = none: withdrawn after a
+                                   // timeout, the hook is back on what it staged until the owed re-injection)
+    HANDLE section = nullptr;
+    DwmHookLutBlob* view = nullptr;
+    bool pending = false;          // awaiting DLL ackGen == gen
+    unsigned polls = 0;            // watchdog ticks elapsed without ack
+    bool fallbackOwed = false;     // refused or timed out -> caller re-injects
+    std::wstring sentPath;         // path published in `gen` (empty = clear)
+    std::wstring prevPath;         // path held prior to `gen` (restored on refusal/timeout)
+    // What DwmHookLutAckStatus answers once the verdict is folded in (the section is closed then, and `gen` may be
+    // withdrawn): the last generation delivered here and its verdict (DWM_HOOK_LUT_ACK_NONE while it is pending).
+    uint32_t sentGen = 0;
+    uint32_t verdict = DWM_HOOK_LUT_ACK_NONE;
+};
+static std::vector<HookLiveLut> g_hookLiveLuts;
+static uint32_t g_liveLutGenCounter = 0;
+// Every generation up to this one was delivered to a hook whose shared memory has been torn down since (a stop or a
+// re-injection: ResetHookLiveLuts). Such a delivery can no longer be acknowledged: DwmHookLutAckStatus says REFUSED.
+static uint32_t g_liveLutTornDownGen = 0;
+
+static void CloseHookLiveLutSection(HookLiveLut& e) {
+    if (e.view) { UnmapViewOfFile(e.view); e.view = nullptr; }
+    if (e.section) { CloseHandle(e.section); e.section = nullptr; }
+}
+
+static void ResetHookLiveLuts() {
+    for (HookLiveLut& e : g_hookLiveLuts) CloseHookLiveLutSection(e);
+    g_hookLiveLuts.clear();
+    g_liveLutTornDownGen = g_liveLutGenCounter;
+}
+
+static HookLiveLut& HookLiveLutAt(int left, int top, bool hdr) {
+    for (HookLiveLut& e : g_hookLiveLuts)
+        if (e.left == left && e.top == top && e.hdr == hdr) return e;
+    HookLiveLut e;
+    e.left = left; e.top = top; e.hdr = hdr;
+    g_hookLiveLuts.push_back(e);
+    return g_hookLiveLuts.back();
 }
 
 // ---------------------------------------------------------------------------
@@ -248,25 +348,29 @@ static bool OpenDllObjectTrusted(const wchar_t* name)
 }
 
 // RAII guard to ensure RevertToSelf() is always called on scope exit.
+// `active`: the thread wears an impersonation token of either kind. `isSystemToken`: that token is another process's
+// NT AUTHORITY\SYSTEM token (ElevateToSystemFallback) — true ONLY then. The usual token is this process's own
+// (ImpersonateSelf with SeDebugPrivilege enabled, TryEnableThreadSeDebugPrivilege): the same user, so work that must
+// never run as SYSTEM (dbghelp's PDB lookup in the hook folder's symbol cache) is still allowed under it.
 struct SystemImpersonationGuard {
     bool active = false;
+    bool isSystemToken = false;
     ~SystemImpersonationGuard() { if (active) RevertToSelf(); }
-    void engage() { active = true; }
-    void disengage() { if (active) { RevertToSelf(); active = false; } }
+    void engage(bool systemToken = false) { active = true; isSystemToken = systemToken; }
+    void disengage() { if (active) { RevertToSelf(); active = false; } isSystemToken = false; }
 };
 
-// Elevate the current thread to SYSTEM by impersonating lsass.exe's token.
-//
-// Why SYSTEM: dwm.exe (Window Manager\DWM-<n>) is not ours to open. Its process DACL grants SYSTEM and its own
-// account, so an elevated administrator's OpenProcess(PROCESS_ALL_ACCESS) on it — needed for VirtualAllocEx /
-// WriteProcessMemory / CreateRemoteThread (LoadLibraryW, FreeLibrary) and the module snapshot — needs either SYSTEM or
-// an ENABLED SeDebugPrivilege. This code has done the former since the first injector (ported from dwm_lut's
-// Injector.cs, 8e48718); it never enables SeDebugPrivilege. The September 2026 audit (F04.3, decision D8) recommends
-// SeDebugPrivilege + a direct OpenProcess instead — lsass token theft trips EDR heuristics and breaks where LSA
-// protection (RunAsPPL) refuses the token — but that is not verified on 25H2 yet, and nothing in the hook folder needs
-// it: the folder and every file in it are made by the host as ITSELF (the impersonation is dropped for that part of
-// InjectDwmHook), so the token is used only while dwm.exe is opened and its threads are created. Not removed on a
-// guess: replacing it needs the on-target check the audit names (hardware test plan, sec-staging report).
+// Verify an opened token's user SID is NT AUTHORITY\SYSTEM (S-1-5-18), locale-independent.
+static bool TokenIsLocalSystem(HANDLE hToken)
+{
+    BYTE tokenUserBuf[256]{};
+    DWORD needed = 0;
+    if (!GetTokenInformation(hToken, TokenUser, tokenUserBuf, sizeof(tokenUserBuf), &needed))
+        return false;
+    PSID tokenSid = reinterpret_cast<TOKEN_USER*>(tokenUserBuf)->User.Sid;
+    return EqualSid(tokenSid, DwmHookSidSystem()) != FALSE;
+}
+
 static bool IsSystem32Image(HANDLE hProcess, const wchar_t* exeName)
 {
     wchar_t sysDir[MAX_PATH]{};
@@ -280,92 +384,217 @@ static bool IsSystem32Image(HANDLE hProcess, const wchar_t* exeName)
     return _wcsicmp(name, expected.c_str()) == 0;
 }
 
-static std::wstring ElevateToSystem()
+// Enable SeDebugPrivilege ONLY on a thread impersonation token (via ImpersonateSelf + OpenThreadToken),
+// never permanently on the process token so child processes (DLC workers, tools) do not inherit it enabled.
+// Caller engages `impGuard` on success so RevertToSelf() drops the thread token when dwm.exe access ends.
+static bool TryEnableThreadSeDebugPrivilege()
 {
-    // Find real %SystemRoot%\System32\lsass.exe in Session 0 (never trust a decoy lsass.exe).
-    auto pids = FindProcessesByName(L"lsass.exe");
-    if (pids.empty())
-        return L"Failed to find lsass.exe process";
-
-    HANDLE hProcess = nullptr;
-    for (DWORD pid : pids) {
-        DWORD sessionId = (DWORD)-1;
-        if (!ProcessIdToSessionId(pid, &sessionId) || sessionId != 0) continue;
-        HANDLE cand = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (!cand) continue;
-        if (IsSystem32Image(cand, L"lsass.exe")) {
-            hProcess = cand;
-            break;
-        }
-        CloseHandle(cand);
-    }
-    if (!hProcess)
-        return L"Failed to open System32\\lsass.exe: " + GetLastErrorString();
-
+    if (!ImpersonateSelf(SecurityImpersonation)) return false;
     HANDLE hToken = nullptr;
-    if (!OpenProcessToken(hProcess, TOKEN_DUPLICATE | TOKEN_IMPERSONATE | TOKEN_QUERY, &hToken)) {
-        std::wstring err = L"Failed to open lsass process token: " + GetLastErrorString();
-        CloseHandle(hProcess);
-        return err;
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, FALSE, &hToken)) {
+        RevertToSelf();
+        return false;
     }
-    CloseHandle(hProcess);
-
-    // Explicitly duplicate to SecurityImpersonation level for full SYSTEM access
-    HANDLE hDupToken = nullptr;
-    if (!DuplicateTokenEx(hToken, TOKEN_ALL_ACCESS, nullptr,
-                          SecurityImpersonation, TokenImpersonation, &hDupToken)) {
-        std::wstring err = L"Failed to duplicate SYSTEM token: " + GetLastErrorString();
-        CloseHandle(hToken);
-        return err;
+    LUID luid{};
+    bool ok = false;
+    if (LookupPrivilegeValueW(nullptr, SE_DEBUG_NAME, &luid)) {
+        TOKEN_PRIVILEGES tp{};
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Luid = luid;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        if (AdjustTokenPrivileges(hToken, FALSE, &tp, sizeof(tp), nullptr, nullptr) &&
+            GetLastError() == ERROR_SUCCESS) {
+            ok = true;
+        }
     }
     CloseHandle(hToken);
+    if (!ok) RevertToSelf();
+    return ok;
+}
 
-    if (!SetThreadToken(nullptr, hDupToken)) {
-        std::wstring err = L"Failed to set impersonation token: " + GetLastErrorString();
-        CloseHandle(hDupToken);
-        return err;
-    }
-    CloseHandle(hDupToken);
-
-    // Verify we're SYSTEM by checking the token SID (locale-independent).
-    // GetUserName() returns localized account names on non-English Windows,
-    // but the SYSTEM SID (S-1-5-18) is always the same.
-    {
-        HANDLE hThreadToken = nullptr;
-        if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &hThreadToken)) {
-            RevertToSelf();
-            return L"Failed to open thread token for SYSTEM check: " + GetLastErrorString();
-        }
-
-        BYTE tokenUserBuf[256]{};
-        DWORD needed = 0;
-        BOOL ok = GetTokenInformation(hThreadToken, TokenUser, tokenUserBuf, sizeof(tokenUserBuf), &needed);
-        CloseHandle(hThreadToken);
-
-        if (!ok) {
-            RevertToSelf();
-            return L"Failed to get token user info: " + GetLastErrorString();
-        }
-
-        SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
-        PSID systemSid = nullptr;
-        if (!AllocateAndInitializeSid(&ntAuth, 1, SECURITY_LOCAL_SYSTEM_RID,
-                                       0, 0, 0, 0, 0, 0, 0, &systemSid)) {
-            RevertToSelf();
-            return L"Failed to create SYSTEM SID: " + GetLastErrorString();
-        }
-
-        PSID tokenSid = reinterpret_cast<TOKEN_USER*>(tokenUserBuf)->User.Sid;
-        bool isSystem = EqualSid(tokenSid, systemSid);
-        FreeSid(systemSid);
-
-        if (!isSystem) {
-            RevertToSelf();
-            return L"Impersonation succeeded but token is not SYSTEM";
+// Check whether the current token can directly open a live dwm.exe with PROCESS_ALL_ACCESS
+// and snapshot its modules.
+static bool CanAccessDwmDirectly()
+{
+    auto dwmPids = FindProcessesByName(L"dwm.exe");
+    if (dwmPids.empty()) return true;   // nothing to open yet; caller handles empty list
+    for (DWORD pid : dwmPids) {
+        HANDLE hProc = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
+        if (!hProc) continue;
+        const bool isDwm = IsSystem32Image(hProc, L"dwm.exe");
+        CloseHandle(hProc);
+        if (!isDwm) continue;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+        if (snap != INVALID_HANDLE_VALUE) {
+            CloseHandle(snap);
+            return true;
         }
     }
+    return false;
+}
 
-    return {};
+// Fallback SYSTEM impersonation when SeDebugPrivilege is unavailable or stripped.
+// Never opens lsass.exe (which trips EDR heuristics and fails under LSA RunAsPPL).
+// Instead tries verified %SystemRoot%\System32\ non-PPL SYSTEM processes whose token
+// user SID is S-1-5-18 and actually grants OpenProcess access to dwm.exe (skipping restricted service tokens).
+static std::wstring ElevateToSystemFallback()
+{
+    struct Candidate {
+        const wchar_t* exe;
+        bool requireSession0;
+    };
+    static const Candidate kCandidates[] = {
+        { L"winlogon.exe", false },
+        { L"spoolsv.exe",  true  },
+        { L"svchost.exe",  true  },
+    };
+
+    for (const Candidate& cand : kCandidates) {
+        auto pids = FindProcessesByName(cand.exe);
+        for (DWORD pid : pids) {
+            if (cand.requireSession0) {
+                DWORD sessionId = (DWORD)-1;
+                if (!ProcessIdToSessionId(pid, &sessionId) || sessionId != 0) continue;
+            }
+            HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (!hProcess) continue;
+            if (!IsSystem32Image(hProcess, cand.exe)) {
+                CloseHandle(hProcess);
+                continue;
+            }
+            HANDLE hToken = nullptr;
+            if (!OpenProcessToken(hProcess, TOKEN_DUPLICATE | TOKEN_IMPERSONATE | TOKEN_QUERY, &hToken)) {
+                CloseHandle(hProcess);
+                continue;
+            }
+            CloseHandle(hProcess);
+            if (!TokenIsLocalSystem(hToken)) {
+                CloseHandle(hToken);
+                continue;
+            }
+
+            HANDLE hDupToken = nullptr;
+            const BOOL dupOk = DuplicateTokenEx(hToken, TOKEN_ALL_ACCESS, nullptr,
+                                                SecurityImpersonation, TokenImpersonation, &hDupToken);
+            CloseHandle(hToken);
+            if (!dupOk || !hDupToken) continue;
+
+            const BOOL setOk = SetThreadToken(nullptr, hDupToken);
+            CloseHandle(hDupToken);
+            if (!setOk) continue;
+
+            // Double-check thread token SID is S-1-5-18 AND can actually open dwm.exe (reject restricted service tokens).
+            HANDLE hThreadToken = nullptr;
+            bool usable = false;
+            if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &hThreadToken)) {
+                usable = TokenIsLocalSystem(hThreadToken) && CanAccessDwmDirectly();
+                CloseHandle(hThreadToken);
+            }
+            if (usable) {
+                std::wcout << L"[DWM Hook] Fallback SYSTEM impersonation via System32\\" << cand.exe << L" OK" << std::endl;
+                return {};
+            }
+            RevertToSelf();
+        }
+    }
+
+    return L"Failed to obtain SeDebugPrivilege or a usable non-PPL SYSTEM token (winlogon/spoolsv/svchost): " + GetLastErrorString();
+}
+
+// Acquire access to dwm.exe: prefer thread-scoped SeDebugPrivilege + direct OpenProcess (PPL-safe, no token theft,
+// dropped automatically via impGuard / RevertToSelf so child processes never inherit it); fall back to non-PPL
+// SYSTEM impersonation only if direct access is denied.
+static std::wstring AcquireDwmAccess(SystemImpersonationGuard& impGuard)
+{
+    if (TryEnableThreadSeDebugPrivilege()) {
+        if (CanAccessDwmDirectly()) {
+            impGuard.engage(/*systemToken=*/false);   // this process's own token, SeDebugPrivilege enabled
+            std::wcout << L"[DWM Hook] Direct dwm.exe access via thread-scoped SeDebugPrivilege OK" << std::endl;
+            return {};
+        }
+        RevertToSelf();
+    }
+    std::wcout << L"[DWM Hook] Direct dwm.exe access unavailable, falling back to non-PPL SYSTEM impersonation..." << std::endl;
+    std::wstring err = ElevateToSystemFallback();
+    if (err.empty()) impGuard.engage(/*systemToken=*/true);   // the ONLY path that wears a SYSTEM token
+    return err;
+}
+
+// Machine-wide hook ownership mutex (Global\DesktopLUT_DwmHook_Owner).
+// Prevents two elevated DesktopLUT instances in different sessions (Fast User Switching / RDP)
+// from colliding on Global\DesktopLUT_DwmHook_Config or mutually ejecting each other's DLL.
+// Held on a dedicated owner thread (Win32 mutexes have thread affinity) and released cleanly on uninject
+// or automatically abandoned by the kernel if this process exits/crashes.
+static HANDLE g_hookOwnerThread = nullptr;
+static HANDLE g_hookOwnerReady = nullptr;
+static HANDLE g_hookOwnerRelease = nullptr;
+static std::atomic<int> g_hookOwnerHeld{ 0 };   // 1 = held by this process, -1 = held by another session / failed
+
+static DWORD WINAPI HookOwnerThreadProc(LPVOID)
+{
+    bool existed = false;
+    HANDLE m = CreateHookObject(
+        DwmHookObjectKind::HostOnlyMutex, L"DWM hook ownership mutex",
+        [](SECURITY_ATTRIBUTES* sa) { return CreateMutexW(sa, FALSE, L"Global\\DesktopLUT_DwmHook_Owner"); },
+        &existed);
+    bool held = false;
+    if (m) {
+        const DWORD w = WaitForSingleObject(m, 0);
+        held = (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED);
+    }
+    g_hookOwnerHeld.store(held ? 1 : -1);
+    SetEvent(g_hookOwnerReady);
+    if (!held) {
+        if (m) CloseHandle(m);
+        return 0;
+    }
+    WaitForSingleObject(g_hookOwnerRelease, INFINITE);
+    ReleaseMutex(m);
+    CloseHandle(m);
+    g_hookOwnerHeld.store(0);
+    return 0;
+}
+
+// Must be called under g_dwmInjectMutex.
+static bool AcquireDwmHookOwnership()
+{
+    if (g_hookOwnerHeld.load() > 0 && g_hookOwnerThread) return true;
+    if (g_hookOwnerThread) {
+        WaitForSingleObject(g_hookOwnerThread, 5000);
+        CloseHandle(g_hookOwnerThread);
+        g_hookOwnerThread = nullptr;
+    }
+    if (!g_hookOwnerReady) g_hookOwnerReady = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_hookOwnerRelease) g_hookOwnerRelease = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_hookOwnerReady || !g_hookOwnerRelease) return false;
+    ResetEvent(g_hookOwnerReady);
+    ResetEvent(g_hookOwnerRelease);
+    g_hookOwnerHeld.store(0);
+    g_hookOwnerThread = CreateThread(nullptr, 0, HookOwnerThreadProc, nullptr, 0, nullptr);
+    if (!g_hookOwnerThread) return false;
+    WaitForSingleObject(g_hookOwnerReady, 5000);
+    if (g_hookOwnerHeld.load() > 0) return true;
+    // Signal release BEFORE joining so a worker that acquires the mutex right after timeout does not park forever.
+    SetEvent(g_hookOwnerRelease);
+    WaitForSingleObject(g_hookOwnerThread, 5000);
+    CloseHandle(g_hookOwnerThread);
+    g_hookOwnerThread = nullptr;
+    g_hookOwnerHeld.store(0);
+    return false;
+}
+
+// Must be called under g_dwmInjectMutex.
+static void ReleaseDwmHookOwnership()
+{
+    if (!g_hookOwnerThread) {
+        g_hookOwnerHeld.store(0);
+        return;
+    }
+    if (g_hookOwnerRelease) SetEvent(g_hookOwnerRelease);
+    WaitForSingleObject(g_hookOwnerThread, 5000);
+    CloseHandle(g_hookOwnerThread);
+    g_hookOwnerThread = nullptr;
+    g_hookOwnerHeld.store(0);
 }
 
 // Read a whole file (sharing reads and writes, so a writer is never blocked by us). `error` = the Win32 error of a
@@ -444,47 +673,116 @@ static bool IsProcessDwm(HANDLE hProcess)
     return DwmTokenInWindowManagerGroup(hProcess, account) == 1;
 }
 
-// Cached DXGI monitor info — refreshed on InjectDwmHook and InvalidateDxgiMonitorCache.
+// Cached DXGI + DisplayConfig monitor info — refreshed on InjectDwmHook and InvalidateDxgiMonitorCache.
 // Must be accessed under g_dwmInjectMutex.
 // rotation: DXGI_MODE_ROTATION (desktop orientation); a FALD view's exempt rects are mirrored for an upside-down monitor.
-struct DxgiMonInfo { int left, top, w, h, bpc; bool hdr; float refreshMs; int rotation = 0; };
+struct DxgiMonInfo {
+    int left = 0, top = 0, w = 0, h = 0, bpc = 0;
+    bool hdr = false;
+    bool acmSdr = false;
+    float refreshMs = 0.0f;
+    int rotation = 0;
+    // CP2 deterministic DisplayConfig identity (matches IOverlaySwapChain::vt[27]/vt[28]/vt[29] on 25H2):
+    uint32_t adapterLuidLow = 0;
+    int32_t  adapterLuidHigh = 0;
+    uint32_t vidPnSourceId = 0;
+    uint32_t vidPnTargetId = 0;
+    bool     identityValid = false;
+    uint32_t linkBpc = 0;        // Wire bits-per-color (DisplayConfig advanced color info -> DXGI BitsPerColor fallback)
+    float    sdrWhiteNits = 80.0f;
+};
 static std::vector<DxgiMonInfo> g_cachedDxgiMons;
 static bool g_dxgiCacheValid = false;
+static std::atomic<bool> g_anyDxgiMonitorFp16{ false };
+static std::atomic<bool> g_anyDxgiMonitorHdr{ false };       // written together with ...Fp16, valid under the same flag
+static std::atomic<bool> g_anyDxgiMonitorFp16Known{ false };
 
-// The monitor's exact refresh period (ms) from DisplayConfig: the target's vSyncFreq, the same rational Desktop
-// Duplication's ModeDesc.RefreshRate reports to the overlay path (capture.cpp frameTimeExactMs). The hook's FALD panel
-// clock (temporal mode 3) runs its refresh grid on it. 0 = unknown (the clock then seeds every run: stateless).
-static float RefreshPeriodMsAt(int left, int top)
+struct DisplayConfigPathMeta {
+    int left = 0, top = 0;
+    uint32_t adapterLuidLow = 0;
+    int32_t  adapterLuidHigh = 0;
+    uint32_t vidPnSourceId = 0;
+    uint32_t vidPnTargetId = 0;
+    float    refreshMs = 0.0f;
+    uint32_t linkBpc = 0;
+    float    sdrWhiteNits = 80.0f;
+    bool     acmSdr = false;
+};
+
+// Single QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS) snapshot for all active monitors (replaces the old per-monitor
+// RefreshPeriodMsAt call that queried the kernel N times per DXGI enumeration). Captures exact vSyncFreq refresh
+// period, VidPn AdapterLuid/SourceId/TargetId (for deterministic 25H2 routing), wire bits-per-color, and SDR white level.
+static std::vector<DisplayConfigPathMeta> QueryDisplayConfigSnapshot(bool queryColorInfo = true)
 {
+    std::vector<DisplayConfigPathMeta> out;
     UINT32 nPaths = 0, nModes = 0;
-    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &nPaths, &nModes) != ERROR_SUCCESS) return 0.0f;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &nPaths, &nModes) != ERROR_SUCCESS || nPaths == 0)
+        return out;
     std::vector<DISPLAYCONFIG_PATH_INFO> paths(nPaths);
     std::vector<DISPLAYCONFIG_MODE_INFO> modes(nModes);
     if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &nPaths, paths.data(), &nModes, modes.data(), nullptr) != ERROR_SUCCESS)
-        return 0.0f;
+        return out;
+    out.reserve(nPaths);
     for (UINT32 i = 0; i < nPaths; i++) {
         const auto& path = paths[i];
         const UINT32 si = path.sourceInfo.modeInfoIdx, ti = path.targetInfo.modeInfoIdx;
         if (si >= nModes || ti >= nModes) continue;
-        if (modes[si].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE || modes[ti].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) continue;
-        const POINTL pos = modes[si].sourceMode.position;
-        if (pos.x != left || pos.y != top) continue;
+        if (modes[si].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE ||
+            modes[ti].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) continue;
+        DisplayConfigPathMeta m;
+        m.left = modes[si].sourceMode.position.x;
+        m.top = modes[si].sourceMode.position.y;
+        m.adapterLuidLow = static_cast<uint32_t>(path.sourceInfo.adapterId.LowPart);
+        m.adapterLuidHigh = static_cast<int32_t>(path.sourceInfo.adapterId.HighPart);
+        m.vidPnSourceId = path.sourceInfo.id;
+        m.vidPnTargetId = path.targetInfo.id;
         const DISPLAYCONFIG_RATIONAL v = modes[ti].targetMode.targetVideoSignalInfo.vSyncFreq;
-        if (v.Numerator == 0 || v.Denominator == 0) return 0.0f;
-        return static_cast<float>(1000.0 * v.Denominator / v.Numerator);
+        if (v.Numerator != 0 && v.Denominator != 0)
+            m.refreshMs = static_cast<float>(1000.0 * v.Denominator / v.Numerator);
+
+        if (queryColorInfo) {
+            DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO aci = {};
+            aci.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+            aci.header.size = sizeof(aci);
+            aci.header.adapterId = path.targetInfo.adapterId;
+            aci.header.id = path.targetInfo.id;
+            if (DisplayConfigGetDeviceInfo(&aci.header) == ERROR_SUCCESS && aci.bitsPerColorChannel > 0)
+                m.linkBpc = aci.bitsPerColorChannel;
+
+            DISPLAYCONFIG_SDR_WHITE_LEVEL swl = {};
+            swl.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+            swl.header.size = sizeof(swl);
+            swl.header.adapterId = path.targetInfo.adapterId;
+            swl.header.id = path.targetInfo.id;
+            if (DisplayConfigGetDeviceInfo(&swl.header) == ERROR_SUCCESS && swl.SDRWhiteLevel > 0)
+                m.sdrWhiteNits = static_cast<float>(swl.SDRWhiteLevel) * 80.0f / 1000.0f;
+
+            // ACM ("Automatically manage color for apps") stays G22_P709 in DXGI on Win11 24H2/25H2;
+            // DisplayConfig (GET_ADVANCED_COLOR_INFO_2 activeColorMode==1, fallback advancedColorEnabled) is authoritative.
+            DisplayInfo di = {};
+            di.adapterId = path.targetInfo.adapterId;
+            di.targetId = path.targetInfo.id;
+            const DisplayColorModeResult cm = QueryDisplayColorMode(di, /*dxgiHdrActive=*/false, /*dxgiFp16Sdr=*/false);
+            m.acmSdr = (cm.mode == DisplayColorMode::AcmSdr);
+        }
+
+        out.push_back(m);
     }
-    return 0.0f;
+    return out;
 }
 
-// One-shot DXGI enumeration — creates a fresh factory and walks adapters+outputs.
+// One-shot DXGI enumeration — creates a fresh factory and walks adapters+outputs, joined with ONE DisplayConfig pass.
 // Separated from EnumerateDxgiMonitors so the caching layer can retry on transients.
 static std::vector<DxgiMonInfo> DoDxgiEnumerateOnce()
 {
     std::vector<DxgiMonInfo> result;
+    const std::vector<DisplayConfigPathMeta> dcSnap = QueryDisplayConfigSnapshot();
     IDXGIFactory1* factory = nullptr;
     if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) {
         IDXGIAdapter1* adapter = nullptr;
         for (UINT ai = 0; factory->EnumAdapters1(ai, &adapter) == S_OK; ai++) {
+            DXGI_ADAPTER_DESC1 adesc = {};
+            const bool haveAdapterDesc = SUCCEEDED(adapter->GetDesc1(&adesc));
             IDXGIOutput* output = nullptr;
             for (UINT oi = 0; adapter->EnumOutputs(oi, &output) == S_OK; oi++) {
                 IDXGIOutput6* output6 = nullptr;
@@ -497,9 +795,31 @@ static std::vector<DxgiMonInfo> DoDxgiEnumerateOnce()
                         mi.w = desc1.DesktopCoordinates.right - desc1.DesktopCoordinates.left;
                         mi.h = desc1.DesktopCoordinates.bottom - desc1.DesktopCoordinates.top;
                         mi.bpc = static_cast<int>(desc1.BitsPerColor);
+                        mi.linkBpc = static_cast<uint32_t>(desc1.BitsPerColor);
                         mi.hdr = (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
-                        mi.refreshMs = RefreshPeriodMsAt(mi.left, mi.top);
+                        mi.acmSdr = (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
                         mi.rotation = static_cast<int>(desc1.Rotation);
+                        // Join with single DisplayConfig snapshot by (left, top), preferring matching adapter LUID.
+                        const DisplayConfigPathMeta* best = nullptr;
+                        for (const auto& dc : dcSnap) {
+                            if (dc.left != mi.left || dc.top != mi.top) continue;
+                            if (!best || (haveAdapterDesc &&
+                                          dc.adapterLuidLow == static_cast<uint32_t>(adesc.AdapterLuid.LowPart) &&
+                                          dc.adapterLuidHigh == static_cast<int32_t>(adesc.AdapterLuid.HighPart))) {
+                                best = &dc;
+                            }
+                        }
+                        if (best) {
+                            mi.refreshMs = best->refreshMs;
+                            mi.adapterLuidLow = best->adapterLuidLow;
+                            mi.adapterLuidHigh = best->adapterLuidHigh;
+                            mi.vidPnSourceId = best->vidPnSourceId;
+                            mi.vidPnTargetId = best->vidPnTargetId;
+                            mi.identityValid = (best->adapterLuidLow != 0 || best->adapterLuidHigh != 0);
+                            if (best->linkBpc > 0) mi.linkBpc = best->linkBpc;
+                            mi.sdrWhiteNits = best->sdrWhiteNits;
+                            if (!mi.hdr && best->acmSdr) mi.acmSdr = true;
+                        }
                         result.push_back(mi);
                     }
                     output6->Release();
@@ -544,7 +864,99 @@ static const std::vector<DxgiMonInfo>& EnumerateDxgiMonitors(bool forceRefresh =
 
     g_cachedDxgiMons = std::move(fresh);
     g_dxgiCacheValid = true;
+    bool anyFp16 = false, anyHdr = false;
+    for (const auto& m : g_cachedDxgiMons) {
+        if (m.hdr || m.acmSdr) anyFp16 = true;
+        if (m.hdr) anyHdr = true;
+    }
+    g_anyDxgiMonitorFp16.store(anyFp16, std::memory_order_release);
+    g_anyDxgiMonitorHdr.store(anyHdr, std::memory_order_release);
+    g_anyDxgiMonitorFp16Known.store(true, std::memory_order_release);
     return g_cachedDxgiMons;
+}
+
+// Lock-free one-shot DXGI color-space probe so callers holding g_monitorSettingsMutex never take g_dwmInjectMutex.
+// Fills both answers (any FP16 display, any HDR display) and marks them known.
+static void ProbeDxgiMonitorModesLockFree()
+{
+    bool anyFp16 = false, anyHdr = false;
+    IDXGIFactory6* factory = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory6), reinterpret_cast<void**>(&factory))) && factory) {
+        IDXGIAdapter1* adapter = nullptr;
+        for (UINT a = 0; !anyHdr && factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; a++) {
+            IDXGIOutput* output = nullptr;
+            for (UINT o = 0; !anyHdr && adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; o++) {
+                IDXGIOutput6* output6 = nullptr;
+                if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput6), reinterpret_cast<void**>(&output6))) && output6) {
+                    DXGI_OUTPUT_DESC1 d1 = {};
+                    if (SUCCEEDED(output6->GetDesc1(&d1)) && d1.AttachedToDesktop) {
+                        if (d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+                            anyFp16 = true;
+                            anyHdr = true;   // (an HDR display answers both: the scan may stop)
+                        } else if (d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
+                            anyFp16 = true;
+                        }
+                    }
+                    output6->Release();
+                }
+                output->Release();
+            }
+            adapter->Release();
+        }
+        factory->Release();
+    }
+    // ACM SDR ("Automatically manage color for apps") stays G22_P709 in DXGI on Windows 11 24H2 / 25H2: the colour
+    // space above never says it. DisplayConfig is authoritative, exactly as in the cached enumeration
+    // (DoDxgiEnumerateOnce joins the same snapshot) — without it this probe answered "no FP16 display" on an ACM-only
+    // desktop until the first full enumeration, and the deband module (FP16 only) was not counted as hook work.
+    // Only asked when DXGI found none (an HDR display already answers both). No lock: DisplayConfig queries alone.
+    if (!anyFp16) {
+        for (const DisplayConfigPathMeta& p : QueryDisplayConfigSnapshot(/*queryColorInfo=*/true)) {
+            if (p.acmSdr) { anyFp16 = true; break; }
+        }
+    }
+    g_anyDxgiMonitorFp16.store(anyFp16, std::memory_order_release);
+    g_anyDxgiMonitorHdr.store(anyHdr, std::memory_order_release);
+    g_anyDxgiMonitorFp16Known.store(true, std::memory_order_release);
+}
+
+bool AnyDxgiMonitorFp16()
+{
+    if (!g_anyDxgiMonitorFp16Known.load(std::memory_order_acquire)) ProbeDxgiMonitorModesLockFree();
+    return g_anyDxgiMonitorFp16.load(std::memory_order_acquire);
+}
+
+bool AnyDxgiMonitorHdr()
+{
+    if (!g_anyDxgiMonitorFp16Known.load(std::memory_order_acquire)) ProbeDxgiMonitorModesLockFree();
+    return g_anyDxgiMonitorHdr.load(std::memory_order_acquire);
+}
+
+// ---------------------------------------------------------------------------
+// CP4 live SDR gamma 2.2: what the shared config and the MHC plan read (the machine itself is further down)
+// ---------------------------------------------------------------------------
+// Written by the GUI thread's tick (TickCp4LiveStateMachine) and by the config publish; read lock-free from any thread.
+static std::atomic<uint8_t> g_cp4State{ static_cast<uint8_t>(Cp4LiveState::Off) };
+static std::atomic<bool> g_cp4LiveGate{ false };      // true: the hook flag follows g_cp4PublishHook, not the switch
+static std::atomic<bool> g_cp4PublishHook{ false };
+static std::atomic<bool> g_cp4HoldMhcDg{ false };
+// What the DLL can be expected to do before it has said so: -1 = nothing staged yet in this process (assumed live:
+// the MHC variants then step aside before the first attach, and come straight back if the DLL turns out passive),
+// 0 = the last staged resolution.dat lacked the live-eviction symbols, or a DLL stayed silent; 1 = it had them.
+static std::atomic<int> g_cp4Predicted{ -1 };
+static std::atomic<bool> g_cp4AcmGuard{ false };
+static std::atomic<uint32_t> g_cp4AcmGuardKeepDgMask{ 0 };
+static std::atomic<bool> g_cp4TickPosted{ false };
+static std::atomic<uint32_t> g_cp4AttachEpoch{ 0 };
+// This process's successful injections (DwmHookInjectSerial): one resident DLL told from the next.
+static std::atomic<uint32_t> g_hookInjectSerial{ 0 };
+
+// The user's pause of per-surface SDR gamma 2.2 (the hotkey / the DESKTOP GAMMA switch), while the feature is what
+// they run: hook mode and the switch. Nothing applies gamma to SDR content then, by their choice — the HDR MHC
+// variants keep desktop gamma out (gui_mhc.cpp SdrGammaKeepsMhcDgOut) and so does the overlay's shader
+// (IsDwmSdrGammaSplicedCached). Atomics only.
+static bool Cp4UserPausedNow() {
+    return g_sdrGammaHotkeyPaused.load(std::memory_order_acquire) && g_dwmHookMode.load() && g_dwmHookSdrGamma22.load();
 }
 
 // ---------------------------------------------------------------------------
@@ -601,6 +1013,10 @@ bool DwmHookMayBeResident()
 // The last InjectDwmHook failed because the hook folder could not be secured: a retry would find the same folder.
 static std::atomic<bool> g_hookStagingRefused{ false };
 bool DwmHookStagingRefused() { return g_hookStagingRefused.load(); }
+static std::atomic<bool> g_hookOwnedByOtherSession{ false };
+bool DwmHookOwnedByOtherSession() { return g_hookOwnedByOtherSession.load(); }
+static std::atomic<bool> g_hookLivePreflightFailed{ false };
+bool DwmHookLivePreflightFailed() { return g_hookLivePreflightFailed.load(); }
 
 // What an older DesktopLUT left in %SystemRoot%\Temp (dwm_hook_staging.h CleanLegacyHookTemp): DesktopLUT_* names and
 // a DwmHook.dll whose bytes are ours, deleted by handle. Once per process once everything is gone; a DLL an older
@@ -861,31 +1277,35 @@ static const wchar_t* const kHookStillLoadedError =
 
 std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::wstring* stagingWarning)
 {
-    // Pre-flight (dwmcore_scan.h): the path the DLL will take must find its anchor patterns in the on-disk dwmcore,
-    // or the DLL would refuse to load inside dwm.exe (or load and not cover fullscreen windows). Then dwm.exe is not
-    // touched at all. Read and scanned once per process; a file that cannot be read leaves the decision to the DLL.
-    {
-        const DwmHookPreflight& pf = DwmHookPreflightCheck();
-        if (!pf.ok) {
-            std::wcout << L"[DWM Hook] Pre-flight: the hook's anchor patterns are missing from dwmcore.dll — not injecting"
-                       << std::endl;
-            return DwmHookPreflightReason(pf);
-        }
-    }
     std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
     g_injectedSetValid = false;   // whatever happens below, the old set no longer describes the hook
     g_hookStagingRefused = false;
+    g_hookOwnedByOtherSession = false;
+    g_hookLivePreflightFailed = false;
+
+    // Claim machine-wide ownership so another logged-in session running DesktopLUT cannot collide on
+    // Global\DesktopLUT_DwmHook_Config or mutually eject our hook. Released on early failure if not resident.
+    if (!AcquireDwmHookOwnership()) {
+        g_hookOwnedByOtherSession = true;
+        std::wcerr << L"[DWM Hook] Another DesktopLUT session currently owns the DWM hook — not injecting" << std::endl;
+        return L"Another DesktopLUT session on this machine currently owns the DWM hook.";
+    }
+    struct OwnershipGuard {
+        bool releaseOnExit = true;
+        ~OwnershipGuard() {
+            if (releaseOnExit && !g_hookDllLoadedByUs.load())
+                ReleaseDwmHookOwnership();
+        }
+    } ownerGuard;
+
     SystemImpersonationGuard impGuard;
 
-    // --- Elevate to SYSTEM ---
-    std::wcout << L"[DWM Hook] Elevating to SYSTEM..." << std::endl;
-    std::wstring err = ElevateToSystem();
+    // --- Acquire dwm.exe access (thread-scoped SeDebugPrivilege direct first; non-PPL SYSTEM fallback) ---
+    std::wstring err = AcquireDwmAccess(impGuard);
     if (!err.empty()) {
-        std::wcout << L"[DWM Hook] SYSTEM elevation FAILED: " << err << std::endl;
+        std::wcout << L"[DWM Hook] dwm.exe access FAILED: " << err << std::endl;
         return err;
     }
-    impGuard.engage();
-    std::wcout << L"[DWM Hook] SYSTEM elevation OK" << std::endl;
 
     // --- Uninject if already loaded (handles stale injection from previous run) ---
     {
@@ -905,6 +1325,10 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
                     }
                     if (EjectDwmHookFrom(hProc, pid, dllBase) != DwmHookEject::Unloaded) stillLoaded = true;
                     CloseHandle(hProc);
+                } else {
+                    std::wcerr << L"[DWM Hook] Could not open dwm.exe PID " << pid
+                               << L" to unload stale DLL: " << GetLastErrorString() << std::endl;
+                    stillLoaded = true;
                 }
             }
         }
@@ -916,14 +1340,16 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
             std::wcout << L"[DWM Hook] The previous DLL is still loaded - not injecting over it" << std::endl;
             return kHookStillLoadedError;
         }
+        // No DLL of ours is resident now: if a later staging/injection step fails, OwnershipGuard releases ownership.
+        g_hookDllLoadedByUs.store(false);
     }
 
-    // No DLL of ours is resident from here on: the FALD governors' status block starts empty (a block a crashed
-    // dwm.exe left mid-write — odd version — would otherwise refuse every later write).
+    // No DLL of ours is resident from here on: the FALD governors' status & telemetry blocks start empty.
     ResetDwmHookFaldStatus();
+    ResetDwmHookTelemetry();
 
     // From here to the remote LoadLibraryW this thread works as ITSELF (the elevated administrator), not as SYSTEM:
-    // the hook folder is created with Administrators as its owner and nothing in it needs more (see ElevateToSystem).
+    // the hook folder is created with Administrators as its owner and nothing in it needs more (see AcquireDwmAccess).
     impGuard.disengage();
 
     // What an older version staged in %SystemRoot%\Temp (once per process; its DLL is unloaded above).
@@ -1059,6 +1485,7 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
     };
     // The new DLL starts from the files staged below: every live delivery of the old one is over (generations 0).
     ResetHookFaldPanels();
+    ResetHookLiveLuts();
     for (const auto& mon : monitors) {
         std::wstring posPrefix = std::to_wstring(mon.left) + L"_" + std::to_wstring(mon.top);
 
@@ -1103,6 +1530,10 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
                 // The content the hook holds: exactly the bytes staged (what the DLL reads).
                 held.wantHashValid = true;
                 held.wantHash = FaldPanelContentHash(staged.data(), staged.size());
+                held.baseInfo = ParseHookFaldPanelInfo(staged.data(), staged.size());
+                held.heldInfo = held.baseInfo;
+                held.sentInfo = held.baseInfo;
+                held.infoEpoch = ++g_faldPanelInfoEpoch;
             }
         }
     }
@@ -1115,12 +1546,21 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
         std::string text = std::to_string(mons.size()) + "\n";
         for (const auto& mi : mons) {
             int hdr = mi.hdr ? 1 : 0;
-            char line[128];
-            snprintf(line, sizeof(line), "%d %d %d %d %d %d\n", mi.left, mi.top, mi.w, mi.h, mi.bpc, hdr);
+            char line[192];
+            if (mi.identityValid) {
+                snprintf(line, sizeof(line), "%d %d %d %d %d %d %u %d %u %u\n",
+                         mi.left, mi.top, mi.w, mi.h, mi.bpc, hdr,
+                         mi.adapterLuidLow, mi.adapterLuidHigh, mi.vidPnSourceId, mi.vidPnTargetId);
+            } else {
+                snprintf(line, sizeof(line), "%d %d %d %d %d %d\n", mi.left, mi.top, mi.w, mi.h, mi.bpc, hdr);
+            }
             text += line;
             std::wcout << L"[DWM Hook] DXGI monitor: (" << mi.left << L"," << mi.top
                        << L") " << mi.w << L"x" << mi.h << L" bpc=" << mi.bpc
-                       << L" hdr=" << hdr << std::endl;
+                       << L" hdr=" << hdr;
+            if (mi.identityValid)
+                std::wcout << L" VidPn=(" << mi.adapterLuidLow << L":" << mi.vidPnSourceId << L"/" << mi.vidPnTargetId << L")";
+            std::wcout << std::endl;
         }
         if (WriteNewChildAt(luts.get(), DWM_HOOK_MONITORS_FILE_W, text.data(), text.size()) != 0)
             std::wcerr << L"[DWM Hook] WARNING: Failed to create monitors.dat" << std::endl;
@@ -1165,16 +1605,16 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
     }
     std::wcout << L"[DWM Hook] Found " << dwmPids.size() << L" dwm.exe process(es)" << std::endl;
 
-    // --- SYSTEM again, only to open dwm.exe and create its threads (ElevateToSystem) ---
-    err = ElevateToSystem();
+    // --- Acquire dwm.exe access again only to open dwm.exe and create its threads ---
+    err = AcquireDwmAccess(impGuard);
     if (!err.empty()) {
-        std::wcout << L"[DWM Hook] SYSTEM elevation FAILED: " << err << std::endl;
+        std::wcout << L"[DWM Hook] dwm.exe access FAILED: " << err << std::endl;
         return err;
     }
-    impGuard.engage();
 
     bool anyFailed = false;
     int injectedCount = 0;
+    bool stagedResolution = false;
     std::wstring firstError;
 
     for (DWORD pid : dwmPids) {
@@ -1213,6 +1653,70 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
                 }
                 continue;
             }
+        }
+
+        // Live-memory pre-flight against the dwmcore.dll actually mapped into this dwm.exe
+        // (authoritative over on-disk dwmcore.dll during pending-reboot OS updates, and catches live hooks/patches
+        // installed by other programs such as Windhawk mods or another dwm_lut).
+        {
+            const DwmHookPreflight livePf = DwmHookPreflightForProcess(hProcess);
+            if (!livePf.ok) {
+                g_hookLivePreflightFailed = true;
+                std::wcerr << L"[DWM Hook] Live-process pre-flight failed for dwm.exe PID " << pid
+                           << L" — refusing to inject" << std::endl;
+                CloseHandle(hProcess);
+                anyFailed = true;
+                if (firstError.empty()) {
+                    firstError = DwmHookPreflightReason(livePf);
+                    if (DwmHookPreflightCheck().ok) {
+                        firstError += L"\n\nThe on-disk dwmcore.dll matches, so the live dwm.exe image may already be "
+                                      L"patched by another program (e.g. a Windhawk mod or another DWM hook) or waiting "
+                                      L"for a reboot after a Windows update.";
+                    }
+                }
+                continue;
+            }
+        }
+
+        // Stage luts\resolution.dat once (when Selective iFlip is enabled, or SDR gamma 2.2 through the hook is asked
+        // for or still spliced in this dwm.exe: CP4's live eviction reads its symbols and offsets there) from this
+        // live dwm.exe's mapped dwmcore.dll (falling back to System32\dwmcore.dll) so DwmHook.dll gets GUID-verified
+        // vtable/symbol RVAs.
+        // Never invoke Tier 2 dbghelp.dll while impersonating SYSTEM: the symbol cache is empty (Tier 2 off) only
+        // when the thread wears a SYSTEM token (impGuard.isSystemToken, the fallback path). The usual token is this
+        // process's own with SeDebugPrivilege (impGuard.active alone), under which the local PDB cache
+        // (<hook folder>\symbols) resolves as on any elevated run — gating on `active` switched Tier 2 off for every
+        // injection, since every injection impersonates.
+        const bool sdrGammaResolution = g_dwmHookSdrGamma22.load() || IsDwmSdrGammaSplicedForCurrentDwm();
+        if (!stagedResolution && (g_dwmHookSelectiveIFlip.load() || sdrGammaResolution)) {
+            bool cp4LiveStaged = false;   // what the DLL will be able to do with what it is handed
+            DwmcoreImage resImg;
+            if (!LoadDwmcoreImageFromProcess(hProcess, resImg)) {
+                wchar_t sysDir[MAX_PATH] = {};
+                if (GetSystemDirectoryW(sysDir, MAX_PATH) > 0)
+                    LoadDwmcoreImage(std::wstring(sysDir) + L"\\dwmcore.dll", resImg);
+            }
+            if (resImg.valid && resImg.hasCodeView) {
+                const std::wstring symCache = impGuard.isSystemToken ? std::wstring() : (layout.root + L"\\symbols");
+                const DwmHookResolution res = ResolveDwmcoreSymbols(resImg, DwmHookBuildCheck().osBuild, symCache);
+                // 2048: the CP4 `sym` / `off` lines (21 of them, each written only when resolved) come after the eight
+                // the selective-iFlip set always writes; 1024 could cut the manifest short of them.
+                char resBuf[2048] = {};
+                const size_t resLen = DwmHookSerializeResolution(res, resBuf, sizeof(resBuf));
+                if (resLen > 0) {
+                    if (WriteNewChildAt(luts.get(), DWM_HOOK_RESOLUTION_FILE_W, resBuf, resLen) == 0) {
+                        stagedResolution = true;
+                        cp4LiveStaged = DwmHookResolutionHasCp4LiveEvict(res);
+                        std::wcout << L"[DWM Hook] Staged resolution.dat (tier=" << res.tier
+                                   << L", ddisplay_vt=0x" << std::hex << res.ddisplaySwapChainVtableRva
+                                   << L", legacy_vt=0x" << res.legacySwapChainVtableRva << std::dec
+                                   << L", SDR gamma live eviction " << (cp4LiveStaged ? L"resolved" : L"not resolved")
+                                   << L")" << std::endl;
+                    }
+                }
+            }
+            // The live machine's expectation until the DLL reports its capability (PlanCp4LiveStep predictedLive).
+            if (sdrGammaResolution) g_cp4Predicted.store(cp4LiveStaged ? 1 : 0, std::memory_order_release);
         }
 
         // Allocate memory in dwm.exe for the wide DLL path string
@@ -1387,11 +1891,13 @@ std::wstring InjectDwmHook(const std::vector<DwmHookMonitorLUT>& monitors, std::
         return firstError;
     }
 
-    // Injection succeeded — keep the staged DLL (dwm.exe has it loaded)
+    // Injection succeeded — keep the staged DLL (dwm.exe has it loaded) and machine ownership
     dllGuard.active = false;
+    ownerGuard.releaseOnExit = false;
     std::wcout << L"[DWM Hook] Injection successful" << std::endl;
     g_injectedSet = monitors;
     g_injectedSetValid = true;
+    g_hookInjectSerial.fetch_add(1, std::memory_order_acq_rel);   // a new resident DLL (DwmHookInjectSerial)
     // Twin panels: name them positively (identity beacon on the GUI thread) instead of
     // trusting the DLL's first-present order / persisted pins.
     if (g_gui.hwndMain) PostMessage(g_gui.hwndMain, WM_DWMHOOK_INJECTED, 0, 0);
@@ -1404,21 +1910,30 @@ std::wstring UninjectDwmHook(bool keepOwnSession)
     g_injectedSetValid = false;
     SystemImpersonationGuard impGuard;
 
+    // Do not sabotage a live hook actively owned by another elevated DesktopLUT session.
+    if (!AcquireDwmHookOwnership()) {
+        std::wcerr << L"[DWM Hook] Another DesktopLUT session owns the DWM hook — skipping uninject" << std::endl;
+        g_hookDllLoadedByUs.store(false);
+        return {};
+    }
+
     std::wcout << L"[DWM Hook] Uninjecting..." << std::endl;
 
-    // Elevate to SYSTEM — required to open dwm.exe and enumerate its modules
-    std::wstring elevErr = ElevateToSystem();
+    // Acquire access to dwm.exe — SeDebugPrivilege direct first, non-PPL SYSTEM fallback
+    std::wstring elevErr = AcquireDwmAccess(impGuard);
     if (!elevErr.empty()) {
-        std::wcout << L"[DWM Hook] SYSTEM elevation failed for uninjection: " << elevErr << std::endl;
+        std::wcout << L"[DWM Hook] dwm.exe access failed for uninjection: " << elevErr << std::endl;
+        if (!g_hookDllLoadedByUs.load()) ReleaseDwmHookOwnership();
         return elevErr;
     }
-    impGuard.engage();
-    std::wcout << L"[DWM Hook] SYSTEM elevation OK (for uninjection)" << std::endl;
 
     auto dwmPids = FindProcessesByName(L"dwm.exe");
     if (dwmPids.empty()) {
         std::wcout << L"[DWM Hook] No dwm.exe processes found" << std::endl;
         g_hookDllLoadedByUs.store(false);
+        CloseDwmHookSharedMemory();
+        impGuard.disengage();
+        ReleaseDwmHookOwnership();
         return {};
     }
 
@@ -1448,6 +1963,7 @@ std::wstring UninjectDwmHook(bool keepOwnSession)
         if (!hProcess) {
             std::wcerr << L"Warning: Failed to open dwm.exe PID " << pid << L" for uninjection: " << GetLastErrorString() << std::endl;
             anyFailed = true;
+            anyStillLoaded = true;
             if (firstError.empty()) firstError = L"Failed to open dwm.exe PID " + std::to_wstring(pid);
             continue;
         }
@@ -1475,7 +1991,10 @@ std::wstring UninjectDwmHook(bool keepOwnSession)
     // A DLL that stayed loaded keeps its file mapped, so only delete when none stayed loaded.
     CloseDwmHookSharedMemory();
     impGuard.disengage();
-    if (!anyStillLoaded) DeleteStagedHookDll();
+    if (!anyStillLoaded) {
+        DeleteStagedHookDll();
+        ReleaseDwmHookOwnership();
+    }
     CleanLegacyHookTempOnce();
 
     if (anyFailed) {
@@ -1560,7 +2079,12 @@ static DwmHookTonemapCurve ConvertTonemapCurve(int curve) {
 //  * PRIME: an enabled FALD monitor's clean copy is not primed; the GUI thread shows the full-screen recompose window
 //    (RequestFaldFullRecompose, via WM_FALD_RECOMPOSE). Throttled here too.
 // The DLL does not count a present whose dirty rects sit in a corner kick zone as new content. Topmost only while
-// kicking; in hook mode nothing is in independent flip (DisableIndependentFlip), so no VRR path is disturbed. The
+// kicking. Without Selective iFlip nothing is in independent flip in hook mode (DisableIndependentFlip), so no VRR
+// path is disturbed. WITH Selective iFlip a whitelisted game owns its monitor in independent flip (VRR passthrough,
+// DWM_HOOK_POLICY_VRR_PASSTHROUGH): a topmost layered window over it, even 1 x 1 px, pulls the game back into
+// composition and drops G-Sync. That monitor is therefore excluded for as long as it is in passthrough: never shown,
+// never kicked, hidden at once (FaldKickDecide), and it does not count towards wanting the thread at all
+// (DwmHookConfigWantsFaldKicker). The
 // thread pumps its messages on every iteration (hidden top-level windows still receive broadcasts). Pacing: a high-
 // resolution timer at the fastest monitor's refresh period, with the stop event in the same wait (see the thread).
 static const ULONGLONG FALD_KICK_QUIET_MS = 100;      // SETTLE silent this long: that monitor's session is over
@@ -1573,6 +2097,8 @@ struct FaldKickMonitor {
     HWND wnd = nullptr;
     ULONGLONG lastSettleMs = 0;
     bool shown = false;
+    bool vrr = false;        // this tick: in VRR passthrough under Selective iFlip (excluded)
+    bool settling = false;   // this tick: SETTLE fired within FALD_KICK_QUIET_MS (never while `vrr`)
 };
 
 static HANDLE g_faldPrimeEvent = nullptr;
@@ -1594,12 +2120,41 @@ static HANDLE g_faldKickArmed = nullptr;
 static const ULONGLONG FALD_KICK_PARK_LINGER_MS = 10000;
 static const DWORD FALD_KICK_ARM_WAIT_MS = 250;
 
+bool DwmHookConfigWantsFaldKicker(const DwmHookSharedConfigV2& v2)
+{
+    const DwmHookSharedConfig& cfg = v2.ex.head;
+    const uint32_t n = cfg.numMonitors < MAX_DWM_HOOK_MONITORS ? cfg.numMonitors : MAX_DWM_HOOK_MONITORS;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!DwmHookFaldEnabled(cfg.faldFlags[i])) continue;
+        if (v2.ext.mon[i].policyFlags & DWM_HOOK_POLICY_VRR_PASSTHROUGH) continue;   // the game owns it: no kick window
+        return true;
+    }
+    return false;
+}
+
 bool DwmHookConfigWantsFaldKicker(const DwmHookSharedConfig& cfg)
 {
     const uint32_t n = cfg.numMonitors < MAX_DWM_HOOK_MONITORS ? cfg.numMonitors : MAX_DWM_HOOK_MONITORS;
     for (uint32_t i = 0; i < n; i++)
         if (DwmHookFaldEnabled(cfg.faldFlags[i])) return true;
     return false;
+}
+
+FaldKickDecision FaldKickDecide(bool settling, bool contentArrived, bool vrrPassthrough, bool currentlyShown)
+{
+    FaldKickDecision d;
+    if (vrrPassthrough) {              // excluded: off the screen now, whatever the settle state says
+        d.wantHide = currentlyShown;
+        return d;
+    }
+    if (settling && !contentArrived) { // DWM would present nothing on this monitor: dirty the kick pixel
+        d.wantKick = true;
+        d.wantShow = !currentlyShown;
+        return d;
+    }
+    // settling with content: DWM composes anyway, the window stays as it is. Not settling: the session is over.
+    d.wantHide = !settling && currentlyShown;
+    return d;
 }
 
 bool FaldKickerShouldPark(bool wanted, bool everWanted, unsigned long long msSinceWanted, unsigned long long lingerMs)
@@ -1697,9 +2252,16 @@ static DWORD WINAPI FaldSettleKickThread(LPVOID) {
             if (!m.settle || !m.content || !m.wnd) { closeMon(m); continue; }
             mons.push_back(m);
         }
+        const std::vector<DisplayConfigPathMeta> dcSnap = QueryDisplayConfigSnapshot(/*queryColorInfo=*/false);
         double fastest = 0.0;                                          // the pacing period follows refresh changes
         for (const FaldKickMonitor& m : mons) {
-            const float ms = RefreshPeriodMsAt((int)m.origin.x, (int)m.origin.y);
+            float ms = 0.0f;
+            for (const auto& dc : dcSnap) {
+                if (dc.left == (int)m.origin.x && dc.top == (int)m.origin.y && dc.refreshMs > 1.0f) {
+                    ms = dc.refreshMs;
+                    break;
+                }
+            }
             if (ms > 1.0f && (fastest == 0.0 || ms < fastest)) fastest = ms;
         }
         pacePeriodMs = fastest > 0.0 ? fastest : 1000.0 / 60.0;
@@ -1715,7 +2277,20 @@ static DWORD WINAPI FaldSettleKickThread(LPVOID) {
     bool listed = false;                      // the monitor list is built (false while parked)
     bool everWanted = false;
     ULONGLONG lastWantedMs = 0;
+    // Selective iFlip as the attached DLL has it (IsDwmHookSelectiveIFlipExpected), not the switch alone: with the
+    // switch on but the DLL's hooks missing, a "passthrough" monitor is still composed and shaded by the hook, and its
+    // LED-lag settle needs the kicks like any other. Re-read at most twice a second while this thread ticks (an event
+    // open and a status copy; two atomics with the switch off): it moves only when a DLL attaches or leaves, and with
+    // no DLL attached, or one that has not reported yet, the answer is the switch — which keeps the kick window off
+    // a game's monitor.
+    bool selectiveIFlip = false;
+    ULONGLONG selectiveIFlipReadMs = 0;
     for (;;) {
+        // The ONE clock read of this tick: parking, the list refresh, every monitor's "settling" and the idle decision
+        // all use it. (The kick pass used to read the clock again after its wait: GetTickCount64 steps by up to 15.6 ms,
+        // so that pass could still see a monitor inside the quiet window and leave its window shown while the next
+        // loop head, one step later, saw nobody settling and went to the idle wait — a topmost window left on screen
+        // until the next settle.)
         const ULONGLONG now = GetTickCount64();
         const bool wanted = g_faldKickWanted.load();
         if (wanted) { lastWantedMs = now; everWanted = true; }
@@ -1736,28 +2311,86 @@ static DWORD WINAPI FaldSettleKickThread(LPVOID) {
         }
         if (!listed || now - lastEnumMs > FALD_KICK_ENUM_MS) { refreshMonitors(); listed = true; }
         if (wanted) SetEvent(g_faldKickArmed);    // the events of every monitor exist now (see g_faldKickArmed)
+
+        // This tick's facts per monitor, all against `now`.
+        if (selectiveIFlipReadMs == 0 || now - selectiveIFlipReadMs >= 500) {
+            selectiveIFlip = IsDwmHookSelectiveIFlipExpected();
+            selectiveIFlipReadMs = now ? now : 1;
+        }
         bool active = false;
-        for (const FaldKickMonitor& m : mons) if (m.lastSettleMs && now - m.lastSettleMs < FALD_KICK_QUIET_MS) { active = true; break; }
+        for (FaldKickMonitor& m : mons) {
+            m.vrr = selectiveIFlip && IsMonitorVrrPassthrough((int)m.origin.x, (int)m.origin.y);
+            if (m.vrr) {
+                // A whitelisted game owns this monitor in independent flip: no topmost window over it, not for one
+                // frame. Its settle session is dropped (the events are drained so nothing stale kicks when it leaves
+                // passthrough), and the window comes off the screen now, whether or not anything else is settling.
+                WaitForSingleObject(m.settle, 0);
+                WaitForSingleObject(m.content, 0);
+                m.lastSettleMs = 0;
+                m.settling = false;
+                if (FaldKickDecide(false, false, true, m.shown).wantHide) {
+                    ShowWindow(m.wnd, SW_HIDE);
+                    m.shown = false;
+                }
+                continue;
+            }
+            if (WaitForSingleObject(m.settle, 0) == WAIT_OBJECT_0) m.lastSettleMs = now;
+            m.settling = m.lastSettleMs && (now - m.lastSettleMs < FALD_KICK_QUIET_MS);
+            if (m.settling) active = true;
+        }
 
         if (!active) {
-            // idle: sleep on stop / prime / wake / every SETTLE event, pumping messages; wake at least for the list refresh
+            // idle. Every kick window comes off the screen BEFORE the wait, unconditionally: nothing settles, so
+            // nothing may stay topmost for the (unbounded) time until the next settle.
+            for (FaldKickMonitor& m : mons) {
+                if (!m.shown) continue;
+                ShowWindow(m.wnd, SW_HIDE);
+                m.shown = false;
+            }
+            // sleep on stop / prime / wake / the SETTLE event of every monitor that may be kicked, pumping messages;
+            // wake at least for the list refresh. A monitor in VRR passthrough is not waited on (its settle is
+            // ignored anyway); the wake event fires when a monitor enters or leaves passthrough.
             HANDLE waits[MAXIMUM_WAIT_OBJECTS];
+            size_t waitMon[MAXIMUM_WAIT_OBJECTS] = {};
             DWORD n = 0;
             waits[n++] = g_faldKickStop;
             waits[n++] = g_faldPrimeEvent;
             waits[n++] = g_faldKickWake;
-            for (const FaldKickMonitor& m : mons) waits[n++] = m.settle;
+            for (size_t i = 0; i < mons.size(); i++) {
+                if (mons[i].vrr) continue;
+                waitMon[n] = i;
+                waits[n++] = mons[i].settle;
+            }
             const DWORD w = MsgWaitForMultipleObjectsEx(n, waits, (DWORD)FALD_KICK_ENUM_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             if (w == WAIT_OBJECT_0) break;                                   // stop
             if (w == WAIT_OBJECT_0 + 1) handlePrime();
-            else if (w >= WAIT_OBJECT_0 + 3 && w < WAIT_OBJECT_0 + n) mons[w - WAIT_OBJECT_0 - 3].lastSettleMs = GetTickCount64();
+            else if (w >= WAIT_OBJECT_0 + 3 && w < WAIT_OBJECT_0 + n) mons[waitMon[w - WAIT_OBJECT_0]].lastSettleMs = GetTickCount64();
             else if (w == WAIT_FAILED) Sleep(50);
             PumpThreadMessages();
             continue;
         }
 
-        // kicking: one iteration per composition
-        // one iteration per refresh of the fastest monitor (timer), or at once on stop
+        // kicking: one pass per composition, decided on this tick's facts
+        if (WaitForSingleObject(g_faldPrimeEvent, 0) == WAIT_OBJECT_0) handlePrime();
+        alpha = (BYTE)(3 - alpha);                                           // 1 <-> 2: a change DWM has to compose
+        for (FaldKickMonitor& m : mons) {
+            if (m.vrr) continue;                                             // handled (hidden, drained) above
+            const bool contentArrived = (WaitForSingleObject(m.content, 0) == WAIT_OBJECT_0);
+            const FaldKickDecision d = FaldKickDecide(m.settling, contentArrived, false, m.shown);
+            if (d.wantKick) {
+                FaldKickPaint(m.wnd, m.origin, alpha, screenDC, memDC, (DWORD*)bits);
+                if (d.wantShow) {
+                    SetWindowPos(m.wnd, HWND_TOPMOST, m.origin.x, m.origin.y, 1, 1, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    m.shown = true;
+                }
+            } else if (d.wantHide) {
+                ShowWindow(m.wnd, SW_HIDE);
+                m.shown = false;
+            }
+        }
+        PumpThreadMessages();
+
+        // then one refresh of the fastest monitor (timer), or at once on stop; the next tick reads the clock again
         if (paceTimer) {
             LARGE_INTEGER due; due.QuadPart = -(LONGLONG)(pacePeriodMs * 10000.0);   // relative, 100 ns units
             SetWaitableTimer(paceTimer, &due, 0, nullptr, nullptr, FALSE);
@@ -1767,25 +2400,6 @@ static DWORD WINAPI FaldSettleKickThread(LPVOID) {
             WaitForSingleObject(g_faldKickStop, (DWORD)(pacePeriodMs + 0.5));
         }
         if (WaitForSingleObject(g_faldKickStop, 0) == WAIT_OBJECT_0) break;  // stop
-        if (WaitForSingleObject(g_faldPrimeEvent, 0) == WAIT_OBJECT_0) handlePrime();
-        const ULONGLONG t = GetTickCount64();
-        alpha = (BYTE)(3 - alpha);                                           // 1 <-> 2: a change DWM has to compose
-        for (FaldKickMonitor& m : mons) {
-            if (WaitForSingleObject(m.settle, 0) == WAIT_OBJECT_0) m.lastSettleMs = t;
-            const bool contentArrived = (WaitForSingleObject(m.content, 0) == WAIT_OBJECT_0);
-            const bool settling = m.lastSettleMs && (t - m.lastSettleMs < FALD_KICK_QUIET_MS);
-            if (settling && !contentArrived) {
-                FaldKickPaint(m.wnd, m.origin, alpha, screenDC, memDC, (DWORD*)bits);
-                if (!m.shown) {
-                    SetWindowPos(m.wnd, HWND_TOPMOST, m.origin.x, m.origin.y, 1, 1, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                    m.shown = true;
-                }
-            } else if (!settling && m.shown) {
-                ShowWindow(m.wnd, SW_HIDE);
-                m.shown = false;
-            }
-        }
-        PumpThreadMessages();
     }
     for (FaldKickMonitor& m : mons) closeMon(m);
     if (paceTimer) CloseHandle(paceTimer);
@@ -1900,22 +2514,749 @@ bool ReadDwmHookFaldStatus(DwmHookFaldStatus& out) {
     return false;
 }
 
+// Positive per-monitor telemetry block (dwm_hook_config.h DwmHookTelemetryBlock): created once and kept
+// mapped for the life of the process (like g_faldStatusPtr) so readers (ETW monitor, state.get) need no lock.
+static std::atomic<DwmHookTelemetryBlock*> g_telemetryPtr{ nullptr };
+// The same view at its full V2 size (the CP4 status tail after the v1 block); null when only the v1 size could be
+// mapped (EnsureDwmHookTelemetry).
+static std::atomic<DwmHookTelemetryBlockV2*> g_telemetryV2Ptr{ nullptr };
+static HANDLE g_telemetryHandle = nullptr;
+// The splice latch: the pid of the dwm.exe this process last saw spliced. It counts ONLY for that pid
+// (IsDwmSdrGammaSplicedForCurrentDwm compares it with the session's current dwm.exe): a dwm.exe restart (crash,
+// sign-out) starts with a stock shader cache (new PID drops the latch), while a same-PID device reset
+// (Win+Ctrl+Shift+B / TDR) resets the manual-reset kernel marker when DwmHook.dll observes the fresh stock device.
+static std::atomic<DWORD> g_sdrGammaSplicedDwmPid{ 0 };
+// Lock-free cached verdict published for the overlay render thread (M3: zero syscalls / snapshots on present path).
+static std::atomic<bool> g_cachedSdrGammaSpliced{ false };
+// Test-only override (SetDwmSdrGammaSplicedLatchForTest): nonzero = "spliced" whatever dwm.exe runs. Kept apart from
+// the pid-scoped latch so the tests' made-up pid (4321) keeps working without weakening the production rule.
+static std::atomic<uint32_t> g_sdrGammaSplicedTestLatch{ 0 };
+static std::atomic<DWORD> g_cachedSessionDwmPid{ 0 };
+static std::atomic<ULONGLONG> g_cachedSessionDwmPidTick{ 0 };
+
+static DWORD FindCurrentSessionDwmPid() {
+    DWORD ownSession = 0;
+    const bool haveOwnSession = (ProcessIdToSessionId(GetCurrentProcessId(), &ownSession) != FALSE);
+
+    // WTSEnumerateProcessesW yields SessionId + ProcessId without opening dwm.exe (ProcessIdToSessionId(dwmPid)
+    // fails with ERROR_ACCESS_DENIED on Win11 without SeDebugPrivilege because dwm.exe runs as Window Manager\DWM-n).
+    if (haveOwnSession) {
+        PWTS_PROCESS_INFOW procs = nullptr;
+        DWORD count = 0;
+        if (WTSEnumerateProcessesW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &procs, &count) && procs) {
+            DWORD found = 0;
+            for (DWORD i = 0; i < count; i++) {
+                if (procs[i].SessionId == ownSession && procs[i].pProcessName &&
+                    _wcsicmp(procs[i].pProcessName, L"dwm.exe") == 0) {
+                    found = procs[i].ProcessId;
+                    break;
+                }
+            }
+            WTSFreeMemory(procs);
+            if (found != 0) return found;
+        }
+    }
+
+    const auto pids = FindProcessesByName(L"dwm.exe");
+    if (haveOwnSession) {
+        for (DWORD pid : pids) {
+            DWORD s = 0;
+            if (ProcessIdToSessionId(pid, &s) && s == ownSession) return pid;
+        }
+    }
+    return (pids.size() == 1) ? pids[0] : 0;
+}
+
+static DWORD CurrentSessionDwmPidCached() {
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG prevTick = g_cachedSessionDwmPidTick.load(std::memory_order_acquire);
+    const DWORD cached = g_cachedSessionDwmPid.load(std::memory_order_acquire);
+    if (cached != 0 && prevTick != 0 && (now - prevTick) < 2000ull)
+        return cached;
+
+    const DWORD found = FindCurrentSessionDwmPid();
+    g_cachedSessionDwmPid.store(found, std::memory_order_release);
+    g_cachedSessionDwmPidTick.store(now, std::memory_order_release);
+    return found;
+}
+
+// A named event the DLL made, read by the host: `*outTrustedExists` = it exists and its owner is SYSTEM, Administrators
+// or a Window Manager account (an event of that name anybody else created says nothing); the return value = it is
+// also signalled now. A zero-timeout wait: the splice marker is manual-reset, so reading it does not consume it.
+static bool QueryDllEventSignaledTrusted(const wchar_t* name, bool* outTrustedExists)
+{
+    if (outTrustedExists) *outTrustedExists = false;
+    HANDLE h = OpenEventW(SYNCHRONIZE | READ_CONTROL, FALSE, name);
+    if (!h) return false;
+    bool signaled = false;
+    if (DwmHookHandleOwnerTrusted(h)) {
+        if (outTrustedExists) *outTrustedExists = true;
+        signaled = (WaitForSingleObject(h, 0) == WAIT_OBJECT_0);
+    }
+    CloseHandle(h);
+    return signaled;
+}
+
+bool IsDwmSdrGammaSplicedForCurrentDwm() {
+    auto publish = [](bool v) {
+        // The cached verdict is what the overlay's desktop gamma steps aside for: the live machine's hold counts there
+        // exactly as it does for the MHC variants (Cp4HoldsMhcDesktopGamma). The return value stays the raw evidence.
+        g_cachedSdrGammaSpliced.store(v || g_cp4HoldMhcDg.load(std::memory_order_acquire), std::memory_order_release);
+        return v;
+    };
+    if (g_sdrGammaSplicedTestLatch.load(std::memory_order_acquire) != 0) return publish(true);   // tests only
+
+    // Everything below is about THIS session's running dwm.exe; evidence about any other pid is not evidence.
+    const DWORD curPid = CurrentSessionDwmPidCached();
+    if (curPid == 0) return publish(false);   // no dwm.exe to have spliced anything (the latch is left for when one answers)
+
+    // 1. The kernel marker DwmHook.dll keeps inside dwm.exe (a manual-reset event, its handle never closed there, so
+    //    it survives the DLL's unload and goes with the dwm.exe): SIGNALED = spliced; RESET = the DLL reverted the
+    //    splice cleanly on a fresh stock device — authoritative even if stale telemetry still held an old count.
+    wchar_t evName[96];
+    DwmHookSdrGammaSplicedEventName(curPid, evName, _countof(evName));
+    bool trustedExists = false;
+    const bool signaled = QueryDllEventSignaledTrusted(evName, &trustedExists);
+    if (trustedExists) {
+        g_sdrGammaSplicedDwmPid.store(signaled ? curPid : 0, std::memory_order_release);
+        return publish(signaled);
+    }
+
+    // 2. Fallback when the event has not been created yet (or cannot be opened): telemetry for THIS dwm.exe PID.
+    DwmHookTelemetryBlock* b = g_telemetryPtr.load(std::memory_order_acquire);
+    if (b && b->magic == DWM_HOOK_TELEMETRY_MAGIC && b->version == DWM_HOOK_TELEMETRY_VERSION &&
+        b->dwmPid == curPid && b->sdrGammaSpliceCount > 0u) {
+        g_sdrGammaSplicedDwmPid.store(curPid, std::memory_order_release);
+        return publish(true);
+    }
+
+    // 3. No marker and no live telemetry splice: the latch, for this pid only. One left by a dwm.exe that is gone is dropped.
+    DWORD latched = g_sdrGammaSplicedDwmPid.load(std::memory_order_acquire);
+    if (latched != 0 && latched != curPid) {
+        g_sdrGammaSplicedDwmPid.compare_exchange_strong(latched, 0, std::memory_order_acq_rel);
+        return publish(false);
+    }
+    return publish(latched == curPid);
+}
+
+bool IsDwmSdrGammaSplicedCached() {
+    // What the overlay's desktop gamma steps aside for: the splice (or the live machine's hold), and the user's pause
+    // of per-surface 2.2 — the pause means "no gamma on SDR content", for the overlay's shader exactly as for the HDR
+    // MHC variants (the pause used to clear g_desktopGammaMode for this; it no longer touches the configured mode).
+    return g_cachedSdrGammaSpliced.load(std::memory_order_acquire) || Cp4UserPausedNow();
+}
+
+void SetDwmSdrGammaSplicedLatchForTest(uint32_t dwmPid) {
+    g_sdrGammaSplicedTestLatch.store(dwmPid, std::memory_order_release);
+    if (dwmPid == 0) g_sdrGammaSplicedDwmPid.store(0, std::memory_order_release);   // "not spliced" for the tests
+    g_cachedSdrGammaSpliced.store(dwmPid != 0, std::memory_order_release);
+}
+
+static DwmHookTelemetryBlock* EnsureDwmHookTelemetry() {   // g_dwmInjectMutex held
+    DwmHookTelemetryBlock* b = g_telemetryPtr.load();
+    if (b) return b;
+    // The section is made at the V2 size (the v1 block + the CP4 status tail). A DLL that predates the tail maps the
+    // first sizeof(DwmHookTelemetryBlock) bytes, whose layout is unchanged, and never sees it.
+    g_telemetryHandle = CreateHookObject(DwmHookObjectKind::SectionShared, L"DWM hook telemetry block", [](SECURITY_ATTRIBUTES* sa) {
+        return CreateFileMappingW(INVALID_HANDLE_VALUE, sa, PAGE_READWRITE, 0, sizeof(DwmHookTelemetryBlockV2),
+                                  DWM_HOOK_TELEMETRY_NAME);
+    });
+    if (!g_telemetryHandle) return nullptr;
+    DwmHookTelemetryBlockV2* v2 = static_cast<DwmHookTelemetryBlockV2*>(
+        MapViewOfFile(g_telemetryHandle, FILE_MAP_WRITE, 0, 0, sizeof(DwmHookTelemetryBlockV2)));
+    if (v2) {
+        b = &v2->base;   // offset 0: the v1 readers below keep their pointer
+    } else {
+        // A section of this name an older DesktopLUT made at the v1 size (a DLL of its still holds it open): the v1
+        // block alone. No status tail then: the live machine reads "not reported" and stays passive.
+        b = static_cast<DwmHookTelemetryBlock*>(MapViewOfFile(g_telemetryHandle, FILE_MAP_WRITE, 0, 0, sizeof(DwmHookTelemetryBlock)));
+    }
+    if (!b) { CloseHandle(g_telemetryHandle); g_telemetryHandle = nullptr; return nullptr; }
+    g_telemetryV2Ptr.store(v2);
+    g_telemetryPtr.store(b);
+    return b;
+}
+
+void ResetDwmHookTelemetry() {
+    std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
+    DwmHookTelemetryBlock* b = EnsureDwmHookTelemetry();
+    if (!b) return;
+    if (DwmHookTelemetryBlockV2* v2 = g_telemetryV2Ptr.load()) memset(v2, 0, sizeof(DwmHookTelemetryBlockV2));
+    else memset(b, 0, sizeof(DwmHookTelemetryBlock));
+}
+
+bool ReadDwmHookSdrGammaStatus(DwmHookSdrGammaStatus& out) {
+    std::memset(&out, 0, sizeof(out));
+    DwmHookTelemetryBlockV2* v2 = g_telemetryV2Ptr.load(std::memory_order_acquire);
+    if (!v2) return false;
+    const DwmHookSdrGammaStatus* s = &v2->sdrGamma;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        const uint32_t s1 = s->seq;
+        if (s1 & 1u) { YieldProcessor(); continue; }   // the DLL is writing
+        std::atomic_thread_fence(std::memory_order_acquire);
+        DwmHookSdrGammaStatus tmp;
+        std::memcpy(&tmp, (const void*)s, sizeof(tmp));
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (s->seq != s1) continue;
+        if (tmp.magic != DWM_HOOK_SDR_STATUS_MAGIC || tmp.version != DWM_HOOK_SDR_STATUS_VERSION) return false;
+        out = tmp;
+        return true;
+    }
+    return false;
+}
+
+bool ReadDwmHookTelemetry(DwmHookTelemetryBlock& out) {
+    DwmHookTelemetryBlock* b = g_telemetryPtr.load();
+    if (!b) return false;
+    std::memset(&out, 0, sizeof(out));
+    out.magic = b->magic;
+    out.version = b->version;
+    out.dwmPid = b->dwmPid;
+    if (out.magic != DWM_HOOK_TELEMETRY_MAGIC || out.version != DWM_HOOK_TELEMETRY_VERSION)
+        return false;
+    uint32_t n = b->activeSlots;
+    if (n > MAX_DWM_HOOK_MONITORS) n = MAX_DWM_HOOK_MONITORS;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    out.activeSlots = n;
+    for (uint32_t i = 0; i < n; i++) {
+        DwmHookMonitorTelemetry tmp = {};
+        bool got = false;
+        for (int attempt = 0; attempt < 8; attempt++) {
+            const uint32_t s1 = b->slots[i].seq;
+            if (s1 & 1u) { YieldProcessor(); continue; }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            std::memcpy(&tmp, (const void*)&b->slots[i], sizeof(tmp));
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (b->slots[i].seq == s1) { got = true; break; }
+        }
+        out.slots[i] = got ? tmp : DwmHookMonitorTelemetry{};
+    }
+    out.sdrGammaSpliceCount = b->sdrGammaSpliceCount;
+    out.sdrGammaHookArmed = b->sdrGammaHookArmed;
+    // The splice latch follows the block only when it is the session's current dwm.exe that wrote it (a block left by
+    // a dwm.exe that has restarted says nothing about the one running now). Clearing is
+    // IsDwmSdrGammaSplicedForCurrentDwm's alone: it knows the marker event and the current pid.
+    if (out.dwmPid != 0 && out.sdrGammaSpliceCount > 0u && out.dwmPid == CurrentSessionDwmPidCached())
+        g_sdrGammaSplicedDwmPid.store(out.dwmPid, std::memory_order_release);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// CP4: live activation and live revert of the per-surface SDR gamma 2.2
+// ---------------------------------------------------------------------------
+
+const char* Cp4LiveStateName(Cp4LiveState s) {
+    switch (s) {
+    case Cp4LiveState::Off:         return "off";
+    case Cp4LiveState::Arming:      return "arming";
+    case Cp4LiveState::Engaging:    return "engaging";
+    case Cp4LiveState::Active:      return "active";
+    case Cp4LiveState::Disengaging: return "disengaging";
+    case Cp4LiveState::Restoring:   return "restoring";
+    case Cp4LiveState::Stranded:    return "stranded";
+    }
+    return "off";
+}
+
+Cp4LiveAction PlanCp4LiveStep(const Cp4LiveInputs& in) {
+    Cp4LiveAction a;
+    const bool capKnown = in.capability >= 0;
+    const bool passiveDll = capKnown && in.capability < 2;        // an older DLL, or an unverified dwmcore
+    const bool live = in.capability >= 2 || (!capKnown && in.predictedLive);
+    // Never without a DLL to hand over to: attached, or on its way (an injection under way).
+    const bool mayEngage = in.want && live && !in.retryBlocked && (in.hookActive || in.attachPending);
+    // A sweep finished since Engaging began. (`!=`, not `>`: the serial is the DLL's and starts over with a new DLL.)
+    const bool sweepNew = in.statusValid && in.serial != in.startSerial;
+    // A fault inside the eviction's second phase: the DLL sweeps no more and reports capability 0 from then on, so it
+    // also reads as a passive DLL. It is asked BEFORE `passiveDll` in Engaging / Active: the flag is withdrawn and the
+    // longest backoff runs (the passive branch would have left the flag published and never counted the failure).
+    const bool faulted = in.statusValid && in.lastResult == DWM_HOOK_SDR_SWEEP_FAULT_PHASE2;
+    // Mixed HDR + ACM SDR: the template the DLL latched against the one the published config asks for. They differ
+    // for the moment between a display entering or leaving ACM SDR and the DLL's next sweep (which runs inside a
+    // present: a still desktop has none until one is asked for).
+    const bool guardMatches = !in.statusValid || (in.acmGuarded != 0u) == in.wantAcmGuard;
+    Cp4LiveState next = in.state;
+    auto withdraw = [&]() { next = Cp4LiveState::Disengaging; a.publishConfig = true; a.recompose = in.hookActive; };
+    auto engage = [&]() { next = Cp4LiveState::Engaging; a.publishConfig = true; a.recompose = in.hookActive; };
+
+    switch (in.state) {
+    case Cp4LiveState::Off:
+        // The MHC variants step aside first: nothing is published in this step.
+        if (mayEngage) { next = Cp4LiveState::Arming; a.reconcileMhc = true; }
+        break;
+
+    case Cp4LiveState::Arming:
+        if (!in.want || !live) {
+            next = Cp4LiveState::Restoring;                       // nothing was published: only the hold to give back
+        } else if (!in.mhcSyncPending && (!in.hookActive || in.stateAgeMs >= kCp4ArmSettleMs)) {
+            // No HDR variant carries desktop gamma any more, and the swap has had its moment to reach scanout (no
+            // hook attached yet: the injection takes longer than that by itself).
+            engage();
+        } else {
+            a.reconcileMhc = in.mhcSyncPending;                   // a swap that had to wait (a dialog, the maintenance lock)
+        }
+        break;
+
+    case Cp4LiveState::Engaging:
+        if (!in.want) {
+            withdraw();
+        } else if (faulted) {
+            withdraw();                                           // (before passiveDll: a faulted DLL reports capability 0)
+            a.engageFailed = true;
+        } else if (passiveDll) {
+            next = Cp4LiveState::Restoring;                       // the flag stays, by the passive rule; the marker rules MHC
+        } else if (!in.hookActive) {
+            // Waiting for a DLL: the timeout runs from its attach. With no injection under way and none arriving
+            // (the hook stood down, was lost for good) the variants are not kept aside for nothing.
+            if (in.attachPending) a.restartClock = true;
+            else if (in.stateAgeMs >= kCp4EngageTimeoutMs) withdraw();
+        } else if (sweepNew && (in.lastResult == DWM_HOOK_SDR_SWEEP_ABORT_PHASE1 || in.rewriteFailures > 0)) {
+            withdraw();
+            a.engageFailed = true;
+        } else if (in.statusValid && in.latched == 1 && in.lastResult == DWM_HOOK_SDR_SWEEP_OK && in.rewriteFailures == 0 &&
+                   guardMatches &&                                // the latch is on the template the config asks for
+                   (sweepNew || in.stateAgeMs >= kCp4EngageStableMs)) {
+            next = Cp4LiveState::Active;
+            a.engaged = true;
+            a.recompose = in.evicted > 0;                         // an idle desktop repaints with the new shaders now
+        } else if (in.stateAgeMs >= kCp4EngageTimeoutMs) {
+            if (!in.statusValid) {
+                next = Cp4LiveState::Restoring;                   // a DLL that reports nothing is a passive one
+                a.concludePassive = true;
+            } else {
+                withdraw();
+                a.engageFailed = true;
+            }
+        } else {
+            a.recompose = true;                                   // the sweep runs inside a present: a still desktop has none
+        }
+        break;
+
+    case Cp4LiveState::Active:
+        if (!in.want) {
+            withdraw();
+        } else if (faulted) {
+            withdraw();                                           // (before passiveDll: a faulted DLL reports capability 0)
+            a.engageFailed = true;
+        } else if (passiveDll) {
+            next = Cp4LiveState::Restoring;
+        } else if (!in.hookActive) {
+            next = Cp4LiveState::Engaging;                        // the flag stays published for the DLL that returns
+        } else if (in.statusValid && in.rewriteFailures > 0) {
+            withdraw();
+            a.engageFailed = true;
+        } else if (in.statusValid && in.latched == 0) {
+            next = Cp4LiveState::Engaging;                        // a new DLL or a fresh device: the latch is proven again
+            a.recompose = true;
+        } else if (!guardMatches) {
+            // The ACM guard moved under a latched DLL (a display entered or left ACM SDR): the DLL swaps its template
+            // in its next sweep, which needs a present. Proven again through Engaging, which keeps asking for one and
+            // rolls back (with the backoff) if the DLL never gets there — never a silent "active" on the wrong template.
+            next = Cp4LiveState::Engaging;
+            a.recompose = true;
+        } else {
+            a.reconcileMhc = in.mhcSyncPending;                   // e.g. the ACM guard's set of displays moved
+        }
+        break;
+
+    case Cp4LiveState::Disengaging: {
+        // Clean: this dwm.exe's marker is reset, and a DLL that reports says the same.
+        const bool clean = !in.markerSignaled &&
+                           (!in.hookActive || !in.statusValid || (in.latched == 0 && in.spliced == 0));
+        if (passiveDll) {
+            next = Cp4LiveState::Restoring;                       // nothing can be evicted live: the marker rules MHC
+        } else if (clean) {
+            if (mayEngage) engage();                              // wanted again before the hold was given back
+            else { next = Cp4LiveState::Restoring; a.recompose = in.hookActive; }   // stock shaders on a still desktop too
+        } else if (in.stateAgeMs >= kCp4DisengageTimeoutMs) {
+            next = in.markerSignaled ? Cp4LiveState::Stranded : Cp4LiveState::Restoring;
+        } else {
+            a.recompose = in.hookActive;
+        }
+        break;
+    }
+
+    case Cp4LiveState::Restoring:
+        next = Cp4LiveState::Off;
+        a.reconcileMhc = true;                                    // the hold is gone: the variants follow the setting again
+        break;
+
+    case Cp4LiveState::Stranded:
+        if (passiveDll || !in.markerSignaled) {
+            next = Cp4LiveState::Restoring;                       // a new dwm.exe, or the splice reverted on a fresh device
+        } else if (in.hookActive && in.statusValid && in.newAttachSinceStranded) {
+            if (mayEngage) engage();
+            else withdraw();                                      // the new DLL's sweep repairs what the old one left
+        }
+        break;
+    }
+
+    a.next = next;
+    a.holdMhcDg = next == Cp4LiveState::Arming || next == Cp4LiveState::Engaging || next == Cp4LiveState::Active ||
+                  next == Cp4LiveState::Disengaging || next == Cp4LiveState::Stranded;
+    a.publishHook = next == Cp4LiveState::Engaging || next == Cp4LiveState::Active;
+    a.liveGate = live || (next != Cp4LiveState::Off && next != Cp4LiveState::Restoring);
+    const bool moved = next != in.state;
+    a.fastTick = (next == Cp4LiveState::Arming && (moved || in.stateAgeMs < kCp4ArmFastWindowMs)) ||
+                 (next == Cp4LiveState::Engaging && in.hookActive) ||
+                 next == Cp4LiveState::Disengaging || next == Cp4LiveState::Restoring;
+    return a;
+}
+
+// The machine's memory. GUI thread only (the tick), apart from the atomics declared above the public API.
+static ULONGLONG s_cp4EnteredMs = 0;
+static uint32_t s_cp4StartSerial = 0;
+static int s_cp4Failures = 0;
+static ULONGLONG s_cp4RetryNotBeforeMs = 0;
+static uint32_t s_cp4StrandedEpoch = 0;
+static DWORD s_cp4DwmPid = 0;
+static bool s_cp4StartPending = false;    // an injection is under way: until the DLL's attach notice (or a stop)
+static ULONGLONG s_cp4StartPendingMs = 0;
+static bool s_cp4Stopped = false;         // the live layers are going down: "off" until the next start
+static bool s_cp4PublishOwed = false;     // a publish found the injection lock taken: again on the next tick
+static uint32_t s_cp4LastKeepDgMask = 0;
+
+Cp4LiveState Cp4LiveStateNow() { return static_cast<Cp4LiveState>(g_cp4State.load(std::memory_order_acquire)); }
+bool Cp4HoldsMhcDesktopGamma() { return g_cp4HoldMhcDg.load(std::memory_order_acquire); }
+bool IsCp4AcmGuardActive() { return g_cp4AcmGuard.load(std::memory_order_acquire); }
+uint32_t Cp4AcmGuardKeepDgMask() {
+    return g_cp4AcmGuard.load(std::memory_order_acquire) ? g_cp4AcmGuardKeepDgMask.load(std::memory_order_acquire) : 0u;
+}
+
+// The status tail, only when it is the attached DLL's in this session's dwm.exe (the block is emptied before every
+// injection, and the v1 head names the dwm.exe that wrote it).
+static bool ReadCp4StatusForCurrentDwm(DwmHookSdrGammaStatus& st) {
+    if (!ReadDwmHookSdrGammaStatus(st)) return false;
+    const DwmHookTelemetryBlock* b = g_telemetryPtr.load(std::memory_order_acquire);
+    if (!b || b->magic != DWM_HOOK_TELEMETRY_MAGIC) return false;
+    const DWORD cur = CurrentSessionDwmPidCached();
+    return cur != 0 && b->dwmPid == cur;
+}
+
+bool IsCp4LiveEvictActive() {
+    DwmHookSdrGammaStatus st = {};
+    if (!ReadCp4StatusForCurrentDwm(st) || st.capability < 2u) return false;
+    if (!IsDwmHookActive()) return false;
+    const Cp4LiveState s = Cp4LiveStateNow();
+    return st.latched != 0u || st.spliced != 0u || s == Cp4LiveState::Engaging || s == Cp4LiveState::Active;
+}
+
+bool Cp4SuppressesGammaWhitelist() {
+    // Atomics only (no kernel object, no process list): the whitelist thread and the UI snapshot ask on every tick.
+    // The cached splice verdict is kept current by the hook watchdog, the MHC verify tick and the live machine.
+    // Deliberately NOT "the switch is on": with the hook detached, an engage rolled back into its backoff, or a
+    // passive DLL that has not spliced, the HDR MHC variant with desktop gamma is what is on screen — the whitelist
+    // must still switch it off for a listed app, and the hotkey / UI must act on it.
+    // The user's pause counts: nothing applies gamma then (the MHC variants keep it out too), the hotkey and the UI
+    // switch are what bring it back, and there is no MHC desktop gamma on screen for the whitelist to switch off.
+    if (!g_dwmHookMode.load() || !g_dwmHookSdrGamma22.load()) return false;
+    return Cp4HoldsMhcDesktopGamma() || IsDwmSdrGammaSplicedCached();   // (the cached verdict includes the pause)
+}
+
+int DwmHookCompositionPatchState() {
+    DwmHookSdrGammaStatus st = {};
+    if (!ReadCp4StatusForCurrentDwm(st) || (st.hookCaps & DWM_HOOK_CAP_KNOWN) == 0u) return -1;
+    return (st.hookCaps & DWM_HOOK_CAP_COMPOSITION_PATCHES) != 0u ? 1 : 0;
+}
+
+bool DwmHookHasCompositionPatches() {
+    return DwmHookCompositionPatchState() != 0;   // not reported (an older DLL always installed them): true
+}
+
+// The attached DLL's word on whether fullscreen games can flip natively (selective-iFlip hooks installed, OR
+// attached for SDR gamma 2.2 alone with zero composition-forcing patches): false only when it reports caps that
+// have composition patches without selective iFlip. An older DLL (no caps), or one that has not written its status
+// yet: the switch decides, as it always did.
+static bool ResidentDllHasSelectiveIFlip() {
+    DwmHookSdrGammaStatus st = {};
+    if (ReadCp4StatusForCurrentDwm(st) && (st.hookCaps & DWM_HOOK_CAP_KNOWN) != 0u)
+        return (st.hookCaps & DWM_HOOK_CAP_SELECTIVE_IFLIP) != 0u ||
+               (st.hookCaps & DWM_HOOK_CAP_COMPOSITION_PATCHES) == 0u;
+    return true;
+}
+
+bool IsDwmHookSelectiveIFlipEffective() {
+    if (!g_dwmHookMode.load() || !g_dwmHookSelectiveIFlip.load()) return false;   // the usual case: two atomics
+    return IsDwmHookActive() && ResidentDllHasSelectiveIFlip();
+}
+
+bool IsDwmHookSelectiveIFlipExpected() {
+    if (!g_dwmHookMode.load() || !g_dwmHookSelectiveIFlip.load()) return false;   // the usual case: two atomics
+    return !IsDwmHookActive() || ResidentDllHasSelectiveIFlip();                   // none resident: the request stands
+}
+
+bool IsDwmHookSdrGammaArmed() {
+    if (!IsDwmHookActive()) return false;
+    DwmHookTelemetryBlock tb = {};
+    if (!ReadDwmHookTelemetry(tb)) return false;
+    const DWORD cur = CurrentSessionDwmPidCached();
+    if (cur == 0 || tb.dwmPid != cur) return false;
+    return (tb.sdrGammaHookArmed & DWM_HOOK_SDR_GAMMA_FLAG_ARMED) != 0u;
+}
+
+static bool OnHubThread() {
+    return g_gui.hwndMain && GetWindowThreadProcessId(g_gui.hwndMain, nullptr) == GetCurrentThreadId();
+}
+
+void RequestCp4LiveTick() {
+    if (!g_gui.hwndMain) return;
+    if (g_cp4TickPosted.exchange(true, std::memory_order_acq_rel)) return;   // one is on its way
+    if (!PostMessage(g_gui.hwndMain, WM_TIMER, CP4_LIVE_TIMER_ID, 0)) g_cp4TickPosted.store(false, std::memory_order_release);
+}
+
+// Stores what a step decided. The order matters to readers on other threads: a state that holds is stored hold first,
+// a state that publishes is stored gate first, so nobody reads "published" without "held".
+static void StoreCp4Outputs(const Cp4LiveAction& a) {
+    if (a.holdMhcDg) g_cp4HoldMhcDg.store(true, std::memory_order_release);
+    if (a.liveGate) g_cp4LiveGate.store(true, std::memory_order_release);
+    g_cp4PublishHook.store(a.publishHook, std::memory_order_release);
+    if (!a.liveGate) g_cp4LiveGate.store(false, std::memory_order_release);
+    if (!a.holdMhcDg) g_cp4HoldMhcDg.store(false, std::memory_order_release);
+    g_cp4State.store(static_cast<uint8_t>(a.next), std::memory_order_release);
+}
+
+static bool Cp4WantNow() {
+    if (!g_dwmHookSdrGamma22.load() || !g_dwmHookMode.load()) return false;
+    if (g_appShuttingDown.load() || s_cp4Stopped) return false;
+    if (IsCalibrationSessionActive() || MhcPreviewActive()) return false;
+    // An injection is under way: the DLL hooks CreatePixelShader (and with it gets its live eviction) only when the
+    // flag is in the config it reads at its attach — for that one moment the rule is the switch alone, as it always
+    // was. The first tick after the attach applies the rest (user pause, no HDR display: withdrawn live).
+    if (s_cp4StartPending) return true;
+    if (g_sdrGammaHotkeyPaused.load(std::memory_order_acquire)) return false;
+    if (!g_gui.isRunning) return false;
+    // Per-surface BoostSDRLuminance never touches native HDR10 PQ surfaces (mpv, DaVinci Resolve, HDR games),
+    // so the global Desktop Gamma whitelist is intentionally ignored when surface swap is enabled.
+    return AnyDxgiMonitorHdr();
+}
+
+void TickCp4LiveStateMachine(const char* why) {
+    if (g_gui.hwndMain && !OnHubThread()) { RequestCp4LiveTick(); return; }
+    g_cp4TickPosted.store(false, std::memory_order_release);
+    // An injection that never reported back (it failed without a notice): the start is over.
+    if (s_cp4StartPending && GetTickCount64() - s_cp4StartPendingMs > 30000ull) s_cp4StartPending = false;
+
+    // A new dwm.exe starts with a stock shader cache and a new DLL: what failed in the old one says nothing here.
+    const DWORD dwmPid = CurrentSessionDwmPidCached();
+    if (dwmPid != s_cp4DwmPid) {
+        s_cp4DwmPid = dwmPid;
+        s_cp4Failures = 0;
+        s_cp4RetryNotBeforeMs = 0;
+    }
+    if (!g_dwmHookSdrGamma22.load()) { s_cp4Failures = 0; s_cp4RetryNotBeforeMs = 0; }
+
+    bool fast = false;
+    for (int step = 0; step < 6; step++) {
+        const ULONGLONG now = GetTickCount64();
+        Cp4LiveInputs in;
+        in.state = Cp4LiveStateNow();
+        in.stateAgeMs = now - s_cp4EnteredMs;
+        in.startSerial = s_cp4StartSerial;
+        in.want = Cp4WantNow();
+        // At rest with nothing asked for and nothing held, the machine reads no kernel object and no settings.
+        if (in.state == Cp4LiveState::Off && !in.want) {
+            Cp4LiveAction rest;
+            rest.next = Cp4LiveState::Off;
+            const int predicted = g_cp4Predicted.load(std::memory_order_acquire);
+            DwmHookSdrGammaStatus st = {};
+            const bool valid = ReadCp4StatusForCurrentDwm(st);
+            // No status: live only where a staged resolution.dat said so (nothing staged yet = the passive rule, the
+            // flag in a config no DLL reads; an injection plans with "assumed live" through Cp4LivePrepareForStart).
+            rest.liveGate = valid ? st.capability >= 2u : predicted > 0;
+            StoreCp4Outputs(rest);
+            break;
+        }
+        in.hookActive = IsDwmHookActive();
+        in.attachPending = s_cp4StartPending;
+        DwmHookSdrGammaStatus st = {};
+        in.statusValid = in.hookActive && ReadCp4StatusForCurrentDwm(st);
+        if (in.statusValid) {
+            in.capability = static_cast<int>(st.capability);
+            in.serial = st.serial;
+            in.latched = st.latched;
+            in.spliced = st.spliced;
+            in.lastResult = st.lastResult;
+            in.rewriteFailures = st.rewriteFailures;
+            in.evicted = st.evicted;
+            in.acmGuarded = st.acmGuarded;
+            // The attached DLL said it is passive (an older build, an unverified dwmcore, a faulted sweep): what the
+            // staged resolution.dat promised no longer holds for it. Everything that reads the prediction while no
+            // status is valid (the rest branch below, the exit's release) plans with the passive rule from now on; the
+            // next injection stages afresh and predicts again.
+            if (st.capability < 2u) g_cp4Predicted.store(0, std::memory_order_release);
+        }
+        // The guard the last publish decided (g_cp4AcmGuard) against the template the DLL latched: compared in Active
+        // and Engaging (PlanCp4LiveStep), so a display entering or leaving ACM SDR converges without a re-injection.
+        in.wantAcmGuard = IsCp4AcmGuardActive();
+        in.predictedLive = g_cp4Predicted.load(std::memory_order_acquire) != 0;
+        in.retryBlocked = now < s_cp4RetryNotBeforeMs;
+        in.newAttachSinceStranded = g_cp4AttachEpoch.load(std::memory_order_acquire) != s_cp4StrandedEpoch;
+        in.markerSignaled = IsDwmSdrGammaSplicedForCurrentDwm();
+        if (in.state == Cp4LiveState::Arming || in.state == Cp4LiveState::Active)
+            in.mhcSyncPending = MhcDesktopGammaPermSyncPending();
+
+        const Cp4LiveAction a = PlanCp4LiveStep(in);
+        const bool moved = a.next != in.state;
+        const bool heldBefore = g_cp4HoldMhcDg.load(std::memory_order_acquire);
+        const bool publishedBefore = g_cp4PublishHook.load(std::memory_order_acquire);
+        StoreCp4Outputs(a);
+        if (moved || a.restartClock) {
+            s_cp4EnteredMs = now;
+            s_cp4StartSerial = (a.next == Cp4LiveState::Engaging && in.statusValid && !a.restartClock) ? in.serial : 0u;
+        }
+        if (moved) {
+            std::cout << "[SDR gamma 2.2] " << Cp4LiveStateName(in.state) << " -> " << Cp4LiveStateName(a.next)
+                      << " (" << (why ? why : "") << ")" << std::endl;
+            if (a.next == Cp4LiveState::Stranded) {
+                s_cp4StrandedEpoch = g_cp4AttachEpoch.load(std::memory_order_acquire);
+                std::cout << "[SDR gamma 2.2] the DWM hook did not confirm the revert and the splice marker is still set: "
+                             "the HDR MHC profiles keep desktop gamma out until it clears" << std::endl;
+            }
+        }
+        if (a.engaged) { s_cp4Failures = 0; s_cp4RetryNotBeforeMs = 0; }
+        if (a.engageFailed) {
+            // Not again at once: every attempt swaps the MHC variants. 30 s, 1 min, ... up to about 16 min; a fault
+            // inside the sweep (the DLL sweeps no more) waits the longest from the start.
+            const bool fault = in.statusValid && in.lastResult == DWM_HOOK_SDR_SWEEP_FAULT_PHASE2;
+            const int stepUp = fault ? 5 : (std::min)(s_cp4Failures, 5);
+            s_cp4Failures++;
+            s_cp4RetryNotBeforeMs = now + (30000ull << stepUp);
+            std::cout << "[SDR gamma 2.2] the DWM hook did not take the live switch (result " << in.lastResult
+                      << ", rewrite failures " << in.rewriteFailures << (in.statusValid ? "" : ", no status")
+                      << "): rolled back" << std::endl;
+        }
+        if (a.concludePassive) g_cp4Predicted.store(0, std::memory_order_release);
+        // The cached verdict the overlay reads follows the hold (IsDwmSdrGammaSplicedForCurrentDwm publishes it).
+        if (heldBefore != a.holdMhcDg) IsDwmSdrGammaSplicedForCurrentDwm();
+        // The variants first on the way in (a.reconcileMhc with the hold just set), the flag first on the way out.
+        // (Not after a remove-everything: a swap would bake a profile of ours again.)
+        if (a.reconcileMhc && !uninst::UninstallRan()) ReconcileMhcDesktopGammaPerm();
+        if (a.publishConfig || publishedBefore != a.publishHook) s_cp4PublishOwed = true;
+        if (s_cp4PublishOwed && TryUpdateDwmHookSharedConfig()) s_cp4PublishOwed = false;
+        if (a.recompose && !s_cp4PublishOwed) RequestDesktopRecompose(/*immediate=*/true);
+        fast = a.fastTick || s_cp4PublishOwed;
+        if (!moved) break;
+    }
+
+    // The ACM guard's set of exempt displays moved (a display entered or left ACM SDR, an SDR white level crossed
+    // 81 nits): the variants follow (cheap when they already agree).
+    const uint32_t keepMask = Cp4AcmGuardKeepDgMask();
+    if (keepMask != s_cp4LastKeepDgMask) {
+        s_cp4LastKeepDgMask = keepMask;
+        if ((Cp4HoldsMhcDesktopGamma() || IsDwmSdrGammaSplicedCached()) && !uninst::UninstallRan())
+            ReconcileMhcDesktopGammaPerm();
+    }
+
+    if (g_gui.hwndMain && OnHubThread()) {
+        if (fast && !g_appShuttingDown.load()) SetTimer(g_gui.hwndMain, CP4_LIVE_TIMER_ID, kCp4FastTickMs, nullptr);
+        else KillTimer(g_gui.hwndMain, CP4_LIVE_TIMER_ID);
+    }
+}
+
+void Cp4LivePrepareForStart() {
+    if (g_gui.hwndMain && !OnHubThread()) return;
+    s_cp4Stopped = false;
+    s_cp4StartPending = true;
+    s_cp4StartPendingMs = GetTickCount64();
+    // A new DLL is a new attempt: what an earlier one refused does not hold it back.
+    s_cp4RetryNotBeforeMs = 0;
+    TickCp4LiveStateMachine("injection");
+}
+
+void Cp4LiveNoteHookAttached() {
+    g_cp4AttachEpoch.fetch_add(1, std::memory_order_acq_rel);
+    if (!g_gui.hwndMain || OnHubThread()) s_cp4StartPending = false;   // (WM_DWMHOOK_INJECTED: the GUI thread)
+}
+
+void Cp4LiveNoteStartFailed() {
+    // s_cp4StartPending is the GUI thread's: from anywhere else only the tick is asked for (the rule then ends at its
+    // 30 s timeout, as before).
+    if (g_gui.hwndMain && !OnHubThread()) { RequestCp4LiveTick(); return; }
+    // No DLL is coming from that injection: "want" no longer follows the switch alone, and an Engaging machine stops
+    // restarting its clock for an attach (PlanCp4LiveStep: attachPending) — with no hook it withdraws after its
+    // timeout and the HDR MHC variants get their desktop gamma back, instead of staying aside for up to 30 s more.
+    s_cp4StartPending = false;
+    TickCp4LiveStateMachine("inject failed");
+}
+
+uint32_t DwmHookInjectSerial() { return g_hookInjectSerial.load(std::memory_order_acquire); }
+
+bool DwmHookPublishedConfigHasRenderWork() {
+    // This process is the config's only writer, always under g_dwmInjectMutex: with the lock the mapped copy is whole.
+    // Never waited for (GUI thread): an injection holds it for seconds, and the next reconcile asks again.
+    std::unique_lock<std::recursive_mutex> lock(g_dwmInjectMutex, std::try_to_lock);
+    if (!lock.owns_lock() || !g_sharedMemPtr) return false;
+    // The DLL's own attach rule (dllmain.cpp, hasRenderWork), for the part that travels in the config.
+    const DwmHookSharedConfig& cfg = *g_sharedMemPtr;
+    if (cfg.mhcPreviewGen != 0u || cfg.mhcStandingGen != 0u) return true;
+    const uint32_t n = (std::min)(cfg.numMonitors, static_cast<uint32_t>(MAX_DWM_HOOK_MONITORS));
+    for (uint32_t i = 0; i < n; i++)
+        if (cfg.monitors[i].tonemapEnabled != 0u) return true;
+    if (g_sharedMemBytes >= sizeof(DwmHookSharedConfigV2)) {
+        const DwmHookSharedConfigV2& v2 = *reinterpret_cast<const DwmHookSharedConfigV2*>(g_sharedMemPtr);
+        constexpr uint32_t kExtraModules =
+            DWM_HOOK_POLICY_DEBAND | DWM_HOOK_POLICY_WARMTH | DWM_HOOK_POLICY_ANALYSIS_MASK;
+        for (uint32_t i = 0; i < n; i++)
+            if ((v2.ext.mon[i].policyFlags & kExtraModules) != 0u) return true;
+    }
+    return false;
+}
+
+bool Cp4LiveBeginStop(bool stopping) {
+    if (g_gui.hwndMain && !OnHubThread()) return false;
+    if (stopping) {
+        s_cp4Stopped = true;        // (g_gui.isRunning stays true for most of a stop: this is what says "off")
+        s_cp4StartPending = false;
+    }
+    const bool published = g_cp4PublishHook.load(std::memory_order_acquire);
+    // Not stopping (calibration.enter): the session itself makes `want` false. Engaging / Active -> Disengaging, the
+    // flag withdrawn.
+    TickCp4LiveStateMachine(stopping ? "stop" : "withdrawn");
+    return published;
+}
+
+void Cp4LiveNoteStarted() {
+    if (g_gui.hwndMain && !OnHubThread()) return;
+    s_cp4Stopped = false;
+    TickCp4LiveStateMachine("started");
+}
+
+void Cp4LiveReleaseForExit() {
+    Cp4LiveAction off;
+    off.next = Cp4LiveState::Off;
+    off.liveGate = g_cp4Predicted.load(std::memory_order_acquire) > 0;
+    StoreCp4Outputs(off);
+    s_cp4PublishOwed = false;
+    IsDwmSdrGammaSplicedForCurrentDwm();   // the cached verdict without the hold
+}
+
+void ResetCp4LiveForTest() {
+    Cp4LiveAction off;
+    StoreCp4Outputs(off);
+    g_sdrGammaHotkeyPaused.store(false, std::memory_order_release);
+    g_cp4Predicted.store(-1, std::memory_order_release);
+    g_cp4AcmGuard.store(false, std::memory_order_release);
+    g_cp4AcmGuardKeepDgMask.store(0, std::memory_order_release);
+    g_cp4TickPosted.store(false, std::memory_order_release);
+    s_cp4EnteredMs = 0; s_cp4StartSerial = 0; s_cp4Failures = 0; s_cp4RetryNotBeforeMs = 0;
+    s_cp4StrandedEpoch = 0; s_cp4DwmPid = 0; s_cp4StartPending = false; s_cp4Stopped = false;
+    s_cp4PublishOwed = false; s_cp4LastKeepDgMask = 0;
+}
+
 bool CreateDwmHookSharedMemory()
 {
     std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
     EnsureDwmHookFaldStatus();   // the DLL opens it from its present path (not fatal without it: no status shown)
+    EnsureDwmHookTelemetry();    // positive per-monitor present/LUT/FALD telemetry
     const bool freshMain = !g_sharedMemPtr;
 
     if (freshMain) {
-        // dwm.exe runs as Window Manager\DWM-<n>: the Window Manager group maps it READ only; SYSTEM and Administrators
-        // (this process) full; nobody else anything (shared/dwm_hook_security.h). It was a NULL DACL up to 3.0.0: any local
-        // process could rewrite the hook's configuration.
-        // Head + tuning tail (dwm_hook_config.h, DwmHookSharedConfigEx). An older DLL maps only the
-        // 464-byte head of this and is unaffected by the tail.
+        // V2 shared config: head (464 B) + FALD tuning tail (1040 B) + V2 ext (784 B).
+        // Older DLLs map 464 B or 1504 B and keep reading head / tail cleanly without seeing V2 ext.
         bool preexisting = false;
         g_sharedMemHandle = CreateHookObject(DwmHookObjectKind::SectionHostWritesDllReads, L"Shared config",
             [](SECURITY_ATTRIBUTES* sa) {
-                return CreateFileMappingW(INVALID_HANDLE_VALUE, sa, PAGE_READWRITE, 0, sizeof(DwmHookSharedConfigEx),
+                return CreateFileMappingW(INVALID_HANDLE_VALUE, sa, PAGE_READWRITE, 0, sizeof(DwmHookSharedConfigV2),
                                           DWM_HOOK_CONFIG_NAME);
             }, &preexisting);
 
@@ -1924,18 +3265,23 @@ bool CreateDwmHookSharedMemory()
             return false;
         }
 
-        // A mapping of this name that already existed (an older DLL still resident in dwm.exe keeps its
-        // handle open) keeps ITS size — the 464-byte head. Then the full view fails: fall back to the
-        // head and write no tail (that DLL could not read one anyway).
-        g_sharedMemBytes = sizeof(DwmHookSharedConfigEx);
+        // A pre-existing section from an older DLL keeps its smaller size: cascade V2 -> Ex -> head cleanly.
+        g_sharedMemBytes = sizeof(DwmHookSharedConfigV2);
         g_sharedMemPtr = static_cast<DwmHookSharedConfig*>(
             MapViewOfFile(g_sharedMemHandle, FILE_MAP_WRITE, 0, 0, g_sharedMemBytes));
+        if (!g_sharedMemPtr && preexisting) {
+            g_sharedMemBytes = sizeof(DwmHookSharedConfigEx);
+            g_sharedMemPtr = static_cast<DwmHookSharedConfig*>(
+                MapViewOfFile(g_sharedMemHandle, FILE_MAP_WRITE, 0, 0, g_sharedMemBytes));
+            if (g_sharedMemPtr)
+                std::wcout << L"[DWM Hook] Shared memory pre-existed at v1 size (Ex): V2 ext not written" << std::endl;
+        }
         if (!g_sharedMemPtr && preexisting) {
             g_sharedMemBytes = sizeof(DwmHookSharedConfig);
             g_sharedMemPtr = static_cast<DwmHookSharedConfig*>(
                 MapViewOfFile(g_sharedMemHandle, FILE_MAP_WRITE, 0, 0, g_sharedMemBytes));
             if (g_sharedMemPtr)
-                std::wcout << L"[DWM Hook] Shared memory pre-existed at the old size: FALD tuning tail not written" << std::endl;
+                std::wcout << L"[DWM Hook] Shared memory pre-existed at head-only size: FALD tuning tail not written" << std::endl;
         }
 
         if (!g_sharedMemPtr) {
@@ -2174,19 +3520,19 @@ bool RequestDwmHookFaldDump(int monIdx, bool isHDR, const std::wstring& destDir,
 // The FALD conv pass's variant for the hook (DwmHookFaldPackConvHint, bits 20-23 of faldFlags): the overlay's auto-tune
 // record (src/fald.cpp, FaldConvTuneCacheFile) for the adapter of the monitor and the lattice of the panel file the hook
 // holds. The variants are byte-identical (shared/fald_conv_tune.h): the hint only spares the hook its own timing, it can
-// never change a pixel. The hook itself reads no file (dwm.exe); the host reads them here only when their stamps moved:
-// a memo per (position, mode) keyed on the held panel file's stamp + content hash and the cache file's (path, size,
-// mtime). The cache file is re-stamped only when this process stored a record (FaldConvTuneCacheGeneration), the panel
-// changed, or a while passed (another writer); every other call is a few compares. Under g_dwmInjectMutex.
+// never change a pixel. The hook itself reads no file (dwm.exe); the host keeps a memo per (position, mode) keyed on
+// the panel's host-wide infoEpoch and the conv cache file's (path, size, mtime). The cache file is re-stamped only when
+// this process stored a record (FaldConvTuneCacheGeneration), the panel changed, or a while passed (another writer);
+// every other call is a few compares. Under g_dwmInjectMutex.
+// The panel lattice and starfield AUTO facts come directly from HookFaldPanel::sentInfo / heldInfo / baseInfo (parsed
+// once from the exact bytes staged or delivered live — zero panel-file I/O under g_dwmInjectMutex).
 struct HookConvHintMemo {
     int left = 0, top = 0;
     bool hdr = false;
-    std::wstring panelPath;                     // the held panel file the lattice below was read from
-    unsigned long long panelSize = 0, panelMtime = 0;
-    uint64_t panelHash = 0;
-    bool panelHashValid = false;
+    uint32_t panelInfoEpoch = 0;                // matches HookFaldPanel::infoEpoch
     bool latticeOk = false;                     // the file parsed (and is the bytes the hook holds)
     unsigned int cols = 0, rows = 0, sub = 0, wt = 0, ht = 0, we = 0, he = 0;
+    FaldStarPanelFacts starFacts;               // of the same bytes; {} (valid = false: the v1 numbers) while !latticeOk
     std::string adapterKey;                     // FaldConvTuneDeviceKey's text for the monitor's adapter ("" = not found)
     std::string cachePath;
     unsigned long long cacheSize = 0, cacheMtime = 0;
@@ -2238,11 +3584,13 @@ static bool HookConvCacheStamp(const std::string& pathUtf8, unsigned long long& 
     return true;
 }
 
-// The hint for the hook's entry (left, top, hdr): 0 when the hook holds no panel file there or no record knows the key.
-static uint32_t HookConvHintFor(int left, int top, bool hdr)
+// The memo of the hook's entry (left, top, hdr), brought up to date: the conv hint (0 = no record knows the key) and the
+// starfield's panel facts (from the in-memory parsed HookFaldPanelInfo — never reads panel files from disk). null = the
+// hook holds no panel file there. Call under g_dwmInjectMutex, never under g_monitorSettingsMutex, and copy what is needed.
+static const HookConvHintMemo* HookConvHintFor(int left, int top, bool hdr)
 {
     const HookFaldPanel* held = FindHookFaldPanel(left, top, hdr);
-    if (!held || held->wantPath.empty()) return 0;
+    if (!held || held->wantPath.empty()) return nullptr;
     HookConvHintMemo* m = nullptr;
     for (HookConvHintMemo& e : g_hookConvHints)
         if (e.left == left && e.top == top && e.hdr == hdr) { m = &e; break; }
@@ -2253,35 +3601,23 @@ static uint32_t HookConvHintFor(int left, int top, bool hdr)
         g_hookConvHints.push_back(e);
         m = &g_hookConvHints.back();
     }
-    const bool panelSame = m->everChecked && m->panelPath == held->wantPath && m->panelSize == held->wantSize &&
-                           m->panelMtime == held->wantMtime && m->panelHashValid == held->wantHashValid &&
-                           m->panelHash == held->wantHash;
+    const bool panelSame = m->everChecked && m->panelInfoEpoch == held->infoEpoch;
     const uint32_t gen = FaldConvTuneCacheGeneration();
     const unsigned long long now = GetTickCount64();
-    if (panelSame && m->storeGen == gen && now - m->checkedMs < HOOK_CONV_HINT_RECHECK_MS) return m->hint;
+    if (panelSame && m->storeGen == gen && now - m->checkedMs < HOOK_CONV_HINT_RECHECK_MS) return m;
     const bool firstCheck = !m->everChecked;
     m->everChecked = true;
     m->checkedMs = now;
     m->storeGen = gen;
     bool relook = !panelSame;
     if (!panelSame) {
-        m->panelPath = held->wantPath;
-        m->panelSize = held->wantSize; m->panelMtime = held->wantMtime;
-        m->panelHash = held->wantHash; m->panelHashValid = held->wantHashValid;
-        m->latticeOk = false;
-        std::vector<char> bytes;
-        DWORD readErr = 0;
-        FaldPanelParams p;
-        std::string err;
-        // Only the bytes the hook holds (the hash of what was staged or sent): a newer file waits for its delivery.
-        if (ReadWholeFile(held->wantPath, bytes, &readErr) &&
-            (!held->wantHashValid || FaldPanelContentHash(bytes.data(), bytes.size()) == held->wantHash) &&
-            ParseFaldPanelParams(bytes.data(), bytes.size(), p, err)) {
-            m->cols = p.cols; m->rows = p.rows; m->sub = p.sub;
-            m->wt = 2 * p.reachTrueC + 1; m->ht = 2 * p.reachTrueR + 1;
-            m->we = 2 * p.reachEstC + 1; m->he = 2 * p.reachEstR + 1;
-            m->latticeOk = true;
-        }
+        m->panelInfoEpoch = held->infoEpoch;
+        const HookFaldPanelInfo& info = held->sentInfo;
+        m->latticeOk = info.ok;
+        m->cols = info.cols; m->rows = info.rows; m->sub = info.sub;
+        m->wt = info.wt; m->ht = info.ht; m->we = info.we; m->he = info.he;
+        m->starFacts = info.starFacts;
+        relook = true;
     }
     if (!panelSame || firstCheck || m->adapterKey.empty()) {
         const std::string a = HookConvAdapterKeyAt(left, top);
@@ -2292,7 +3628,7 @@ static uint32_t HookConvHintFor(int left, int top, bool hdr)
     const bool stampOk = HookConvCacheStamp(path, cs, cm);
     if (path != m->cachePath || stampOk != m->cacheStampOk || cs != m->cacheSize || cm != m->cacheMtime) relook = true;
     m->cachePath = path; m->cacheStampOk = stampOk; m->cacheSize = cs; m->cacheMtime = cm;
-    if (!relook) return m->hint;
+    if (!relook) return m;
     uint32_t hint = 0;
     if (m->latticeOk && stampOk && !m->adapterKey.empty()) {
         FaldConvTuneRecord rec;
@@ -2304,19 +3640,88 @@ static uint32_t HookConvHintFor(int left, int top, bool hdr)
                    << (hint ? (L"variant " + std::to_wstring(hint - 1u) + L" (the overlay's measurement)") : std::wstring(L"none"))
                    << std::endl;
     m->hint = hint;
-    return hint;
+    return m;
 }
+
+static void UpdateDwmHookSharedConfigLocked();
+
+// What the last published config made the hook render, and which monitors it had in VRR passthrough (bit i = monitor
+// i of that config). Under g_dwmInjectMutex. Both are zeroed when the shared memory closes (CloseDwmHookSharedMemory):
+// the next mapping is a new hook, and its first publish must not be compared with the previous hook's last one (as
+// function-local statics they outlived every re-injection, and the first publish after one asked for a recomposition
+// against a config the new DLL never saw).
+static uint64_t s_lastRenderHash = 0;
+static uint32_t s_lastVrrPassthroughMask = 0;
 
 void UpdateDwmHookSharedConfig()
 {
     std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
+    UpdateDwmHookSharedConfigLocked();
+}
+
+bool TryUpdateDwmHookSharedConfig(bool invalidateDxgi)
+{
+    std::unique_lock<std::recursive_mutex> lock(g_dwmInjectMutex, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
+    if (invalidateDxgi) {
+        g_dxgiCacheValid = false;
+        g_anyDxgiMonitorFp16Known.store(false, std::memory_order_release);
+    }
+    UpdateDwmHookSharedConfigLocked();
+    return true;
+}
+
+static void UpdateDwmHookSharedConfigLocked()
+{
     if (!g_sharedMemPtr) return;
 
-    DwmHookSharedConfigEx ex = {};
+    DwmHookSharedConfigV2 v2 = {};
+    DwmHookSharedConfigEx& ex = v2.ex;
     DwmHookSharedConfig& cfg = ex.head;
     ex.tail.magic = DWM_HOOK_TAIL_MAGIC;
     ex.tail.layoutVersion = DWM_HOOK_TAIL_LAYOUT_VERSION;
     ex.tail.tuningBytes = sizeof(DwmHookFaldTuning);
+    v2.ext.magic = DWM_HOOK_EXT_MAGIC;
+    v2.ext.version = DWM_HOOK_EXT_VERSION;
+    v2.ext.entryBytes = sizeof(DwmHookMonitorExt);
+    v2.ext.globalFlags = 0u;
+    // The global flags are the REQUEST (the switch): the DLL reads them at its attach and installs what it can.
+    const bool selectiveIFlipOn = g_dwmHookSelectiveIFlip.load();
+    if (selectiveIFlipOn) {
+        v2.ext.globalFlags |= DWM_HOOK_GLOBAL_SELECTIVE_IFLIP;
+        if (g_dwmHookSelectiveMpo.load())
+            v2.ext.globalFlags |= DWM_HOOK_GLOBAL_SELECTIVE_MPO;
+    }
+    // The per-monitor VRR passthrough policy is a statement about what the hook DOES: only where the attached DLL
+    // confirms its selective-iFlip hooks went in (DWM_HOOK_CAP_SELECTIVE_IFLIP; an older DLL: the switch, as before).
+    // With the switch on but the hooks missing, every monitor stays composed and shaded — a passthrough bit would only
+    // park the FALD kick window and keep the recompose window off a monitor the hook still draws.
+    // While no DLL is attached yet (an injection's first publish) the request stands, so the attach-time config
+    // already names a whitelisted game's monitor.
+    const bool vrrPassthroughPolicyOn = selectiveIFlipOn && IsDwmHookSelectiveIFlipExpected();
+    // Calibration session (calibration.enter .. exit) or live MHC edit: suppress CP5 viewing/diagnostic modules
+    // and the SDR Gamma 2.2 hook arm flag so patches/live previews are never altered unexpectedly.
+    const bool calibActive = IsCalibrationSessionActive();
+    const bool liveEditActive = MhcPreviewActive();
+    const bool sdrGamma22Want = g_dwmHookSdrGamma22.load() && !calibActive && !liveEditActive &&
+                                !g_sdrGammaHotkeyPaused.load(std::memory_order_acquire);
+    const bool acmWideResidualOn = g_dwmHookAcmWideResidual.load();
+    const bool bt2390ChromaOn = g_dwmHookBt2390ChromaScale.load();
+    float debandStrength = calibActive ? 0.0f : g_dwmHookDebandStrength.load();
+    if (!std::isfinite(debandStrength) || debandStrength < 0.0f) debandStrength = 0.0f;
+    if (debandStrength > 1.0f) debandStrength = 1.0f;
+    const bool debandOn = (debandStrength > 0.0f);
+    const float warmthKelvin = calibActive ? 6500.0f : g_dwmHookWarmthKelvin.load();
+    const bool warmthOn = (std::isfinite(warmthKelvin) && warmthKelvin > 0.0f && std::fabs(warmthKelvin - 6500.0f) >= 1.0f);
+    float warmthMat[9] = { 1,0,0, 0,1,0, 0,0,1 };
+    if (warmthOn) dlut_cat16::ComputeCat16WarmthMatrix(warmthKelvin, warmthMat);
+    int analysisMode = calibActive ? 0 : g_dwmHookAnalysisMode.load();
+    if (analysisMode < 0 || analysisMode > 3) analysisMode = 0;
+    bool anyHdrDesktopGammaOn = false;
+    // CP4 mixed HDR + ACM SDR: any connected display in ACM SDR, and under the guard the HDR displays (bit = live
+    // monitor index) whose Windows SDR white level leaves them stock (SDRBoost <= 1.0125).
+    bool anyAcmSdr = false;
+    uint32_t lowBoostHdrMask = 0;
     cfg.hostPid = GetCurrentProcessId();
     cfg.lutReloadFlag = g_sharedMemPtr->lutReloadFlag;
     const bool beacon = g_hookBeaconActive.load();
@@ -2328,14 +3733,28 @@ void UpdateDwmHookSharedConfig()
     cfg.mhcStandingGen = g_mhcStandPtr ? g_mhcStandPublished.load() : 0u;
     cfg.faldDumpRequest = g_hookFaldDumpReq.load(std::memory_order_acquire);
 
+    // Helper reading standing-MHC state under the already-held g_dwmInjectMutex without re-taking it inside g_monitorSettingsMutex.
+    auto mhcStandingActiveLocked = [&](int monitorIndex, bool isHdr) -> bool {
+        if (!g_mhcStandPtr || g_mhcStandPublished.load() == 0) return false;
+        for (const MhcStandWanted& w : g_mhcStandWanted)
+            if (w.used && w.stage.monitorIndex == monitorIndex && w.stage.isHdr == isHdr) return true;
+        return false;
+    };
+
     // Use cached DXGI monitor info (refreshed on inject and WM_DISPLAYCHANGE)
     const auto& mons = EnumerateDxgiMonitors();
 
     cfg.numMonitors = static_cast<uint32_t>(std::min(mons.size(), static_cast<size_t>(MAX_DWM_HOOK_MONITORS)));
 
-    // The conv hints first, outside g_monitorSettingsMutex (a stamp moved = a file read; else a few compares).
+    // The conv hints and the starfield's panel facts (AUTO) first, outside g_monitorSettingsMutex (panel facts come from
+    // memory; only the conv-tune cache file is stamped on a change or every 60 s).
     uint32_t convHints[MAX_DWM_HOOK_MONITORS] = {};
-    for (uint32_t i = 0; i < cfg.numMonitors; i++) convHints[i] = HookConvHintFor(mons[i].left, mons[i].top, mons[i].hdr);
+    FaldStarPanelFacts starFacts[MAX_DWM_HOOK_MONITORS] = {};
+    for (uint32_t i = 0; i < cfg.numMonitors; i++)
+        if (const HookConvHintMemo* memo = HookConvHintFor(mons[i].left, mons[i].top, mons[i].hdr)) {
+            convHints[i] = memo->hint;
+            starFacts[i] = memo->starFacts;
+        }
 
     {
         std::lock_guard<std::mutex> settingsLock(g_monitorSettingsMutex);
@@ -2348,11 +3767,26 @@ void UpdateDwmHookSharedConfig()
             mc.bpc = static_cast<uint32_t>(mons[i].bpc);
             mc.isHdr = mons[i].hdr ? 1 : 0;
 
+            DwmHookMonitorExt& mext = v2.ext.mon[i];
+            mext.adapterLuidLow = mons[i].adapterLuidLow;
+            mext.adapterLuidHigh = mons[i].adapterLuidHigh;
+            mext.vidPnSourceId = mons[i].vidPnSourceId;
+            mext.vidPnTargetId = mons[i].vidPnTargetId;
+            mext.identityValid = mons[i].identityValid ? 1u : 0u;
+            mext.linkBpc = mons[i].linkBpc ? mons[i].linkBpc : static_cast<uint32_t>(mons[i].bpc);
+            mext.sdrWhiteNits = mons[i].sdrWhiteNits;
+            mext.debandStrength = 0.0f;
+            mext.warmthMatrix[0] = 1.0f; mext.warmthMatrix[4] = 1.0f; mext.warmthMatrix[8] = 1.0f;
+            if (mons[i].acmSdr) anyAcmSdr = true;
+
             // Match to GUI monitor settings by position
+            bool matchedGui = false;
             for (size_t mi = 0; mi < g_gui.monitors.size() && mi < g_gui.monitorSettings.size(); mi++) {
                 MONITORINFO info = { sizeof(info) };
                 if (GetMonitorInfo(g_gui.monitors[mi], &info)) {
                     if (info.rcMonitor.left == mc.left && info.rcMonitor.top == static_cast<int32_t>(mc.top)) {
+                        matchedGui = true;
+                        if (mons[i].hdr && mi < 32 && mons[i].sdrWhiteNits <= 81.0f) lowBoostHdrMask |= 1u << mi;
                         const auto& tm = g_gui.monitorSettings[mi].hdrColorCorrection.tonemap;
                         // A live edit on this display holds tone mapping and FALD off (mhc_preview.h).
                         const bool held = MhcPreviewHolds(static_cast<int>(mi), mc.isHdr != 0);
@@ -2378,7 +3812,15 @@ void UpdateDwmHookSharedConfig()
                                                            g_faldCoreForce.load() ? 1 : 0),   // bit 11: the core's rate cap forced off
                                            fs.coreMode);                                      // bits 16-19: the core's mode (KC5)
                         cfg.faldFlags[i] = DwmHookFaldPackConvHint(cfg.faldFlags[i], convHints[i]);   // bits 20-23
+                        // Starfield AUTO is resolved HERE, from the panel file the hook holds for the mode the monitor is
+                        // in: the tail carries the values in effect and the DLL knows nothing of AUTO (same layout). The
+                        // overlay does the same in FaldRunPasses.
                         FaldStarfieldSettings st = fs.star;
+                        if (st.autoTune) {
+                            const FaldStarResolved res = FaldStarfieldResolve(starFacts[i]);
+                            st.areaLo = res.areaLo; st.areaHi = res.areaHi;
+                            st.reach = res.reach; st.evenReach = res.evenReach; st.keepNits = res.keepNits;
+                        }
                         FaldStarfieldClamp(st);
                         DwmHookFaldTuning& t = ex.tail.fald[i];
                         t.starEven = st.even; t.starTargetGain = st.targetGain;   // _retiredStarLift stays 0 (ex = {})
@@ -2402,53 +3844,162 @@ void UpdateDwmHookSharedConfig()
                                                                FALD_EXEMPT_WIRE_RECTS);
                             FaldExemptPack(mr, n, t.exempt);
                         }
+                        // Selective iFlip / VRR policy flags for this monitor (CP3):
+                        // NEEDS_COMPOSITION is set iff this monitor currently requires DWM hook shading
+                        // (3D LUT, HDR tone map, FALD, live MHC preview, or standing MHC stage).
+                        // Monitors with NEEDS_COMPOSITION==0 (or VRR_PASSTHROUGH==1) get native hardware
+                        // Independent Flip / G-SYNC VRR when DWM_HOOK_GLOBAL_SELECTIVE_IFLIP is enabled.
+                        const bool lutActiveHere = !(cfg.lutOffMask & (1u << i)) &&
+                            !((mc.isHdr ? g_gui.monitorSettings[mi].hdrPath : g_gui.monitorSettings[mi].sdrPath).empty());
+                        const bool tmActiveHere = (mc.isHdr != 0 && mc.tonemapEnabled != 0);
+                        const bool faldActiveHere = (DwmHookFaldEnabled(cfg.faldFlags[i]) != 0);
+                        const bool mhcActiveHere = held || mhcStandingActiveLocked(static_cast<int>(mi), mc.isHdr != 0);
+                        // Suppress CP5 viewing/diagnostic modules on displays held by a live MHC edit or calibration.
+                        // Deband only runs on FP16 displays (HDR or ACM SDR), so Legacy SDR never forces composition for it.
+                        const bool extraSuppressedHere = calibActive || held;
+                        const bool isFp16Here = (mons[i].hdr || mons[i].acmSdr);
+                        const bool debandHere = !extraSuppressedHere && debandOn && isFp16Here;
+                        const bool warmthHere = !extraSuppressedHere && warmthOn;
+                        const int  analysisHere = extraSuppressedHere ? 0 : analysisMode;
+                        const bool anyExtraHere = debandHere || warmthHere || (analysisHere > 0);
+                        if (debandHere) mext.debandStrength = debandStrength;
+                        if (warmthHere) std::memcpy(mext.warmthMatrix, warmthMat, sizeof(warmthMat));
+                        if (lutActiveHere || tmActiveHere || faldActiveHere || mhcActiveHere || anyExtraHere)
+                            mext.policyFlags |= DWM_HOOK_POLICY_NEEDS_COMPOSITION;
+                        // Desktop Gamma counts by the setting AND by what is on screen: a profile whose active
+                        // permutation still carries PERM_DG bakes the gamma into scanout even when the setting reads
+                        // off (a stale permutation after an INI edit / a failed swap; ReconcileMhcDesktopGammaPerm
+                        // puts it right) — arming BoostSDRLuminance on top of it would be the double gamma.
+                        {
+                            const MHCSettings& hm = g_gui.monitorSettings[mi].hdrMHC;
+                            if (hm.desktopGammaEnabled || (hm.enabled && (hm.activePerm & MHCSettings::PERM_DG) != 0))
+                                anyHdrDesktopGammaOn = true;
+                        }
+                        if (vrrPassthroughPolicyOn && IsMonitorVrrPassthrough(mc.left, mc.top))
+                            mext.policyFlags |= DWM_HOOK_POLICY_VRR_PASSTHROUGH;
+                        if (acmWideResidualOn) mext.policyFlags |= DWM_HOOK_POLICY_ACM_WIDE_RESIDUAL;
+                        if (bt2390ChromaOn) mext.policyFlags |= DWM_HOOK_POLICY_BT2390_CHROMA_SCALE;
+                        if (debandHere) mext.policyFlags |= DWM_HOOK_POLICY_DEBAND;
+                        if (warmthHere) mext.policyFlags |= DWM_HOOK_POLICY_WARMTH;
+                        if (analysisHere > 0)
+                            mext.policyFlags |= ((static_cast<uint32_t>(analysisHere) << DWM_HOOK_POLICY_ANALYSIS_SHIFT) & DWM_HOOK_POLICY_ANALYSIS_MASK);
                         break;
                     }
                 }
             }
+            // Fail closed if DXGI saw a display before g_gui.monitors caught up during hotplug.
+            if (!matchedGui) mext.policyFlags |= DWM_HOOK_POLICY_NEEDS_COMPOSITION;
         }
     }
 
-    // FALD panel files delivered live: the generation each monitor's layer is to hold, per mode (0 = the staged file).
-    // From the hook's own table, not from the settings: a generation is only ever published for a complete section.
-    for (uint32_t i = 0; i < cfg.numMonitors; i++)
+    // CP4 SDR Gamma 2.2 (H2 + M1): arm DWM_HOOK_GLOBAL_SDR_GAMMA22_HOOK whenever the user opted in.
+    // Already-rendering stock devices are stamped kSdrGammaTagStock by SyncSdrGammaStateForDevice (M1)
+    // and never half-splice while MHC Desktop Gamma is active; once Win+Ctrl+Shift+B creates a fresh
+    // device, it splices cleanly and ReconcileMhcDesktopGammaPerm() automatically drops PERM_DG (38 -> 36).
+    //
+    // CP4 live (a DLL that evicts and re-creates the shaders on the next present): the flag is the splice itself, so
+    // it follows the live machine (TickCp4LiveStateMachine) — published only once the MHC desktop-gamma variants have
+    // stepped aside (Engaging / Active), withdrawn for a revert. A passive DLL (capability < 2: older, or an
+    // unverified dwmcore) keeps the rule above unchanged: g_cp4LiveGate is false for it.
+    //
+    // Mixed HDR + ACM SDR: with any connected display in ACM SDR the flag travels with the guard, and the DLL uses
+    // its HDR-only template (2.2 only where SDRBoost > 1.001), which leaves the ACM SDR display's surfaces stock.
+    const bool sdrGammaFlag = sdrGamma22Want && (!g_cp4LiveGate.load(std::memory_order_acquire) ||
+                                                 g_cp4PublishHook.load(std::memory_order_acquire));
+    // Arm-only: whenever the switch is on — also through a calibration, a live edit, the user's pause and Arming,
+    // when the flag above is held back — the DLL that attaches installs its CreatePixelShader detour and its live
+    // eviction WITHOUT latching. A hook injected during any of those is then ready (capability 2) when the switch
+    // may engage, with no re-injection; it used to attach unarmed, and the engage that followed never latched.
+    // Not a request to splice anything: the splice still follows DWM_HOOK_GLOBAL_SDR_GAMMA22_HOOK alone. A DLL that
+    // predates the bit ignores it (calibration.exit re-injects for that one: desktoplut_ipc_server.cpp).
+    if (g_dwmHookSdrGamma22.load()) v2.ext.globalFlags |= DWM_HOOK_GLOBAL_SDR_GAMMA22_ARM_ONLY;
+    const bool acmGuard = sdrGamma22Want && anyAcmSdr;
+    g_cp4AcmGuardKeepDgMask.store(acmGuard ? lowBoostHdrMask : 0u, std::memory_order_release);
+    g_cp4AcmGuard.store(acmGuard, std::memory_order_release);
+    // What this publish saw (the switch, a calibration or live edit beginning or ending) against where the machine
+    // stands: it catches up on the GUI thread now, not on the watchdog's next tick. Never for users without the
+    // switch; one posted tick at most is outstanding.
+    {
+        const Cp4LiveState s = Cp4LiveStateNow();
+        const bool onSide = s == Cp4LiveState::Arming || s == Cp4LiveState::Engaging || s == Cp4LiveState::Active;
+        if ((g_dwmHookSdrGamma22.load() || s != Cp4LiveState::Off) && sdrGamma22Want != onSide &&
+            s != Cp4LiveState::Stranded)
+            RequestCp4LiveTick();
+    }
+    if (sdrGammaFlag) {
+        v2.ext.globalFlags |= DWM_HOOK_GLOBAL_SDR_GAMMA22_HOOK;
+        if (acmGuard) v2.ext.globalFlags |= DWM_HOOK_GLOBAL_SDR_GAMMA22_ACM_GUARD;
+        if (anyHdrDesktopGammaOn && !IsDwmSdrGammaSplicedForCurrentDwm()) {
+            static std::atomic<bool> s_loggedDgHandoff{ false };
+            if (!s_loggedDgHandoff.exchange(true)) {
+                std::cout << "DWM Hook: SDR Gamma 2.2 hook armed (MHC Desktop Gamma will step aside automatically after driver reset splices the new D3D11 device)" << std::endl;
+            }
+        }
+    }
+
+    // FALD panel files & hot 3D LUTs delivered live: generations each monitor is to hold, per mode (0 = staged).
+    for (uint32_t i = 0; i < cfg.numMonitors; i++) {
         for (const HookFaldPanel& e : g_hookFaldPanels)
             if (e.left == cfg.monitors[i].left && e.top == cfg.monitors[i].top)
                 ex.tail.fald[i].panelGen[e.hdr ? 1 : 0] = FaldPanelTrackPublishedGen(e.track);
+        for (const HookLiveLut& e : g_hookLiveLuts)
+            if (e.left == cfg.monitors[i].left && e.top == cfg.monitors[i].top)
+                v2.ext.mon[i].lutGen[e.hdr ? 1 : 0] = e.gen;
+    }
 
     // The FALD service thread is parked while no monitor has the layer on: bring it up (its per-monitor events) before
-    // the DLL can read a config that switches the layer on.
-    SetFaldKickerWanted(DwmHookConfigWantsFaldKicker(cfg));
+    // the DLL can read a config that switches the layer on. A monitor in VRR passthrough does not count (V2 policy).
+    SetFaldKickerWanted(DwmHookConfigWantsFaldKicker(v2));
+
+    // Which monitors this config has in VRR passthrough. A change wakes the service thread at once: it takes its kick
+    // window off a monitor that entered passthrough without waiting for its next tick or its idle timeout, and waits
+    // on a monitor's SETTLE event again when it leaves.
+    static_assert(MAX_DWM_HOOK_MONITORS <= 32, "s_lastVrrPassthroughMask holds one bit per hook monitor");
+    uint32_t vrrPassthroughMask = 0;
+    for (uint32_t i = 0; i < cfg.numMonitors; i++)
+        if (v2.ext.mon[i].policyFlags & DWM_HOOK_POLICY_VRR_PASSTHROUGH) vrrPassthroughMask |= 1u << i;
+    if (vrrPassthroughMask != s_lastVrrPassthroughMask && g_faldKickThread && g_faldKickWake)
+        SetEvent(g_faldKickWake);
 
     // Seqlock write: odd version = write in progress, even = complete.
     // Reader rejects odd versions and mismatched pre/post-copy versions.
     *reinterpret_cast<volatile uint32_t*>(&g_sharedMemPtr->version) = ++g_sharedMemVersion;  // odd = write in progress
     std::atomic_thread_fence(std::memory_order_acq_rel);
     cfg.version = 0;
+    const size_t writeBytes = (std::min)(g_sharedMemBytes, sizeof(DwmHookSharedConfigV2));
     memcpy(reinterpret_cast<char*>(g_sharedMemPtr) + sizeof(uint32_t),
-           reinterpret_cast<const char*>(&ex) + sizeof(uint32_t),
-           g_sharedMemBytes - sizeof(uint32_t));   // head + tail (when mapped) inside one seqlock write
+           reinterpret_cast<const char*>(&v2) + sizeof(uint32_t),
+           writeBytes - sizeof(uint32_t));   // head + tail + V2 ext (as mapped) inside one seqlock write
     std::atomic_thread_fence(std::memory_order_acq_rel);
     *reinterpret_cast<volatile uint32_t*>(&g_sharedMemPtr->version) = ++g_sharedMemVersion;  // even = write complete
 
-    // What the hook renders changed (tonemap on/off, curve, peaks, dither, FALD switches/tuning, an HDR flip):
-    // make DWM re-compose the whole screen now. On a static desktop DWM composes nothing, so a change only
-    // showed at the next desktop change and an A/B toggle looked dead. Identical re-sends (the post-modeset
-    // resends, the settle kicker's refreshes) change nothing and request nothing; beacon / host fields are not
-    // rendering. The first push after an injection is covered by WM_DWMHOOK_INJECTED.
+    // What the hook renders changed (tonemap on/off, curve, peaks, dither, FALD switches/tuning, hot 3D LUT swap,
+    // policy change, HDR flip): make DWM re-compose the whole screen now.
+    // A monitor going INTO VRR passthrough is not such a change: the hook stops shading it and the game takes it in
+    // independent flip — a full-screen recompose window at that moment is exactly the topmost window that keeps the
+    // game composed (G-Sync lost at every game start). So the passthrough bit stays out of the hash, and only a
+    // monitor LEAVING passthrough asks for the recomposition (the hook shades it again; a static desktop would show
+    // the unshaded picture until something moved). Everything else in the config still counts, and the recompose
+    // window itself keeps off monitors in passthrough (gui.cpp FaldRecomposeTick).
     {
-        DwmHookSharedConfigEx render = ex;   // zero-initialised: padding is deterministic
-        render.head.hostPid = 0;
-        render.head.lutReloadFlag = 0;
-        render.head.beaconActive = 0;
-        render.head.beaconGeneration = 0;
-        for (uint32_t i = 0; i < MAX_DWM_HOOK_MONITORS; i++) render.head.monitors[i].beaconColorId = 0;
+        DwmHookSharedConfigV2 render = v2;   // zero-initialised: padding is deterministic
+        render.ex.head.hostPid = 0;
+        render.ex.head.lutReloadFlag = 0;
+        render.ex.head.beaconActive = 0;
+        render.ex.head.beaconGeneration = 0;
+        for (uint32_t i = 0; i < MAX_DWM_HOOK_MONITORS; i++) {
+            render.ex.head.monitors[i].beaconColorId = 0;
+            render.ext.mon[i].policyFlags &= ~static_cast<uint32_t>(DWM_HOOK_POLICY_VRR_PASSTHROUGH);
+        }
         uint64_t h = 1469598103934665603ull;   // FNV-1a
         const unsigned char* p = reinterpret_cast<const unsigned char*>(&render);
         for (size_t i = 0; i < sizeof(render); i++) { h ^= p[i]; h *= 1099511628211ull; }
-        static uint64_t s_lastRenderHash = 0;
-        if (s_lastRenderHash != 0 && h != s_lastRenderHash) RequestFaldFullRecompose();
+        const bool hadPrevious = (s_lastRenderHash != 0);
+        const bool renderChanged = hadPrevious && h != s_lastRenderHash;
+        const bool leftPassthrough = hadPrevious && (s_lastVrrPassthroughMask & ~vrrPassthroughMask) != 0u;
+        if (renderChanged || leftPassthrough) RequestFaldFullRecompose();
         s_lastRenderHash = h;
+        s_lastVrrPassthroughMask = vrrPassthroughMask;
     }
 }
 
@@ -2457,6 +4008,9 @@ void CloseDwmHookSharedMemory()
     std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
     StopFaldSettleKicker();   // (its thread never takes g_dwmInjectMutex)
     ResetHookFaldPanels();    // the live deliveries' sections (the DLL that read them is gone or going)
+    ResetHookLiveLuts();      // hot 3D LUT delivery sections
+    s_lastRenderHash = 0;     // the next mapping is a new hook: its first publish compares with nothing
+    s_lastVrrPassthroughMask = 0;
     if (g_sharedMemPtr) {
         UnmapViewOfFile(g_sharedMemPtr);
         g_sharedMemPtr = nullptr;
@@ -2556,7 +4110,8 @@ uint32_t DwmHookMhcPreviewGen() { return g_mhcPreviewPublished.load(); }
 
 uint32_t DwmHookMhcPreviewAck()
 {
-    std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
+    std::unique_lock<std::recursive_mutex> lock(g_dwmInjectMutex, std::try_to_lock);
+    if (!lock.owns_lock()) return 0u;
     return g_mhcPreviewPtr ? (uint32_t)g_mhcPreviewPtr->ackGen : 0u;
 }
 
@@ -2736,11 +4291,341 @@ static bool HookTakesFaldPanels(std::wstring* why)
 {
     auto no = [why](const wchar_t* w) { if (why) *why = w; return false; };
     if (!g_sharedMemPtr) return no(L"no shared memory");
-    if (g_sharedMemBytes != sizeof(DwmHookSharedConfigEx)) return no(L"shared memory without the tuning tail");
+    if (g_sharedMemBytes < sizeof(DwmHookSharedConfigEx)) return no(L"shared memory without the tuning tail");
     if (!g_injectedSetValid) return no(L"the hook's staging set is unknown");
     if (!IsDwmHookActive()) return no(L"the hook is not resident");
     if (!DwmHookFaldPanelLiveSupported()) return no(L"the resident DLL predates live panel delivery");
     return true;
+}
+
+bool DwmHookLutLiveSupported()
+{
+    return OpenDllObjectTrusted(DWM_HOOK_LUT_LIVE_EVENT);
+}
+
+bool DeliverDwmHookLutLive(int left, int top, bool hdr, const std::wstring& path,
+                           std::wstring* why, uint32_t* genOut)
+{
+    if (genOut) *genOut = 0;
+    auto no = [why](const std::wstring& w) { if (why) *why = w; return false; };
+
+    // Parse AND validate 3D LUT values outside g_dwmInjectMutex before creating any shared section.
+    std::vector<float> lutFloats;
+    int lutSize = 0;
+    if (!path.empty()) {
+        if (!LoadLUT(path, lutFloats, lutSize))
+            return no(L"3D LUT could not be parsed: " + path);
+        if (lutSize < (int)DLUT_BIN_MIN_SIZE || lutSize > (int)DLUT_BIN_MAX_SIZE)
+            return no(L"3D LUT size out of range");
+        const size_t expectedFloats = (size_t)lutSize * lutSize * lutSize * 4u;
+        if (lutFloats.size() != expectedFloats)
+            return no(L"3D LUT payload size mismatch");
+        const size_t entries = expectedFloats / 4u;
+        for (size_t i = 0; i < entries; i++) {
+            const float* e = &lutFloats[i * 4u];
+            if (!std::isfinite(e[0]) || !std::isfinite(e[1]) || !std::isfinite(e[2]) ||
+                e[0] < -1e6f || e[0] > 1e6f || e[1] < -1e6f || e[1] > 1e6f || e[2] < -1e6f || e[2] > 1e6f ||
+                e[3] != 1.0f) {
+                return no(L"3D LUT contains invalid or non-finite values");
+            }
+        }
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
+    if (!g_sharedMemPtr) return no(L"no shared memory");
+    if (g_sharedMemBytes < sizeof(DwmHookSharedConfigV2)) return no(L"shared memory without V2 ext");
+    if (!g_injectedSetValid) return no(L"the hook's staging set is unknown");
+    if (!IsDwmHookActive()) return no(L"the hook is not resident");
+    if (!DwmHookLutLiveSupported()) return no(L"the resident DLL predates live 3D LUT delivery");
+    // A hook that attached with nothing to draw (per-surface SDR gamma only) left its composition patches out
+    // (DWM_HOOK_CAP_COMPOSITION_PATCHES): a cube handed to it live would be drawn on composed windows only, and every
+    // full-monitor window would bypass it. Refused, so that the caller's re-injection installs them. A cube CLEARED
+    // needs none and still goes live.
+    if (!path.empty() && !DwmHookHasCompositionPatches())
+        return no(L"the resident hook attached without its composition patches");
+
+    const uint32_t payloadBytes = path.empty() ? 0u : static_cast<uint32_t>(DlutBinPayloadBytes((uint32_t)lutSize));
+    const size_t totalBytes = sizeof(DwmHookLutBlob) + payloadBytes;
+    if (totalBytes > DWM_HOOK_LUT_MAX_BYTES) return no(L"3D LUT exceeds maximum live-delivery size");
+
+    HANDLE hSec = nullptr;
+    void* view = nullptr;
+    uint32_t gen = 0;
+    for (int attempt = 0; attempt < 3 && !view; attempt++) {
+        gen = ++g_liveLutGenCounter;
+        if (gen == 0) gen = ++g_liveLutGenCounter;
+        wchar_t secName[128];
+        swprintf_s(secName, DWM_HOOK_LUT_BLOB_NAME_FMT, (unsigned long)GetCurrentProcessId(), (unsigned long)gen);
+        bool existed = false;
+        hSec = CreateHookObject(DwmHookObjectKind::SectionShared, L"Hot 3D LUT blob", [&](SECURITY_ATTRIBUTES* sa) {
+            return CreateFileMappingW(INVALID_HANDLE_VALUE, sa, PAGE_READWRITE, 0, static_cast<DWORD>(totalBytes), secName);
+        }, &existed);
+        if (!hSec) return no(L"failed to create hot 3D LUT section: " + GetLastErrorString());
+        if (existed) {
+            // Never write into a pre-existing section: advance generation and create a fresh one.
+            CloseHandle(hSec);
+            hSec = nullptr;
+            continue;
+        }
+        view = MapViewOfFile(hSec, FILE_MAP_WRITE, 0, 0, totalBytes);
+        if (!view) {
+            CloseHandle(hSec);
+            hSec = nullptr;
+            return no(L"failed to map hot 3D LUT section: " + GetLastErrorString());
+        }
+    }
+    if (!view) return no(L"no free hot 3D LUT section name");
+
+    DwmHookLutBlob* blob = static_cast<DwmHookLutBlob*>(view);
+    std::memset(blob, 0, sizeof(DwmHookLutBlob));
+    blob->magic = DWM_HOOK_LUT_BLOB_MAGIC;
+    blob->headerBytes = sizeof(DwmHookLutBlob);
+    blob->gen = gen;
+    blob->left = left;
+    blob->top = top;
+    blob->isHdr = hdr ? 1u : 0u;
+    blob->lutSize = path.empty() ? 0u : static_cast<uint32_t>(lutSize);
+    blob->payloadBytes = payloadBytes;
+    if (payloadBytes > 0) {
+        std::memcpy(reinterpret_cast<unsigned char*>(view) + sizeof(DwmHookLutBlob), lutFloats.data(), payloadBytes);
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+
+    const std::wstring prevPath = GetInjectedLutPath(left, top, hdr);
+    HookLiveLut& entry = HookLiveLutAt(left, top, hdr);
+    HANDLE oldSec = entry.section;
+    DwmHookLutBlob* oldView = entry.view;
+    entry.section = hSec;
+    entry.view = blob;
+    entry.gen = gen;
+    entry.sentGen = gen;
+    entry.verdict = DWM_HOOK_LUT_ACK_NONE;
+    if (!entry.pending) entry.prevPath = prevPath;   // keep last confirmed path if superseding an unacked swap
+    entry.sentPath = path;
+    entry.pending = true;
+    entry.polls = 0;
+    entry.fallbackOwed = false;
+
+    // Optimistically record in injected staging set while awaiting ack so ReconcileLiveLayers does not race-reinject.
+    // Reverted automatically by CheckDwmHookLutVerdicts() on REFUSED or timeout.
+    SetInjectedLutPath(left, top, hdr, path);
+
+    // Publish the new generation inside the config seqlock (triggers DWM recompose via render-hash change).
+    UpdateDwmHookSharedConfigLocked();
+
+    // Release superseded section AFTER publishing the new generation.
+    if (oldView) UnmapViewOfFile(oldView);
+    if (oldSec) CloseHandle(oldSec);
+
+    if (genOut) *genOut = gen;
+    std::wcout << L"[DWM Hook] Sent 3D LUT live for (" << left << L"," << top << L") "
+               << (hdr ? L"HDR" : L"SDR") << L" (gen=" << gen << L", size=" << lutSize << L", awaiting ack)" << std::endl;
+    return true;
+}
+
+void CheckDwmHookLutVerdicts(bool watchdogTick, std::vector<DwmHookLutNotice>* notices, bool* wantRecompose)
+{
+    std::unique_lock<std::recursive_mutex> lock(g_dwmInjectMutex, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    if (wantRecompose) *wantRecompose = false;
+    if (g_hookLiveLuts.empty()) return;
+
+    // A missing answer counts towards the timeout only on a watchdog tick on which the hook can be expected to present
+    // (the same rule as the FALD panel deliveries): never while the displays are off or the session is occluded.
+    const bool presentsDue = watchdogTick && !DisplayOffOrOccluded();
+    // In effect, not the switch alone: where the DLL's selective-iFlip hooks are missing, the hook presents on a
+    // "passthrough" monitor too, and an unanswered delivery there does count (and is recomposed for).
+    const bool selectiveIFlip = presentsDue && IsDwmHookSelectiveIFlipEffective();
+    bool republish = false;
+
+    for (HookLiveLut& e : g_hookLiveLuts) {
+        if (!e.pending) continue;
+        // The DLL writes ackStatus, then ackGen (two volatile words, no seqlock): the status counts only when the
+        // generation read before AND after it is this delivery's.
+        uint32_t ackGen = 0, ackStatus = DWM_HOOK_LUT_ACK_NONE;
+        if (e.view) {
+            const volatile DwmHookLutBlob* v = e.view;
+            const uint32_t g1 = v->ackGen;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint32_t st = v->ackStatus;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint32_t g2 = v->ackGen;
+            if (g1 == g2) { ackGen = g1; ackStatus = st; }
+        }
+        if (ackGen == e.gen && (ackStatus == DWM_HOOK_LUT_ACK_APPLIED || ackStatus == DWM_HOOK_LUT_ACK_CLEARED)) {
+            e.pending = false;
+            e.polls = 0;
+            e.verdict = ackStatus;
+            e.prevPath = e.sentPath;
+            CloseHookLiveLutSection(e);
+            std::wcout << L"[DWM Hook] 3D LUT live delivery confirmed for (" << e.left << L"," << e.top << L") "
+                       << (e.hdr ? L"HDR" : L"SDR") << L" (gen=" << e.gen
+                       << (ackStatus == DWM_HOOK_LUT_ACK_CLEARED ? L", cleared)" : L", applied)") << std::endl;
+            if (notices) {
+                DwmHookLutNotice n;
+                n.kind = DwmHookLutNotice::Kind::Confirmed;
+                n.left = e.left; n.top = e.top; n.hdr = e.hdr;
+                n.cleared = (ackStatus == DWM_HOOK_LUT_ACK_CLEARED);
+                n.gen = e.gen;
+                n.path = e.sentPath;
+                notices->push_back(std::move(n));
+            }
+            continue;
+        }
+        if (ackGen == e.gen && ackStatus == DWM_HOOK_LUT_ACK_REFUSED) {
+            e.pending = false;
+            e.polls = 0;
+            e.verdict = DWM_HOOK_LUT_ACK_REFUSED;
+            e.fallbackOwed = true;
+            SetInjectedLutPath(e.left, e.top, e.hdr, e.prevPath);
+            CloseHookLiveLutSection(e);
+            std::wcout << L"[DWM Hook] 3D LUT live delivery REFUSED by hook for (" << e.left << L"," << e.top
+                       << L") " << (e.hdr ? L"HDR" : L"SDR") << L" (gen=" << e.gen << L") — scheduling re-inject" << std::endl;
+            if (notices) {
+                DwmHookLutNotice n;
+                n.kind = DwmHookLutNotice::Kind::Failed;
+                n.left = e.left; n.top = e.top; n.hdr = e.hdr; n.gen = e.gen;
+                n.path = e.sentPath;
+                n.prevPath = e.prevPath;
+                n.text = L"Live 3D LUT delivery was refused by the DWM hook; re-injecting";
+                notices->push_back(std::move(n));
+            }
+            continue;
+        }
+        if (!presentsDue) continue;
+        // Still unanswered on a tick with presents due. Does the hook draw this delivery on that display at all right
+        // now? Not while the display is in the other mode (an HDR cube sent to a display now in SDR is held, not
+        // drawn: its answer comes when the mode returns), not while a whitelisted game owns the monitor in VRR
+        // passthrough (the hook presents nothing there), and not while the display is gone from the desktop. None of
+        // those is the hook failing to answer: the delivery stays pending, uncounted, and nothing is recomposed for it
+        // (a recompose window over a passthrough monitor would drop G-Sync).
+        bool drawnHere = false;
+        for (const DxgiMonInfo& m : EnumerateDxgiMonitors()) {
+            if (m.left != e.left || m.top != e.top) continue;
+            drawnHere = (m.hdr == e.hdr);
+            break;
+        }
+        if (drawnHere && selectiveIFlip && IsMonitorVrrPassthrough(e.left, e.top)) drawnHere = false;
+        if (!drawnHere) continue;
+
+        e.polls++;
+        if (wantRecompose) *wantRecompose = true;
+        if (e.polls >= kFaldPanelAckTicks) {
+            const uint32_t timedOutGen = e.gen;
+            e.pending = false;
+            e.polls = 0;
+            e.verdict = DWM_HOOK_LUT_ACK_REFUSED;   // (DwmHookLutAckStatus: the host gave up on it)
+            e.fallbackOwed = true;
+            // Withdraw the generation: the config no longer asks the hook for it, so a DLL that wakes up later cannot
+            // apply a cube the host has already written off (and reverted the injected set for).
+            e.gen = 0;
+            republish = true;
+            SetInjectedLutPath(e.left, e.top, e.hdr, e.prevPath);
+            CloseHookLiveLutSection(e);
+            std::wcout << L"[DWM Hook] 3D LUT live delivery timed out without ack for (" << e.left << L"," << e.top
+                       << L") " << (e.hdr ? L"HDR" : L"SDR") << L" (gen=" << timedOutGen << L") — scheduling re-inject" << std::endl;
+            if (notices) {
+                DwmHookLutNotice n;
+                n.kind = DwmHookLutNotice::Kind::Failed;
+                n.left = e.left; n.top = e.top; n.hdr = e.hdr; n.gen = timedOutGen;
+                n.path = e.sentPath;
+                n.prevPath = e.prevPath;
+                n.text = L"Live 3D LUT delivery was not acknowledged by the DWM hook; re-injecting";
+                notices->push_back(std::move(n));
+            }
+        }
+    }
+    if (republish) UpdateDwmHookSharedConfigLocked();   // (g_dwmInjectMutex is held; it takes g_monitorSettingsMutex)
+}
+
+bool DwmHookLutVerdictPending() {
+    std::unique_lock<std::recursive_mutex> lock(g_dwmInjectMutex, std::try_to_lock);
+    if (!lock.owns_lock()) return true;   // cannot tell now (an injection holds the lock): keep polling
+    for (const HookLiveLut& e : g_hookLiveLuts) if (e.pending) return true;
+    return false;
+}
+
+uint32_t DwmHookLutAckStatus(int left, int top, bool hdr, uint32_t gen) {
+    if (gen == 0) return DWM_HOOK_LUT_ACK_NONE;
+    std::unique_lock<std::recursive_mutex> lock(g_dwmInjectMutex, std::try_to_lock);
+    if (!lock.owns_lock()) return DWM_HOOK_LUT_ACK_NONE;   // never wait here: the caller polls
+    for (const HookLiveLut& e : g_hookLiveLuts) {
+        if (e.left != left || e.top != top || e.hdr != hdr) continue;
+        if (e.sentGen != gen) {
+            // A later delivery to the same display and mode replaced this one before it was answered: the hook is
+            // asked for that one now, so this generation will never be acknowledged.
+            return e.sentGen > gen ? DWM_HOOK_LUT_ACK_REFUSED : DWM_HOOK_LUT_ACK_NONE;
+        }
+        if (!e.pending) return e.verdict;   // folded in already (the section is closed): APPLIED / CLEARED / REFUSED
+        // Pending: read the DLL's answer directly, so a pipe worker need not wait for the GUI thread's next verdict
+        // poll. Read-only here — folding it in (the notice, the injected set) stays CheckDwmHookLutVerdicts' job.
+        if (!e.view) return DWM_HOOK_LUT_ACK_NONE;
+        const volatile DwmHookLutBlob* v = e.view;
+        const uint32_t g1 = v->ackGen;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t st = v->ackStatus;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t g2 = v->ackGen;
+        if (g1 != g2 || g1 != gen) return DWM_HOOK_LUT_ACK_NONE;
+        return (st == DWM_HOOK_LUT_ACK_APPLIED || st == DWM_HOOK_LUT_ACK_CLEARED || st == DWM_HOOK_LUT_ACK_REFUSED)
+                   ? st : DWM_HOOK_LUT_ACK_NONE;
+    }
+    // No delivery is tracked there. One that was sent before the hook's shared memory was last torn down (a stop or
+    // a re-injection) died with it; anything else was never sent.
+    return gen <= g_liveLutTornDownGen ? DWM_HOOK_LUT_ACK_REFUSED : DWM_HOOK_LUT_ACK_NONE;
+}
+
+bool AbandonDwmHookLutDelivery(int left, int top, bool hdr, uint32_t gen) {
+    if (gen == 0) return false;
+    std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
+    for (HookLiveLut& e : g_hookLiveLuts) {
+        if (e.left != left || e.top != top || e.hdr != hdr || e.sentGen != gen) continue;
+        if (e.pending) {
+            // The answer may have landed between the caller's last look and now: an applied delivery is not abandoned.
+            if (e.view) {
+                const volatile DwmHookLutBlob* v = e.view;
+                const uint32_t g1 = v->ackGen;
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const uint32_t st = v->ackStatus;
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const uint32_t g2 = v->ackGen;
+                if (g1 == g2 && g1 == gen && (st == DWM_HOOK_LUT_ACK_APPLIED || st == DWM_HOOK_LUT_ACK_CLEARED))
+                    return false;   // (CheckDwmHookLutVerdicts folds it in on its next poll)
+            }
+            e.pending = false;
+            e.polls = 0;
+            e.verdict = DWM_HOOK_LUT_ACK_REFUSED;
+            e.fallbackOwed = false;   // the caller's re-injection is the fallback
+            e.gen = 0;                // withdrawn (the caller's Stop closes the shared memory; no republish needed)
+            SetInjectedLutPath(e.left, e.top, e.hdr, e.prevPath);
+            CloseHookLiveLutSection(e);
+            std::wcout << L"[DWM Hook] 3D LUT live delivery given up for (" << e.left << L"," << e.top << L") "
+                       << (e.hdr ? L"HDR" : L"SDR") << L" (gen=" << gen << L") — the caller re-injects" << std::endl;
+            return true;
+        }
+        if (e.verdict == DWM_HOOK_LUT_ACK_REFUSED) {
+            e.fallbackOwed = false;
+            return true;
+        }
+        return false;   // applied / cleared
+    }
+    return false;
+}
+
+bool DwmHookLutFallbackOwed() {
+    std::unique_lock<std::recursive_mutex> lock(g_dwmInjectMutex, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
+    for (const HookLiveLut& e : g_hookLiveLuts) if (e.fallbackOwed) return true;
+    return false;
+}
+
+bool TakeDwmHookLutFallback() {
+    std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
+    bool any = false;
+    for (HookLiveLut& e : g_hookLiveLuts) {
+        if (e.fallbackOwed) { e.fallbackOwed = false; any = true; }
+    }
+    return any;
 }
 
 // Validate a panel file image as the DLL will build it (same parser, transfer vs mode) and against the display (the
@@ -2831,6 +4716,8 @@ static bool PublishFaldPanel(int left, int top, bool hdr, const std::wstring& pa
     e.wantPath = path;
     e.wantSize = size; e.wantMtime = mtime; e.wantStampValid = true;
     e.wantHash = FaldPanelContentHash(bytes.data(), bytes.size()); e.wantHashValid = true;
+    e.sentInfo = ParseHookFaldPanelInfo(bytes.data(), bytes.size());
+    e.infoEpoch = ++g_faldPanelInfoEpoch;
     e.badValid = false; e.badPolls = 0; e.badWarned = false;
     e.fallbackOwed = false;                        // a newer file supersedes a fallback still owed for an older one
     e.epoch = ++g_faldPanelEpoch;
@@ -2854,6 +4741,13 @@ bool DeliverDwmHookFaldPanel(int left, int top, bool hdr, const std::wstring& pa
     {
         std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
         if (!HookTakesFaldPanels(&w)) return fail();
+        // As for a cube (DeliverDwmHookLutLive): a hook without its composition patches gets its first panel file by
+        // re-injection, which installs them. (A hook that already holds a panel file attached with them: the
+        // re-export watcher's deliveries are not asked.)
+        if (!DwmHookHasCompositionPatches()) {
+            w = L"the resident hook attached without its composition patches";
+            return fail();
+        }
         display = DisplaySizeAt(left, top, width, height);
     }
     // The file is read and parsed with the mutex released (the GUI thread still waits for it: the user just picked it,
@@ -2873,6 +4767,9 @@ bool ForgetDwmHookFaldPanel(int left, int top, bool hdr)
     if (!HookTakesFaldPanels(nullptr)) return false;
     if (HookFaldPanel* e = FindHookFaldPanel(left, top, hdr)) {
         e->wantPath.clear();          // not watched for re-exports; what the hook holds there is inert (no path, no layer)
+        // Keep baseInfo / heldInfo: the DLL still holds that file if a later delivery fails back to it.
+        e->sentInfo = e->heldInfo;
+        e->infoEpoch = ++g_faldPanelInfoEpoch;
         e->badValid = false;
         e->fallbackOwed = false;
         e->track.final = true;        // no longer waited for: an unanswered delivery of it never falls back later
@@ -2895,8 +4792,8 @@ static std::wstring FaldPanelVerdictText(uint32_t verdict)
 void CheckDwmHookFaldPanelVerdicts(bool watchdogTick, std::vector<DwmHookFaldPanelNotice>* notices, bool* wantRecompose)
 {
     if (wantRecompose) *wantRecompose = false;
-    std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
-    if (!g_sharedMemPtr) return;
+    std::unique_lock<std::recursive_mutex> lock(g_dwmInjectMutex, std::try_to_lock);
+    if (!lock.owns_lock() || !g_sharedMemPtr) return;
     const bool presentsDue = watchdogTick && !DisplayOffOrOccluded();
     bool republish = false;
     for (HookFaldPanel& e : g_hookFaldPanels) {
@@ -2927,18 +4824,24 @@ void CheckDwmHookFaldPanelVerdicts(bool watchdogTick, std::vector<DwmHookFaldPan
                 *wantRecompose = true;
             continue;
         case FaldPanelStep::Ingested:
+            e.heldInfo = e.sentInfo;
             n.kind = DwmHookFaldPanelNotice::Kind::LoadedIdle;
             break;
         case FaldPanelStep::Applied:
+            e.baseInfo = e.sentInfo;
+            e.heldInfo = e.sentInfo;
             n.kind = DwmHookFaldPanelNotice::Kind::Loaded;
             break;
         case FaldPanelStep::Failed: {
             // The hook holds what its verdict says, not the file sent: the staging set says so too, until the fallback.
+            // BUILD_FAILED falls back to track.basePath (the last staged or APPLIED file), not an unbuilt INGESTED file.
             SetInjectedFaldPath(e.left, e.top, e.hdr, e.track.heldPath);
+            if (e.track.verdict == DWM_HOOK_FALD_PANEL_ACK_BUILD_FAILED) e.heldInfo = e.baseInfo;
+            e.sentInfo = e.heldInfo;
+            e.infoEpoch = ++g_faldPanelInfoEpoch;
             e.epoch = ++g_faldPanelEpoch;
-            // No answer: the generation is withdrawn from the config (FaldPanelTrackPublishedGen = 0), so a late ingest
-            // cannot leave the hook holding a file the host says it does not.
-            if (e.track.verdict == FALD_PANEL_VERDICT_NO_ACK) republish = true;
+            // Republish so AUTO starfield facts revert to the file the DLL actually holds (and NO_ACK withdraws gen).
+            republish = true;
             // The old path: re-inject with the current file staged — only while that file is still the one wanted here
             // (a cleared or replaced path is not), and once per failed file stamp (a file that fails again after that
             // re-injection must not re-inject forever).
@@ -2962,7 +4865,8 @@ void CheckDwmHookFaldPanelVerdicts(bool watchdogTick, std::vector<DwmHookFaldPan
 
 bool DwmHookFaldPanelVerdictPending()
 {
-    std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
+    std::unique_lock<std::recursive_mutex> lock(g_dwmInjectMutex, std::try_to_lock);
+    if (!lock.owns_lock()) return true;   // contended with background inject -> keep timer armed
     for (const HookFaldPanel& e : g_hookFaldPanels)
         if (!e.track.final && e.track.gen != 0) return true;
     return false;
@@ -2970,7 +4874,8 @@ bool DwmHookFaldPanelVerdictPending()
 
 bool DwmHookFaldPanelFallbackOwed()
 {
-    std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
+    std::unique_lock<std::recursive_mutex> lock(g_dwmInjectMutex, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
     for (const HookFaldPanel& e : g_hookFaldPanels)
         if (e.fallbackOwed) return true;
     return false;
@@ -3160,15 +5065,9 @@ std::vector<DwmHookFaldPanelState> DwmHookFaldPanels()
 // all of them, and each keeps its own pid-suffixed routing file).
 static DWORD SessionDwmPid()
 {
-    DWORD mine = 0;
-    ProcessIdToSessionId(GetCurrentProcessId(), &mine);
-    DWORD fallback = 0;
-    for (DWORD p : FindProcessesByName(L"dwm.exe")) {
-        DWORD sid = 0;
-        if (ProcessIdToSessionId(p, &sid) && sid == mine) return p;
-        if (!fallback) fallback = p;
-    }
-    return fallback;
+    if (const DWORD found = FindCurrentSessionDwmPid(); found != 0) return found;
+    const auto pids = FindProcessesByName(L"dwm.exe");
+    return pids.empty() ? 0 : pids[0];
 }
 
 // The routing file's name in hook\ (the DLL writes it there: shared/dwm_hook_paths.h).
@@ -3347,6 +5246,7 @@ void InvalidateDxgiMonitorCache()
 {
     std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
     g_dxgiCacheValid = false;
+    g_anyDxgiMonitorFp16Known.store(false, std::memory_order_release);
 }
 
 bool DwmHookHasTwinMonitors()
@@ -3377,3 +5277,56 @@ std::vector<std::vector<DwmHookTwinPos>> DwmHookTwinGroups()
     }
     return groups;
 }
+
+#ifdef _CONSOLE
+// Test seams for DesktopLUT.Tests.exe (compiled only into the console test exe, never into DesktopLUT.exe):
+// exercise HookFaldPanel's host-wide infoEpoch across re-injections and baseInfo/heldInfo/sentInfo transitions.
+void DwmHookTestResetPanels() {
+    std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
+    ResetHookFaldPanels();
+}
+void DwmHookTestStagePanelBytes(int left, int top, bool hdr, const std::wstring& path, const void* data, size_t bytes) {
+    std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
+    HookFaldPanel& held = HookFaldPanelAt(left, top, hdr);
+    held.track.Stage(path);
+    held.wantPath = path;
+    held.wantHashValid = true;
+    held.wantHash = FaldPanelContentHash(data, bytes);
+    held.baseInfo = ParseHookFaldPanelInfo(data, bytes);
+    held.heldInfo = held.baseInfo;
+    held.sentInfo = held.baseInfo;
+    held.infoEpoch = ++g_faldPanelInfoEpoch;
+}
+void DwmHookTestSendPanelBytes(int left, int top, bool hdr, const std::wstring& path, uint32_t gen, const void* data, size_t bytes) {
+    std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
+    HookFaldPanel& e = HookFaldPanelAt(left, top, hdr);
+    e.track.Sent(path, gen);
+    e.wantPath = path;
+    e.wantHashValid = true;
+    e.wantHash = FaldPanelContentHash(data, bytes);
+    e.sentInfo = ParseHookFaldPanelInfo(data, bytes);
+    e.infoEpoch = ++g_faldPanelInfoEpoch;
+}
+void DwmHookTestStepPanelVerdict(int left, int top, bool hdr, uint32_t ackGen, uint32_t ackStatus) {
+    std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
+    HookFaldPanel* ep = FindHookFaldPanel(left, top, hdr);
+    if (!ep) return;
+    HookFaldPanel& e = *ep;
+    const FaldPanelStep step = FaldPanelTrackStep(e.track, ackGen, ackStatus, true, 10);
+    if (step == FaldPanelStep::Ingested) {
+        e.heldInfo = e.sentInfo;
+    } else if (step == FaldPanelStep::Applied) {
+        e.baseInfo = e.sentInfo;
+        e.heldInfo = e.sentInfo;
+    } else if (step == FaldPanelStep::Failed) {
+        if (e.track.verdict == DWM_HOOK_FALD_PANEL_ACK_BUILD_FAILED) e.heldInfo = e.baseInfo;
+        e.sentInfo = e.heldInfo;
+        e.infoEpoch = ++g_faldPanelInfoEpoch;
+    }
+}
+FaldStarPanelFacts DwmHookTestMemoStarFacts(int left, int top, bool hdr) {
+    std::lock_guard<std::recursive_mutex> lock(g_dwmInjectMutex);
+    const HookConvHintMemo* memo = HookConvHintFor(left, top, hdr);
+    return memo ? memo->starFacts : FaldStarPanelFacts{};
+}
+#endif

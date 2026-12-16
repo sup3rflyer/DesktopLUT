@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+#include "fald_starfield.h"   // starfield balancing: the limits, FaldSanitizeStarfieldFields, the AUTO resolver
+
 // Constant-buffer size shared by the host's FillCB (src/fald.cpp), the hook's FillCB
 // (dwm_hook/hook_fald.cpp) and cbuffer FaldCB (shared/fald_shader.h): 88 words (76-79: the lattice extent + pads,
 // fractional zone pitch, docs/fald-fractional-pitch.md; words 0-75 are what the 304-byte buffer held; 80-87: the P10 zone
@@ -112,6 +114,18 @@ struct FaldPanelParams {
     std::vector<float> curve, kTrue, kEst;
 };
 
+// What the starfield's AUTO resolver (fald_starfield.h FaldStarfieldResolve) reads of a loaded file. valid = false for params
+// that were never loaded: the resolver then gives the v1 numbers. Walks kTrue once (no allocation): call it when a file was
+// (re)loaded, not per present.
+inline FaldStarPanelFacts FaldStarPanelFactsFrom(const FaldPanelParams& p) {
+    FaldStarPanelFacts f;
+    f.valid = (p.cols > 0 && p.rows > 0 && p.latW > 0 && p.latH > 0 && p.white > 0.0f && p.area0 > 0.0f);
+    f.cols = p.cols; f.rows = p.rows; f.latW = p.latW; f.latH = p.latH;
+    f.halfRing = FaldStarHalfRing(p.kTrue.data(), p.kTrue.size(), p.sub, p.reachTrueC, p.reachTrueR);
+    f.area0 = p.area0; f.tmin = p.tmin; f.white = p.white;
+    return f;
+}
+
 // Resets `out` first: nothing of a previously loaded file (transfer, pedestal colour, optional words) survives.
 bool LoadFaldPanelParams(const std::wstring& path, FaldPanelParams& out, std::string& err);
 // The same parser over a file image already in memory (any alignment): LoadFaldPanelParams reads the file and calls
@@ -174,35 +188,3 @@ uint32_t FaldZoneOfPixel(uint32_t local, uint32_t count, uint32_t extent);
 bool FaldLatticeFractional(const FaldPanelParams& p);
 // Size + last-write stamp of the params file (false when it cannot be read). Both paths rebuild on a change.
 bool FaldPanelFileStamp(const std::wstring& path, unsigned long long& size, unsigned long long& mtime);
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Starfield balancing's settings, clamped ONE way for both paths (src/fald.cpp FaldStarfieldClamp on the overlay's
-// settings, dwm_hook/hook_fald.cpp SanitizeTuning on the tuning tail the hook reads): every field into its documented
-// range (DLC StarfieldParams; the mock's validation uses the same limits), NaN -> the default, the smoothstep pairs kept
-// ordered (hi >= lo, also when hi was NaN), the reaches bounded (they size shader loops). Any value already in range is
-// returned unchanged, so valid settings give the same CB words as before on either path.
-// ---------------------------------------------------------------------------------------------------------------------
-constexpr unsigned int FALD_STAR_EVEN_REACH_MAX = 12;
-constexpr unsigned int FALD_STAR_REACH_MAX = 4;
-inline void FaldSanitizeStarfieldFields(float& even, float& targetGain, float& targetSigma,
-                                        float& keepNits, float& capNits, float& strength,
-                                        float& areaLo, float& areaHi, float& peakHi,
-                                        float& nbLo, float& nbHi,
-                                        unsigned int& reach, unsigned int& evenReach) {
-    auto clampF = [](float v, float lo, float hi, float dflt) { return (v != v) ? dflt : (v < lo ? lo : (v > hi ? hi : v)); };
-    even = clampF(even, 0.0f, 1.0f, 0.8f);
-    targetGain = clampF(targetGain, 0.05f, 2.0f, 1.0f);
-    targetSigma = clampF(targetSigma, 0.0f, 4.0f, 0.0f);
-    keepNits = clampF(keepNits, 0.0f, 10000.0f, 100.0f);
-    if (evenReach > FALD_STAR_EVEN_REACH_MAX) evenReach = FALD_STAR_EVEN_REACH_MAX;
-    capNits = clampF(capNits, 0.0f, 10000.0f, 0.0f);
-    strength = clampF(strength, 0.0f, 1.0f, 1.0f);
-    areaLo = clampF(areaLo, 0.0f, 1.0e6f, 40.0f);
-    areaHi = clampF(areaHi, 0.0f, 1.0e6f, 160.0f);
-    if (areaHi < areaLo) areaHi = areaLo;
-    peakHi = clampF(peakHi, 0.0f, 10000.0f, 0.0f);
-    if (reach > FALD_STAR_REACH_MAX) reach = FALD_STAR_REACH_MAX;
-    nbLo = clampF(nbLo, 0.0f, 1.0f, 0.15f);
-    nbHi = clampF(nbHi, 0.0f, 1.0f, 0.30f);
-    if (nbHi < nbLo) nbHi = nbLo;
-}

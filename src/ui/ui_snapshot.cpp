@@ -10,6 +10,7 @@
 #include "processing.h"   // IsProcessingTransitionActive
 #include "windows_tonemap.h"   // EdidHdrPeakNits
 #include "fald.h"              // FaldPanelFileStamp / FaldPanelFileHasPedColour (shared/fald_panel.h)
+#include "actions/actions.h"   // act::FaldStarFactsForFile
 #include <dxgi1_6.h>
 #include <mutex>
 
@@ -54,6 +55,7 @@ struct FaldFileCheck {
     std::wstring why;
     std::wstring summary;   // FaldPanelFileSummary from the same load (empty: the file did not parse)
     bool pedColour = false;
+    FaldStarPanelFacts starFacts;   // the starfield's AUTO tuning (invalid: the file did not parse)
 };
 std::vector<FaldFileCheck> g_faldFileChecks;
 constexpr ULONGLONG kFaldFilePollMs = 2000;
@@ -107,6 +109,7 @@ FaldFileCheck CheckFaldFile(const std::wstring& path, bool hdr, int width, int h
     e.why.clear();
     e.refusal = FaldPanelFileRefusal(path, hdr, width, height, &e.why, &e.summary);
     e.pedColour = FaldPanelFileHasPedColour(path);
+    e.starFacts = act::FaldStarFactsForFile(path);   // stamp-cached for every user of it: one read per file version
     return e;
 }
 
@@ -214,10 +217,12 @@ void TakeSnapshot(Snapshot& out) {
             r.faldRefusalWhy[h].clear();
             r.faldPedColourInFile[h] = false;
             r.faldFileSummary[h].clear();
+            r.faldStarFacts[h] = FaldStarPanelFacts{};
             if (f.paramsPath.empty()) continue;
             const FaldFileCheck c = CheckFaldFile(f.paramsPath, h == 1, r.widthPx, r.heightPx);
             r.faldPedColourInFile[h] = c.pedColour;   // the pedestal row wants it on or off (FLD1 = no colour)
             r.faldFileSummary[h] = c.summary;         // the PANEL FILE's details row, on or off
+            r.faldStarFacts[h] = c.starFacts;         // the STAR TUNING / STAR TARGET rows, on or off
             if (!f.enabled) continue;
             if (c.refusal != 0u) {
                 r.faldRefusal[h] = c.refusal;
@@ -254,6 +259,14 @@ void TakeSnapshot(Snapshot& out) {
     out.analysis = g_analysisEnabled.load();
     out.hookMode = g_dwmHookMode.load();
     out.hookActive = out.hookActive && out.hookMode;
+    out.hookSelectiveIFlip = g_dwmHookSelectiveIFlip.load();
+    out.hookBt2390Chroma = g_dwmHookBt2390ChromaScale.load();
+    out.hookAcmWideResidual = g_dwmHookAcmWideResidual.load();
+    out.hookSdrGamma22 = g_dwmHookSdrGamma22.load();
+    out.hookSdrGammaLive = Cp4SuppressesGammaWhitelist();
+    out.hookSdrGammaPaused = g_sdrGammaHotkeyPaused.load();
+    out.hookSdrGammaAcmGuard = IsCp4AcmGuardActive();
+    out.hookSdrGammaState = Cp4LiveStateNow();
     out.hookBuild = DwmHookBuildCheck();   // read once per process
     out.routing = HookRoutingCached();     // rebuilt on the events that change it (RefreshHookRouting), not per frame
     out.suspended = act::LiveLayersSuspended();

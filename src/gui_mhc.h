@@ -172,8 +172,8 @@ std::vector<DesktopGammaSdrWhitePending> GetDesktopGammaSdrWhitePending();   // 
 // cache profile variants keyed by a 5-bit permutation bitmask (see MHCSettings::PERM_*).
 // Profiles are generated on-demand and cached until the base calibration data changes.
 
-// Compute the permutation bitmask from current MHCSettings enable flags
-uint8_t ComputeMhcPermutation(const MHCSettings& mhc, bool isHDR);
+// Compute the permutation bitmask from current MHCSettings enable flags (`monitorIndex` >= 0 enables ACM-guard exemption).
+uint8_t ComputeMhcPermutation(const MHCSettings& mhc, bool isHDR, int monitorIndex = -1);
 // A bypassed stage never carries its own bits: NOPRIM clears WB, NOGRAY clears DG and GS. Applied by every
 // swap, so callers that flip one bit on the active permutation stay correct.
 uint8_t NormalizeMhcPerm(uint8_t perm);
@@ -214,6 +214,31 @@ bool SwapDgForAllMonitors(bool dgEnabled);
 // GUI thread, the periodic MHC verify tick: replays a desktop gamma switch that did not land, toward the mode in
 // force now, outside calibrations / live edits / an open MHC dialog; gives up with a warning after a few tries.
 void RetryDgSwap();
+
+// --- Desktop gamma: the active HDR variant against what should be on screen ---
+// Whether an HDR profile's ACTIVE permutation carries PERM_DG is derived state. It is wanted exactly when the display's
+// setting asks for it (`desktopGammaEnabled`), the user's mode is on (`userDesktopGammaMode`, the hotkey), no
+// whitelisted app holds it off (`gammaWhitelistActive`) and DWM is not applying SDR gamma 2.2 itself
+// (`sdrGammaSpliced`: BoostSDRLuminance spliced in this dwm.exe — the double-gamma interlock).
+// Pure (tested). `*outTargetPerm` = the permutation that should be active (the active one with the bit set / cleared,
+// normalized: a bypassed grayscale stage never has it); the active one itself when there is nothing to sync (no
+// profile of ours on the HDR list: `enabled` false or `hasProfile` false). Returns true when it differs from
+// `activePerm`, i.e. a swap is needed. Never touches the setting: `desktopGammaEnabled` stays what the user chose
+// (startup with HDR_MHCDesktopGamma=false and a stale activePerm 38 -> 36; desktopGammaEnabled=true with the splice
+// on -> 36, back to 38 when the splice is gone).
+bool PlanMhcDesktopGammaPermSync(bool enabled, bool hasProfile, bool desktopGammaEnabled, int activePerm,
+                                 bool sdrGammaSpliced, bool gammaWhitelistActive, bool userDesktopGammaMode,
+                                 int* outTargetPerm);
+// GUI thread only. Applies the plan to every display's HDR profile: SwapMhcPermBits for each one whose active
+// permutation's desktop-gamma bit disagrees, then SaveSettings. Does nothing (and returns cleanly, for the caller's
+// next tick) during a calibration or live edit, while an MHC dialog is open, and when g_mhcMaintenanceMutex is
+// contended (try-lock: the start pass and re-bakes hold it). A swap that keeps failing is retried with a growing
+// pause. Called at startup before the first StartProcessing (a stale saved permutation), on the MHC verify tick, when
+// a hook injection completes, and from the hook watchdog while the splice state moved or a sync is pending.
+void ReconcileMhcDesktopGammaPerm();
+// Some HDR profile's active permutation disagrees with the plan right now (including one a live edit holds: it is
+// synced when the edit ends). Any thread; takes g_monitorSettingsMutex.
+bool MhcDesktopGammaPermSyncPending();
 
 // ============================================================================
 // Live edit preview scanout (mhc_preview.h)

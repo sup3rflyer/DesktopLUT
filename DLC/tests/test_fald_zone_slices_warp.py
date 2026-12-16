@@ -124,7 +124,8 @@ def test_warp_few_zone_lattice_is_the_twin_with_warps_sampler():
     st = np.fromfile(d / "fald_star_stat.f32", dtype=np.float32).reshape(rows, cols, 4)
     bg = np.fromfile(d / "fald_star_bg.f32", dtype=np.float32).reshape(rows, cols, 4)
     s = tw["star"]["stat"]
-    assert np.allclose(st[..., 0], s["peak"], rtol=1e-6) and np.array_equal(st[..., 1] > 0.5, s["spk"])
+    assert np.allclose(st[..., 0], s["peak"], rtol=1e-6) and np.array_equal(st[..., 1] > 0.0, s["spk"])
+    assert np.allclose(st[..., 1], s["gate"], rtol=0, atol=1e-4) and np.allclose(bg[..., 3], s["area"], rtol=1e-4, atol=1e-3)
     assert np.array_equal(bg[..., 1].astype(int), s["arg"]) and np.allclose(bg[..., 2], s["total"], rtol=1e-5)
     # the output, EVERY pixel: within one FP16 step of the twin
     out = np.fromfile(d / "fald_out.rgba16f", dtype=np.float16).reshape(h, w, 4)[..., :3]

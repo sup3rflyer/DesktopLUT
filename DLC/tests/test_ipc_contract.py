@@ -415,7 +415,9 @@ def test_fald_layer_is_per_mode_with_transfer_check(tmp_path):
         bad = client.send(DesktopLutCommand("runtime.fald_starfield", {"monitor": 0, "mode": "SDR", **bad_params}), raise_on_error=False)
         assert not bad.ok and bad.error == text, (bad_params, bad.error)
     bad = client.send(DesktopLutCommand("runtime.fald_starfield", {"monitor": 0, "mode": "SDR"}), raise_on_error=False)
-    assert not bad.ok and bad.error.startswith("missing parameter: enabled, even, target_gain")
+    missing = ("missing parameter: enabled, even, target_gain, target_sigma, keep_nits, even_reach, cap_nits, strength, area_lo, "
+               "area_hi, peak_hi, reach, nb_lo, nb_hi or auto")
+    assert not bad.ok and bad.error == missing
     # a refused call stores NOTHING (the valid `even` next to the bad `reach` is dropped too)
     bad = client.send(DesktopLutCommand("runtime.fald_starfield", {"monitor": 0, "mode": "SDR", "even": 0.1, "reach": 9}), raise_on_error=False)
     assert not bad.ok and client.call("state.get", {}).result["layers"]["0:SDR"]["fald_star_even"] == 0.7
@@ -472,6 +474,113 @@ def test_fald_layer_is_per_mode_with_transfer_check(tmp_path):
 
 _FALD_REFUSAL_CODES = ("none", "no_file", "bad_file", "lattice_mismatch", "twin_routing_unconfirmed",
                        "build_failed", "legacy_sdr")
+
+
+_STAR_V1 = {"keep_nits": 100.0, "even_reach": 8, "area_lo": 40.0, "area_hi": 160.0, "reach": 2}
+_STAR_AUTO_GOVERNED = "auto cannot be combined with keep_nits, even_reach, area_lo, area_hi or reach"
+
+
+def _star_panel(path: Path) -> dict:
+    """A real panel file of a 16 x 9-zone panel; returns the governed numbers AUTO gives it (nothing like the v1 ones)."""
+    from dlc.fald.export import export_panel_params
+    from dlc.fald.model import FaldModel, FaldParams
+    from dlc.fald.starfield import resolve_auto_for_panel
+    from dlc.fald.panelfile import read_panel_file
+    m = FaldModel(FaldParams(cols=16, rows=9, stat_area0_px2=18000.0, tmin=2.5e-4, white_nits=1000.0))
+    export_panel_params(m, path)
+    r = resolve_auto_for_panel(read_panel_file(path))
+    assert (r.area_lo, r.area_hi, r.even_reach) == (160.0, 640.0, 2) and r.keep_nits > 800.0
+    return {"keep_nits": r.keep_nits, "even_reach": r.even_reach, "area_lo": r.area_lo, "area_hi": r.area_hi, "reach": r.reach}
+
+
+def test_starfield_auto_over_the_pipe(tmp_path):
+    """STAR TUNING (runtime.fald_starfield `auto`): AUTO resolves the five panel-dependent settings from the panel file and
+    never overwrites the stored ones; any of the five without `auto` = CUSTOM, as clients older than AUTO expect."""
+    pytest.importorskip("scipy")
+    client = DesktopLutClient(transport=MockDesktopLutTransport(MockDesktopLutServer()))
+    pair = {"monitor": 0, "mode": "HDR"}
+    layer = lambda: client.call("state.get", {}).result["layers"]["0:HDR"]
+    stored = lambda: {k: layer()["fald_star_" + k] for k in _STAR_V1}
+    star = lambda **kw: client.call("runtime.fald_starfield", {**pair, **kw})
+    refused = lambda **kw: client.send(DesktopLutCommand("runtime.fald_starfield", {**pair, **kw}), raise_on_error=False)
+
+    # a fresh install: AUTO without a panel file = the v1 numbers, and says so
+    assert layer()["fald_star_auto"] is True and stored() == _STAR_V1
+    assert layer()["fald_star_effective"] == {"source": "fallback", **_STAR_V1, "span": 12}
+    # a file AUTO cannot use is the same (a header without its tables)
+    stub = _write_fald_panel(tmp_path / "stub.bin", "pq")
+    client.call("runtime.set_fald_params", {**pair, "params_path": str(stub)})
+    assert layer()["fald_star_effective"]["source"] == "fallback"
+    # with the panel's file: its own numbers in effect, the stored ones untouched
+    auto = _star_panel(tmp_path / "panel.bin")
+    client.call("runtime.set_fald_params", {**pair, "params_path": str(tmp_path / "panel.bin")})
+    assert layer()["fald_star_effective"] == {"source": "auto", **auto, "span": 25} and stored() == _STAR_V1
+    eff = layer()["fald_star_effective"]
+    assert all(isinstance(eff[k], float) for k in ("keep_nits", "area_lo", "area_hi"))
+    assert all(isinstance(eff[k], int) for k in ("even_reach", "reach", "span"))
+
+    # the other settings leave AUTO alone, with and without `auto`
+    r = star(enabled=True, even=0.7, strength=0.5, target_gain=1.1, target_sigma=0.5, cap_nits=900, peak_hi=2000, nb_lo=0.1, nb_hi=0.4)
+    assert r.ok and r.result["auto"] is True and r.result["even"] == 0.7
+    r = star(auto=True, even=0.6)
+    assert r.result["auto"] is True and r.result["even"] == 0.6 and layer()["fald_star_effective"]["source"] == "auto"
+
+    # AUTO with a governed key: refused, nothing of the call stored
+    for key, v in _STAR_V1.items():
+        bad = refused(auto=True, even=0.1, **{key: v})
+        assert not bad.ok and bad.error == _STAR_AUTO_GOVERNED, key
+    assert layer()["fald_star_even"] == 0.6 and layer()["fald_star_auto"] is True
+    assert refused(auto=1).error == "auto must be a boolean" and refused(auto=None).error == "auto must be a boolean"
+    # (the order of the checks: the switches, the retired lift, the numbers, then the combination)
+    assert refused(auto="x", lift=1).error == "auto must be a boolean"
+    assert refused(auto=True, reach=9).error == "reach must be an integer 0..4"
+    assert refused(even="0.5").error == "even must be 0..1" and refused(keep_nits=True).error == "keep_nits must be 0..10000 (0 = no floor)"
+    assert star(auto=True, keep_nits=None).result["auto"] is True                        # null = not given
+
+    # `auto` false alone: CUSTOM starts from AUTO's numbers while the stored five are the v1 defaults
+    r = star(auto=False)
+    assert r.result["auto"] is False and {k: r.result[k] for k in _STAR_V1} == auto == stored()
+    assert layer()["fald_star_effective"] == {"source": "custom", **auto, "span": 25}
+    # back to AUTO: the stored (no longer default) numbers stay, and a later `auto` false keeps them
+    assert star(reach=3, area_hi=700).result["auto"] is False
+    mine = {**auto, "reach": 3, "area_hi": 700.0}
+    assert star(auto=True).result["auto"] is True and stored() == mine
+    assert layer()["fald_star_effective"] == {"source": "auto", **auto, "span": 25}
+    star(auto=False)
+    assert stored() == mine and layer()["fald_star_effective"] == {"source": "custom", **mine, "span": 26}
+
+    # a client older than AUTO: one governed key and the pair is CUSTOM with ITS number, the other four as stored
+    for key, v, span in (("keep_nits", 60.0, 12), ("even_reach", 5, 12), ("area_lo", 20.0, 12), ("area_hi", 900.0, 30), ("reach", 1, 12)):
+        c2 = DesktopLutClient(transport=MockDesktopLutTransport(MockDesktopLutServer()))
+        c2.call("runtime.set_fald_params", {**pair, "params_path": str(tmp_path / "panel.bin")})
+        for extra in ({}, {"auto": False}):                                              # `auto` false says the same
+            r = c2.call("runtime.fald_starfield", {**pair, key: v, **extra})
+            assert r.result["auto"] is False and {k: r.result[k] for k in _STAR_V1} == {**_STAR_V1, key: v}
+        e = c2.call("state.get", {}).result["layers"]
+        assert e["0:HDR"]["fald_star_effective"] == {"source": "custom", **_STAR_V1, key: v, "span": span}
+        assert e["0:SDR"]["fald_star_auto"] is True                                      # per mode
+
+
+def test_cpp_starfield_auto_matches_the_mock():
+    """The C++ side of the same contract, word for word: refusals, reply key, state keys."""
+    text = _cpp_text()
+    body = _cpp_handler_bodies()["runtime.fald_starfield"]
+    spec = _spec_methods()["runtime.fald_starfield"]
+    for refusal in ("enabled must be a boolean", "auto must be a boolean", _STAR_AUTO_GOVERNED,
+                    "missing parameter: enabled, even, target_gain, target_sigma, keep_nits, even_reach, cap_nits, strength, area_lo, "
+                    "area_hi, peak_hi, reach, nb_lo, nb_hi or auto"):
+        assert f'error = "{refusal}"' in body, refusal
+    # the governed rows of the C++ key table are the mock's five
+    rows = dict(re.findall(r'\{ "(\w+)", [^}]*?(true|false) \},', body))
+    from dlc.desktoplut_mock import _FALD_STAR_GOVERNED, _FALD_STAR_KEYS
+    assert list(rows) == list(_FALD_STAR_KEYS)
+    assert {k for k, v in rows.items() if v == "true"} == set(_FALD_STAR_GOVERNED) == set(_STAR_V1)
+    assert set(rows) | {"enabled", "auto", "monitor", "mode"} == set(spec["params"])
+    assert 'result.set("auto"' in body and spec["result"]["auto"] == "boolean"
+    for key in ("fald_star_auto", "fald_star_effective"):
+        assert f'"{key}"' in text, key
+    block = text[text.index("act::FaldStarEffectiveOf("):text.index('"fald_star_effective", e')]
+    assert re.findall(r'e\.set\("(\w+)"', block) == ["source", "keep_nits", "even_reach", "area_lo", "area_hi", "reach", "span"]
 
 
 def test_fald_panel_file_is_checked_before_the_layer_arms(tmp_path):

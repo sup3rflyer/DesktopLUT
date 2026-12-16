@@ -560,3 +560,52 @@ TEST_CASE("hook staging: an MHC fallback stage on an idle running pipeline needs
     // Resident for nothing in particular (injected with the stage's position earlier): serves it as it is.
     CHECK_FALSE(DecideHookStale(Resident({ kBenqStage }, { kBenqStage }, { kPa, kTv })));
 }
+
+// A hook originally injected for per-surface SDR gamma alone skips DirectFlip / Independent Flip / overlay
+// composition patches at attach. Once any display needs the hook to draw (tone mapping, a standing MHC stage,
+// a cube or FALD layer), HookStaging::hookLacksCompositionPatches becomes true and DecideHookStale must order
+// a re-inject regardless of whether the staging set matches or is unknown.
+TEST_CASE("hook staging: a resident hook lacking composition patches re-injects when render work needs them") {
+    // 1. Returns true when hookActive == true && restartInjects == true, even when desired == injected
+    //    (including file-less render work like tone mapping or an empty file staging set).
+    {
+        HookStaging same = Resident({ kPaCube }, { kPaCube }, { kPa, kTv });
+        same.hookLacksCompositionPatches = true;
+        CHECK(DecideHookStale(same));
+
+        HookStaging fileless = Resident({}, { kTvToneMapOnly }, { kPa, kTv });
+        fileless.hookLacksCompositionPatches = true;
+        CHECK(DecideHookStale(fileless));
+
+        HookStaging emptyDesired = Resident({}, {}, { kPa, kTv });
+        emptyDesired.hookLacksCompositionPatches = true;
+        CHECK(DecideHookStale(emptyDesired));
+    }
+
+    // 2. Returns true when hookActive == true && restartInjects == true even when injectedKnown == false.
+    {
+        HookStaging unknown = Resident({}, { kTvToneMapOnly }, { kPa, kTv });
+        unknown.injectedKnown = false;
+        unknown.hookLacksCompositionPatches = true;
+        CHECK(DecideHookStale(unknown));
+    }
+
+    // 3. Returns false when restartInjects == false (with no unwanted cube at a live display)
+    //    or when hookActive == false (with hookIdle == false).
+    {
+        HookStaging noRestart = Resident({}, { kTvToneMapOnly }, { kPa, kTv });
+        noRestart.restartInjects = false;
+        noRestart.hookLacksCompositionPatches = true;
+        CHECK_FALSE(DecideHookStale(noRestart));
+
+        HookStaging noRestartUnknown = noRestart;
+        noRestartUnknown.injectedKnown = false;
+        CHECK_FALSE(DecideHookStale(noRestartUnknown));
+
+        HookStaging notActive = Resident({ kPaCube }, { kPaCube }, { kPa, kTv });
+        notActive.hookActive = false;
+        notActive.hookIdle = false;
+        notActive.hookLacksCompositionPatches = true;
+        CHECK_FALSE(DecideHookStale(notActive));
+    }
+}

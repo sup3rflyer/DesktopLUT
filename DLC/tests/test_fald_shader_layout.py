@@ -163,9 +163,19 @@ _SWEEPS = {   # source: (partial written by the sliced pass, the combine's fold 
                          "m = max(m, q.f.x); sum += q.f.y; powSum += q.f.z; lit += q.u.x; dim += q.u.y;",
                          "if (coreOn) { cMax = max(cMax, q.f.w); cSum += asfloat(q.u.z); cLn += asfloat(q.u.w); }"),
     "g_faldStarStatSource": ("q.f = float4(gMax[0], gSum[0], gMaxAll[0], gMin[0]);",
-                             "q.u = uint4(gArg[0], gCount[0], asuint(gSumAll[0]), 0u);",
-                             "mn = min(mn, q.f.w); sumAll += asfloat(q.u.z); count += q.u.y;"),
+                             # (the fourth lane = the zone's sum of ln s, for every panel file since the blended background)
+                             "q.u = uint4(gArg[0], gCount[0], asuint(gSumAll[0]), asuint(gLnS[0]));",
+                             "mn = min(mn, q.f.w); sumAll += asfloat(q.u.z); count += q.u.y;", "lnS += asfloat(q.u.w);"),
 }
+# the sliced sweep's walk over a zone's pixels, the same text in every pass that sweeps zones (the two above and the fused
+# star graph's S0F below): one thread = the same pixels in the same order, or the float sums differ in the last bits
+_SWEEP_WALK = (
+    "uint kEnd = min(n, (gid.z + 1u) * FALD_ZONE_SLICE_PX);",
+    # (2026-10-22: k stepped with a carry on (lx, ly), 256 = sq * zw + sr, instead of a division and a modulo per pixel)
+    "uint kS = gid.z * FALD_ZONE_SLICE_PX + tid.x, lx = kS % zw, ly = kS / zw, sq = 256u / zw, sr = 256u % zw;",
+    "for (uint k = kS; k < kEnd; k += 256, ly += sq + ((lx + sr >= zw) ? 1u : 0u), lx = (lx + sr >= zw) ? lx + sr - zw : lx + sr) {",
+    "uint px = originX + x0 + lx;", "uint py = originY + y0 + ly;",
+)
 
 
 def test_zone_slice_size_agrees_between_hlsl_cpp_and_the_emulator():
@@ -185,11 +195,8 @@ def test_zone_sweep_slices_and_its_combine_fold_the_same_record(name):
     body = _part(_SHADER.read_text(encoding="utf-8"), name)
     assert "RWStructuredBuffer<ZonePart> zonePart : register(u2);" in body
     # the sliced sweep: this group's slice only, the same thread stride as the one-group sweep before C14
-    assert "uint kEnd = min(n, (gid.z + 1u) * FALD_ZONE_SLICE_PX);" in body
-    # (2026-10-22: k stepped with a carry on (lx, ly), 256 = sq * zw + sr, instead of a division and a modulo per pixel)
-    assert "uint kS = gid.z * FALD_ZONE_SLICE_PX + tid.x, lx = kS % zw, ly = kS / zw, sq = 256u / zw, sr = 256u % zw;" in body
-    assert "for (uint k = kS; k < kEnd; k += 256, ly += sq + ((lx + sr >= zw) ? 1u : 0u), lx = (lx + sr >= zw) ? lx + sr - zw : lx + sr) {" in body
-    assert "uint px = originX + x0 + lx;" in body and "uint py = originY + y0 + ly;" in body
+    for line in _SWEEP_WALK:
+        assert line in body, line
     # a zone of one slice finishes in its group as before; otherwise the group leaves its partial and stops
     guard = body.index("#ifndef FALD_ZONE_COMBINE")
     assert body.index("if (ZoneSlices() > 1u) {", guard) < body.index("zonePart[ZonePartIndex(cx, cy, gid.z)] = q;", guard)
@@ -201,12 +208,175 @@ def test_zone_sweep_slices_and_its_combine_fold_the_same_record(name):
     assert body.count("#ifdef FALD_ZONE_COMBINE") == 1 and body.count("#ifndef FALD_ZONE_COMBINE") == 1
 
 
+# ---- the fused star graph (the rules above g_faldStarFuseSource): S0F = S0 + round 0's statistic in one sweep -------------
+_REDUCE = re.compile(r"g\w+\[tid\.x\] (?:\+=|= (?:max|min)\()[^;]*;")          # one lane of the reduction tree
+
+
+def _fused_variants(body: str) -> tuple[str, str]:
+    """S0F's outputs: (the SLICE variant's block, every other variant's)."""
+    m = re.match(r"\s*#ifdef FALD_STAR_FUSE_SLICE\n(.*?)#else\n(.*?)#endif\n", body, re.S)
+    assert m, "S0F no longer starts with its two sets of outputs"
+    return m.group(1), m.group(2)
+
+
+def test_fused_star_sweep_walks_and_reduces_as_the_two_sweeps_it_replaces():
+    """S0F must give S0's and the round-0 statistic's values BIT FOR BIT, so its pixel walk, its thread arrays and every lane
+    of its reduction tree are theirs (the C++ tests "FALD star fuse: *" hold the pictures equal; this names the line)."""
+    src = _SHADER.read_text(encoding="utf-8")
+    body, stat, star = (_part(src, n) for n in ("g_faldStarFuseSource", "g_faldStatSource", "g_faldStarStatSource"))
+    for line in _SWEEP_WALK:
+        assert line in body, line
+    arrays = re.compile(r"^groupshared (\w+) (\w+)\[256\];", re.M)
+    both = set(arrays.findall(stat)) | set(arrays.findall(star))
+    assert set(arrays.findall(body)) == both and len(arrays.findall(body)) == len(both) == 15     # 15 x 256 x 4 B of 32 KB
+    tree = "for (uint stride = 128; stride > 0; stride >>= 1) {"
+    for other in (stat, star):
+        assert tree in other
+        lanes = _REDUCE.findall(other[other.index(tree):])
+        assert len(lanes) >= 5
+        for lane in lanes:
+            assert lane in body[body.index(tree):], lane
+    # the brightest pixel's total order, and one PanelNits per pixel (+ the probe's own reads); nothing here balances or corrects
+    for line in ("if (StarBetter(gMaxAll[tid.x], gArg[tid.x], gMaxAll[tid.x + stride], gArg[tid.x + stride], zw, zh)) {",
+                 "return (uint)max(abs(2 * lx - ((int)zw - 1)) * (int)zh, abs(2 * ly - ((int)zh - 1)) * (int)zw);"):
+        assert line in body and line in star, line
+    code = re.sub(r"//[^\n]*", "", body)
+    assert code.count("PanelNits(") == 2
+    for absent in ("Balance(", "Correct(", "SampleFields(", "roundIdx"):
+        assert absent not in code, absent
+
+
+def test_fused_star_sweep_slices_fit_the_uav_slots_and_the_combine_folds_the_same_record():
+    src = _SHADER.read_text(encoding="utf-8")
+    body = _part(src, "g_faldStarFuseSource")
+    assert 'inline const char* g_faldStarFuseSliceDefine = "#define FALD_STAR_FUSE_SLICE 1\\n";' in src
+    assert 'inline const char* g_faldStarFuseCombineDefine = "#define FALD_STAR_FUSE_COMBINE 1\\n";' in src
+    # the union of the two passes' outputs is 10 UAVs, D3D11 compute has 8: the slices' partials get a variant of their own
+    uavs = re.compile(r"^RW\w+<[^>]+> (\w+) : register\(u(\d)\);", re.M)
+    sliced, finish = (dict(uavs.findall(b)) for b in _fused_variants(body))
+    assert sliced == {"starPartOut": "2", "coreNodePart": "7"}
+    assert finish == {"starStatOut": "0", "starBgOut": "1", "driveOut": "2", "boostCount": "3", "coreStatOut": "4",
+                      "changeFlags": "5", "coreNodePeakOut": "6", "activeOut": "7"}
+    assert len(uavs.findall(body)) == len(sliced) + len(finish)
+    assert "StructuredBuffer<ZonePart> starPartIn : register(t21);" in body and "StructuredBuffer<uint> coreNodePartIn : register(t22);" in body
+    # two records per slice: [2 i] = S0's, its ln sum included; [2 i + 1] = the statistic pass's other sums
+    out = body[body.index("#ifdef FALD_STAR_FUSE_SLICE", body.index("[numthreads(")):]
+    packed = ("const uint at = 2u * ZonePartIndex(cx, cy, gid.z);",
+              "q.f = float4(gMax[0], gSum[0], gMaxAll[0], gMin[0]);",
+              "q.u = uint4(gArg[0], gCount[0], asuint(gSumAll[0]), asuint(gLnS[0]));",
+              "starPartOut[at] = q;",
+              "q.f = float4(gPow[0], coreOn ? gCMax[0] : 0.0f, coreOn ? gCSum[0] : 0.0f, coreOn ? gCLn[0] : 0.0f);",
+              "q.u = uint4(gLit[0], gDim[0], 0u, 0u);",
+              "starPartOut[at + 1u] = q;")
+    at = [out.index(line) for line in packed]
+    assert at == sorted(at)
+    fold = body[body.index("#ifdef FALD_STAR_FUSE_COMBINE", body.index("[numthreads(")):]
+    unpacked = ("for (uint s = tid.x; s < ZoneSlices(); s += 256) {",
+                "const uint at = 2u * ZonePartIndex(cx, cy, s);",
+                "ZonePart q = starPartIn[at], r = starPartIn[at + 1u];",
+                "m = max(m, q.f.x); sum += q.f.y;",
+                "if (StarBetter(mAll, kAll, q.f.z, q.u.x, zw, zh)) { mAll = q.f.z; kAll = q.u.x; }",
+                "mn = min(mn, q.f.w); sumAll += asfloat(q.u.z); count += q.u.y;",
+                "lnS += asfloat(q.u.w);",
+                "powSum += r.f.x; lit += r.u.x; dim += r.u.y;",
+                "if (coreOn) { cMax = max(cMax, r.f.y); cSum += r.f.z; cLn += r.f.w; }")
+    at = [fold.index(line) for line in unpacked]
+    assert at == sorted(at) and at[-1] < fold.index("#else")
+    # the node partials keep the statistic pass's layout, written by the slices and read by the fold
+    assert "coreNodePart[ZonePartIndex(cx, cy, gid.z) * sub * sub + tid.x] = gNodeMax[tid.x];" in out
+    assert "v = max(v, coreNodePartIn[ZonePartIndex(cx, cy, s2) * sub * sub + tid.x]);" in fold
+    assert "inline unsigned int FaldStarPartRecords(unsigned int zones, unsigned int slices) { return zones * slices * 2u; }" in src
+
+
+def test_fused_star_sweep_leaves_a_touched_speck_zone_to_the_list():
+    """S0F on the touched-zone list keeps a speck zone's (gate > 0) previous round-0 values and stamps it pending; S3 lists the pending
+    zones and those whose plan moved where Balance acts. The stamp's place and the boost count's + (new - old) are what the
+    two passes and the hosts' buffer must agree on."""
+    src = _SHADER.read_text(encoding="utf-8")
+    body, s3 = _part(src, "g_faldStarFuseSource"), _part(src, "g_faldStarListSource")
+    assert "const bool pending = (gate > 0.0f) && (RunModePartial() == 1u);" in body
+    assert "changeFlags[4u + cy * cols + cx] = (starRunSeq << 3) | 1u;" in body and "InterlockedOr(changeFlags[2], 4u);" in body
+    assert "uint s = changeFlags[4u + (uint)y * cols + (uint)x];" in s3
+    assert "const bool hasGate = starPlan2Tex.Load(int3(id.xy, 0)).z > 0.0f;" in s3
+    assert "if (changeFlags[3] == 0u) list = hasGate && (own != 0u || changed);" in s3
+    assert "constexpr unsigned int FALD_CHANGE_FLAGS = 4;" in (_ROOT / "shared" / "fald_change.h").read_text(encoding="utf-8")
+    add, flag = body.index("InterlockedAdd(boostCount[0], newA - oldA);"), body.index("activeOut[uint2(cx, cy)] = active ? 1.0f : 0.0f;")
+    assert body.index("if (pending) {") < body.index("if (newA != oldA) {") < add < flag
+    # the gate: [z] the threshold, [zones] "some zone acts", [zones + 1 + z] act
+    assert "inline unsigned int FaldStarGateWords(unsigned int zones) { return 2u * zones + 1u; }" in src
+    assert "static const float STAR_GATE_EPS = 1.0f / 1024.0f;" in s3
+    assert "const bool can = hasGate && W > 0.0f && !(Q >= starNbHi + STAR_GATE_EPS);" in s3
+    assert "starGateOut[z] = can ? asuint(exp(L - STAR_GATE_EPS)) : 0x7F7FFFFFu;" in s3
+    assert "starGateOut[Z + 1u + z] = act;" in s3 and "if (act != 0u) InterlockedOr(starGateOut[Z], 1u);" in s3
+
+
+def test_s0_and_the_fused_sweep_hold_the_zone_rule_word_for_word():
+    """The star rule of a zone (background, probe, sparse, gate) is written out in S0 and in S0F: one changed alone would make
+    the picture depend on which graph runs."""
+    src = _SHADER.read_text(encoding="utf-8")
+    blocks = []
+    for name in ("g_faldStarStatSource", "g_faldStarFuseSource"):
+        body = re.sub(r"//[^\n]*", "", _part(src, name))
+        first, last = "const float peak = gMax[0], total = gSum[0];", "const float gate = saturate(FALD_STAR_GATE_INV * sparse);"
+        assert body.count(first) == body.count(last) == 1, name
+        blocks.append([ln.strip() for ln in body[body.index(first):body.index(last) + len(last)].splitlines() if ln.strip()])
+    assert blocks[0] == blocks[1] and len(blocks[0]) > 40
+    # the probe's four runs fit the 256 groupshared slots, 64 a direction, whatever the span (shared/fald_starfield.h: <= 31)
+    assert "const uint pN = min(2u * starSpan, 64u);" in blocks[0] and "if (tid.x < 4u * pN) {" in blocks[0]
+
+
+@pytest.mark.parametrize("path, v", [(_OVERLAY, "r"), (_HOOK, "m")], ids=["overlay", "hook"])
+def test_both_paths_give_the_probe_the_frame_and_the_partial_path_its_reach(path, v):
+    """The cross-run probe reads the frame (t0) up to 2 starSpan px beyond the zone, in whichever pass FINISHES the zone: the
+    combine passes need t0 too, and the partial path must sweep the zones that far around a changed rectangle."""
+    c = re.sub(r"//[^\n]*", "", path.read_text(encoding="utf-8"))
+    for fn, combine in (("RunStarS0", r"StarStatCombineCS|g_starStatCombineCS"), ("RunStarFuse", r"StarFuseCombineCS|g_starFuseCombineCS")):
+        body = re.search(r"static void " + fn + r"\([^;{]*\) \{.*?\n\}", c, re.S).group(0)
+        bind = body.index("CSSetShaderResources(0, 2, in2)")
+        fold = re.search(r"CSSetShader\(\w*(?:" + combine + ")", body).start()
+        assert bind < fold and "CSSetShaderResources(0," not in body[bind + 10:], fn   # bound once, for both dispatches
+        assert "UnbindCompute" not in body[bind:fold], fn
+    change_h = (_ROOT / "shared" / "fald_change.h").read_text(encoding="utf-8")
+    assert "unsigned int inflatePx = 0u" in change_h
+    assert re.search(r"const unsigned int inflatePx = [^;]*\? 2u \* FaldStarSpan\([^;]*[aA]reaHi\) : 0u;", c)
+    assert re.search(r"FaldTouchedZones\([^;]*, inflatePx\)", c)
+
+
+@pytest.mark.parametrize("path, v", [(_OVERLAY, "r"), (_HOOK, "m")], ids=["overlay", "hook"])
+def test_both_paths_run_the_fused_star_graph_or_none_of_it(path, v):
+    c = path.read_text(encoding="utf-8")
+    dev = "g_device" if v == "r" else "g_dev"
+    shader_set = (_ROOT / "shared" / "fald_shader_set.h").read_text(encoding="utf-8")
+    for sid, text, name in (("FALD_SH_STAR_FUSE", "common + g_faldStarFuseSource", "FaldStarFuseCS"),
+                            ("FALD_SH_STAR_FUSE_SLICE", "std::string(g_faldStarFuseSliceDefine) + common + g_faldStarFuseSource", "FaldStarFuseSliceCS"),
+                            ("FALD_SH_STAR_FUSE_COMBINE", "std::string(g_faldStarFuseCombineDefine) + common + g_faldStarFuseSource",
+                             "FaldStarFuseCombineCS"),
+                            ("FALD_SH_STAR_LIST", "common + g_faldStarListSource", "FaldStarListCS")):
+        assert f"case {sid}: return {text};" in shader_set
+        assert f'"{name}"' in shader_set
+        assert re.search(sid + r"\b", c), f"{sid} is not created from the shipped bytecode"
+    # the buffers: one stamp per zone behind the change flags; the gate, the list, two records per slice
+    assert f"FaldMakeCounterBuffer({dev}, FALD_CHANGE_FLAGS + p.cols * p.rows, &{v}->changeFlagsBuf, &{v}->changeFlagsUAV)" in c
+    assert f"FaldMakeTypedUintBuffer({dev}, FaldStarGateWords(zones), &{v}->starGateBuf, &{v}->starGateUAV, &{v}->starGateSRV)" in c
+    assert f"FaldMakeTypedUintBuffer({dev}, zones, &{v}->starListBuf, &{v}->starListUAV, &{v}->starListSRV)" in c
+    assert f"FaldMakeZonePartBufferSRV({dev}, FaldStarPartRecords(zones, {v}->zoneSlices)," in c
+    # S0F is dispatched like S0: the full lattice, the touched zones, or either by the decide pass's arguments
+    s0, fused = (re.search(r"static void " + n + r"\([^;{]*\) \{.*?\n\}", c, re.S).group(0) for n in ("RunStarS0", "RunStarFuse"))
+    calls = re.compile(r"Dispatch(?:Indirect)?\([^;]*\);")
+    assert calls.findall(fused) == calls.findall(s0) and len(calls.findall(s0)) == 8
+    assert "CSSetSamplers(0, 1," in fused, "RunStarFuse calls DriveOf and must bind the linear/clamp sampler at s0"
+    # ... and above the zone limit (the list's indirect group count) the hosts run the separate sweeps
+    assert "static const unsigned int FALD_STAR_FUSE_ZONES_MAX = 65535u;" in _SHADER.read_text(encoding="utf-8")
+    assert "FALD_STAR_FUSE_ZONES_MAX" in re.sub(r"//[^\n]*", "", c)
+    assert "g_faldStarFuseOverride" in re.sub(r"//[^\n]*", "", c)
+
+
 @pytest.mark.parametrize("path, v", [(_OVERLAY, "r"), (_HOOK, "m")], ids=["overlay", "hook"])
 def test_both_paths_dispatch_the_slices_and_run_the_combine(path, v):
     c = path.read_text(encoding="utf-8")
     assert f"{v}->zoneSlices = FaldZoneSlices(p.cellW, p.cellH);" in c
-    assert c.count(f"Dispatch(p.cols, p.rows, {v}->zoneSlices);") == 2                 # stat, S0
-    assert c.count(f"if ({v}->zoneSlices > 1) {{") == 2
+    assert c.count(f"Dispatch(p.cols, p.rows, {v}->zoneSlices);") == 3                 # stat, S0, the fused S0F
+    assert c.count(f"if ({v}->zoneSlices > 1) {{") == 3
     # the overlay compiles from a source set (FaldShaderSources: shared/fald_shader.h by default, a frozen copy in the
     # bit-identity test, docs/fald-fractional-pitch.md) when it does not take the shipped bytecode; the hook creates its
     # shaders from the shipped bytecode alone (2026-11-12: nothing is compiled inside dwm.exe) — the bytecode of the ONE

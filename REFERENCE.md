@@ -496,7 +496,7 @@ pre-distorts each pixel so it lands where it would in a flat field of its own le
   could run: not on the SDR side of a display in legacy SDR); selecting it opens **ADD FALD**, whose
   **PANEL FILE › BROWSE…** loads the first file. With a file the stage carries the header switch (on / off) and
   the rows PANEL FILE (BROWSE… / RELOAD / CLEAR — clear takes the file away and switches the layer off),
-  PEDESTAL, GPU (a readout, see the rate cap below), LED LAG, STARFIELD, STAR TARGET and VIEW; all but
+  PEDESTAL, GPU (a readout, see the rate cap below), LED LAG, STARFIELD, STAR TUNING, STAR TARGET and VIEW; all but
   PANEL FILE, GPU and the switch apply to HDR and SDR at once.
 - **Needs a per-panel parameter file** (INI `HDR_FaldParamsPath` / `SDR_FaldParamsPath`), produced by
   the DLC calibrator's profiling pass (`python -m dlc.stages.fald_profile`, one colorimeter spot, ≈ 40 min,
@@ -541,6 +541,27 @@ pre-distorts each pixel so it lands where it would in a flat field of its own le
   monitor and mode `…FaldStarfield`, `…FaldStarEven`, `…FaldStarStrength`, `…FaldStarTargetSigma`,
   `…FaldStarEvenReach`, `…FaldStarKeepNits`, the other `…FaldStar*` parameters INI / pipe only
   (`runtime.fald_starfield`).
+  - *What counts as a star* (rules: `shared/fald_shader.h`, above `g_faldStarStatSource`). A zone's lit area is measured
+    above its own background, the larger of its darkest pixel and 0.75 × (geometric mean − 4 × `ctxEps`, where `ctxEps` is
+    the panel file's floor, 0.05 nits by default), so one dead pixel does
+    not turn a lit sky into the star's area. From the zone's brightest pixel a probe follows the half-peak run along both
+    axes, up to 2 × span px each way and across zone borders: a run of span to 2 × span px is a line (a window border, an
+    underline) and fades out of the rule, and a highlight cut by a zone border gets its true size. The zone gate is
+    continuous (`saturate(10 × sparse)`), so a highlight growing past the limits fades out instead of switching off.
+    Because the probe leaves the zone, a partial run re-reads the zones within 2 × span px of every changed rect.
+  - *STAR TUNING (AUTO | CUSTOM)* — INI `<HDR_|SDR_>FaldStarAuto` (1 = AUTO, 0 = CUSTOM). AUTO derives the five
+    panel-dependent numbers (`AreaLo`, `AreaHi`, `Reach`, `EvenReach`, `KeepNits`) from the mode's panel file
+    (`shared/fald_starfield.h` `FaldStarfieldResolve`: zone size, zone count, spread kernel, leakage, white); the
+    PA32UCXR's files give the fixed numbers of earlier builds (40 / 160 px², 2, 8, 100 nits), as does AUTO without a
+    usable file. The host resolves; the hook receives the numbers in effect. The stored numbers are never overwritten by
+    AUTO. An INI without the key is AUTO when all five are the old defaults, else CUSTOM. The first switch to CUSTOM
+    starts from the AUTO numbers when the stored five are still the old defaults; setting REACH or KEEP means CUSTOM.
+    `span` = `floor(sqrt(AreaHi))`, 4–31 px, follows AreaHi in both (constant-buffer word 87, `starSpan`).
+  - *Pipe.* `runtime.fald_starfield` takes `auto` (boolean) and returns it. `auto: true` together with `keep_nits`,
+    `even_reach`, `area_lo`, `area_hi` or `reach` is an error; one of those without `auto` switches to CUSTOM;
+    `auto: false` alone is the interface's switch to CUSTOM. `state.get → layers[…]`: `fald_star_*` are the stored
+    numbers, `fald_star_auto` the switch, and `fald_star_effective` the numbers in effect (`keep_nits`, `even_reach`,
+    `area_lo`, `area_hi`, `reach`, `span`) with `source` = `auto`, `custom` or `fallback` (AUTO without a usable panel file).
 - INI per monitor and mode: `HDR_FaldEnabled`, `HDR_FaldParamsPath`, `SDR_FaldEnabled`, `SDR_FaldParamsPath`
   (+ `…FaldPerChannelPedestal`). Pipe, per `monitor:mode`: `layers.set {fald}`, `runtime.set_fald_params`,
   `runtime.fald_debug`, `runtime.fald_dump` (writes the model fields, the input and the output frame for a
@@ -634,7 +655,7 @@ and for the same input frame the hook's output must equal the overlay's (the fie
   bytes is not re-delivered, a file being written is retried, a refused one is re-read only when it changes and
   reported once if it stays. Two dwm.exe processes (a second session) read the same sections and share one
   verdict word per section (status reporting only). The live switches (enable, view, per-channel pedestal,
-  starfield) travel in `DwmHookSharedConfig::faldFlags`, and the starfield and LED-lag parameters in its
+  starfield) travel in `DwmHookSharedConfig::faldFlags`, and the starfield (AUTO already resolved by the host) and LED-lag parameters in its
   tuning tail (`DwmHookFaldTuning`), over the seqlock, so changing them does not re-inject either — a re-injection
   re-rolls twin-panel routing.
 - **Dirty rects say what changed, never how far the correction reaches.** One zone's content changes the correction

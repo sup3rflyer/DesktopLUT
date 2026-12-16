@@ -88,14 +88,16 @@ def test_warp_starfield_dumps_are_the_twin():
     assert np.array_equal(frame, frame_half()[..., :3]), "not this test's frame: write the inputs with this file's __main__"
     emu = Emu(read_panel_file(root / "panel.bin"), width=w, height=h, subtexel_bits=8, sampler="warp")   # WARP's bilinear weights
     tw = emu.run(frame.astype(np.float64), fp16_out=True, star=_starfield_params(t))
-    # the device's zone fields (fald_frame = the SOURCE; every later pass read Balance of it) against the twin's — the flags
-    # and the brightest pixel exactly, the fields the pixels read to float32 sum order / the curve LUT's sub-texel weights
-    # (near and w carry a drive)
+    # the device's zone fields (fald_frame = the SOURCE; every later pass read Balance of it) against the twin's — which zones
+    # have a gate, the flank flags and the brightest pixel exactly, the gate and the fields the pixels read to float32 sum order
+    # / the curve LUT's sub-texel weights (near and w carry a drive)
     z4 = lambda n: np.fromfile(d / f"fald_star_{n}.f32", dtype=np.float32).reshape(rows, cols, 4)   # noqa: E731
     stat, sw, plan, plan2, sbg = z4("stat"), z4("w"), z4("plan"), z4("plan2"), z4("bg")
     st, pl = tw["star"]["stat"], tw["star"]["plan"]
-    spk = stat[..., 1] > 0.5
-    assert np.array_equal(spk, st["spk"]) and np.array_equal(sw[..., 3] > 0.5, spk) and np.array_equal(plan2[..., 2] > 0.5, spk)
+    spk = stat[..., 1] > 0.0
+    assert np.array_equal(spk, st["spk"]) and np.allclose(stat[..., 1], st["gate"], rtol=0, atol=1e-4)
+    assert np.array_equal(sw[..., 3], stat[..., 1]) and np.array_equal(plan2[..., 2], stat[..., 1])     # S1 passes it on as is
+    assert np.allclose(sbg[..., 3], st["area"], rtol=1e-4, atol=1e-3)
     assert np.array_equal(sw[..., 2] > 0.5, pl["flank"]) and np.array_equal(sbg[..., 1], st["arg"])
     assert np.allclose(stat[..., 0], st["peak"], rtol=1e-6, atol=0)
     assert np.allclose(plan[..., 0], pl["w_field"], rtol=0, atol=1e-6) and np.allclose(plan2[..., 3], pl["w"], rtol=0, atol=1e-6)

@@ -98,6 +98,16 @@ extern std::atomic<bool> g_frameBufferEnabled; // Enable auto frame buffer (enga
 extern std::atomic<bool> g_framePacerLogEnabled; // Log frame pacer stats to CSV
 extern std::atomic<int> g_frameBufferIdleMs;   // Idle timeout before buffer engages (ms, 0 = always active)
 extern std::atomic<bool> g_dwmHookMode;        // Use DWM hook injection instead of overlay for LUT
+extern std::atomic<bool> g_dwmHookSelectiveIFlip; // Opt-in: per-monitor / per-window Independent Flip + G-SYNC VRR via vtable swap
+extern std::atomic<bool> g_dwmHookSelectiveMpo;   // Experimental opt-in: per-monitor MPO via IPA-safe OverlaysEnabled thunk
+extern std::atomic<bool> g_dwmHookSdrGamma22;     // Opt-in (CP4): per-surface SDR 2.2 gamma in HDR (BoostSDRLuminance hook)
+extern std::atomic<bool> g_sdrGammaHotkeyPaused;  // Runtime-only: user paused per-surface SDR 2.2 via hotkey / UI toggle
+extern std::atomic<bool> g_dwmHookAcmWideResidual; // Opt-in (CP4): preserve out-of-sRGB wide-gamut residual in ACM SDR 3D LUT path
+extern std::atomic<bool> g_dwmHookBt2390ChromaScale; // Opt-in (CP4): ITU-R BT.2390 Annex 5 chroma scaling on compressed highlights
+extern std::atomic<bool> g_hwLutSinkEnabled;      // Opt-in (CP5): experimental vendor hardware 3D LUT sinks (ADLX/IGCL)
+extern std::atomic<float> g_dwmHookDebandStrength; // Opt-in (CP5): dirty-rect-safe FP16 deband strength (0=off .. 1)
+extern std::atomic<float> g_dwmHookWarmthKelvin;   // Opt-in (CP5): CAT16 circadian warmth target CCT (6500=off, 1900..10000K)
+extern std::atomic<int> g_dwmHookAnalysisMode;     // Opt-in (CP5): in-DWM analysis mode (0=off, 1=heatmap, 2=gamut, 3=zebra)
 extern std::atomic<bool> g_calibrationControlEnabled;  // Arm the opt-in DLC calibration IPC server (default off)
 // App teardown began (WM_DESTROY / WM_ENDSESSION). The teardown pumps messages while it joins threads and
 // ejects the hook: from here on timers, display/power/session events and StartProcessing are ignored, so

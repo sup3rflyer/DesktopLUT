@@ -68,8 +68,9 @@ extern const GUID GUID_CONSOLE_DISPLAY_STATE_LOCAL;
 typedef DWORD (WINAPI *PFN_DCompositionWaitForCompositorClock)(UINT, const HANDLE*, DWORD);
 extern PFN_DCompositionWaitForCompositorClock g_pfnWaitForCompositorClock;
 
-// DComposition frame statistics API (Win11+ SDK 10.0.22000+, forward-declared for older SDKs)
-#if !__has_include(<dcomptypes.h>)
+// DComposition frame statistics API (Win11+ SDK 10.0.22000+, forward-declared for older SDKs such as 10.0.19041.0
+// whose <dcomptypes.h> exists but predates COMPOSITION_STATS_MAX_TARGETS / COMPOSITION_TARGET_STATS).
+#ifndef COMPOSITION_STATS_MAX_TARGETS
 typedef enum {
     COMPOSITION_FRAME_ID_CREATED = 0,
     COMPOSITION_FRAME_ID_CONFIRMED = 1,
@@ -88,9 +89,27 @@ typedef struct {
     UINT vidPnTargetId;
     UINT uniqueId;
 } COMPOSITION_TARGET_ID;
+typedef struct {
+    UINT presentCount;
+    UINT refreshCount;
+    UINT virtualRefreshCount;
+    UINT64 time;
+} COMPOSITION_STATS;
+typedef struct {
+    UINT outstandingPresents;
+    UINT64 presentTime;
+    UINT64 vblankDuration;
+    COMPOSITION_STATS presentedStats;
+    COMPOSITION_STATS completedStats;
+} COMPOSITION_TARGET_STATS;
 #endif
+static_assert(sizeof(COMPOSITION_TARGET_ID) == 28, "COMPOSITION_TARGET_ID ABI mismatch");
+static_assert(sizeof(COMPOSITION_STATS) == 24, "COMPOSITION_STATS ABI mismatch");
+static_assert(sizeof(COMPOSITION_TARGET_STATS) == 72, "COMPOSITION_TARGET_STATS ABI mismatch");
 
 typedef HRESULT (WINAPI *PFN_DCompositionGetFrameId)(COMPOSITION_FRAME_ID_TYPE, COMPOSITION_FRAME_ID*);
 typedef HRESULT (WINAPI *PFN_DCompositionGetStatistics)(COMPOSITION_FRAME_ID, COMPOSITION_FRAME_STATS*, UINT, COMPOSITION_TARGET_ID*, UINT*);
+typedef HRESULT (WINAPI *PFN_DCompositionGetTargetStatistics)(COMPOSITION_FRAME_ID, const COMPOSITION_TARGET_ID*, COMPOSITION_TARGET_STATS*);
 extern PFN_DCompositionGetFrameId g_pfnDCompGetFrameId;
 extern PFN_DCompositionGetStatistics g_pfnDCompGetStatistics;
+extern PFN_DCompositionGetTargetStatistics g_pfnDCompGetTargetStatistics;

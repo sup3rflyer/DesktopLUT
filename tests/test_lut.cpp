@@ -396,3 +396,61 @@ TEST_CASE("LUT: eeColor .txt normalization") {
     CHECK(data[3] == doctest::Approx(1.0f));
     CHECK(data[7] == doctest::Approx(1.0f));
 }
+
+TEST_CASE("LUT: BakeShaperInto3DLut per-channel 1D shaper domain does not leak Red domain into Green or Blue") {
+    // Regression: LoadShaper3DLut populates scalar inputRange1D from channel 0 (Red) alongside per-channel
+    // inputMin1D / inputMax1D. When Red has non-default domain [0.1, 0.9] and Green / Blue keep default [0.0, 1.0]
+    // with identity curves on all 3 channels, Green and Blue MUST remain identity [0.0, 1.0] and MUST NOT be
+    // remapped or clamped to Red's [0.1, 0.9] domain.
+    TempFile tmp(L"_test_shaper_domain_rgb.cube");
+    {
+        std::ofstream f(tmp.path, std::ios::binary | std::ios::trunc);
+        REQUIRE(f.is_open());
+        f << "DOMAIN_MIN 0.1 0.0 0.0\n"
+          << "DOMAIN_MAX 0.9 1.0 1.0\n"
+          << "LUT_1D_SIZE 2\n"
+          << "LUT_3D_SIZE 2\n"
+          << "0.0 0.0 0.0\n"
+          << "1.0 1.0 1.0\n";
+        for (int b = 0; b < 2; b++)
+            for (int g = 0; g < 2; g++)
+                for (int r = 0; r < 2; r++)
+                    f << (float)r << " " << (float)g << " " << (float)b << "\n";
+    }
+
+    Shaper3DLut sh;
+    REQUIRE(LoadShaper3DLut(tmp.path, sh));
+    CHECK(sh.inputMin1D[0] == doctest::Approx(0.1f));
+    CHECK(sh.inputMax1D[0] == doctest::Approx(0.9f));
+    CHECK(sh.inputMin1D[1] == doctest::Approx(0.0f));
+    CHECK(sh.inputMax1D[1] == doctest::Approx(1.0f));
+    CHECK(sh.inputMin1D[2] == doctest::Approx(0.0f));
+    CHECK(sh.inputMax1D[2] == doctest::Approx(1.0f));
+
+    constexpr int N = 5; // grid points: 0.0, 0.25, 0.5, 0.75, 1.0
+    std::vector<float> baked;
+    REQUIRE(BakeShaperInto3DLut(sh, baked, N));
+    REQUIRE(baked.size() == (size_t)N * N * N * 4u);
+
+    auto remapRed = [](float x) -> float {
+        const float t = (x - 0.1f) / 0.8f;
+        return t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+    };
+
+    // At x = 0.25: Red remaps to (0.25 - 0.1) / 0.8 = 0.1875, whereas Green and Blue stay at 0.25!
+    // At x = 0.75: Red remaps to (0.75 - 0.1) / 0.8 = 0.8125, whereas Green and Blue stay at 0.75!
+    for (int bi = 0; bi < N; bi++) {
+        const float inB = (float)bi / (float)(N - 1);
+        for (int gi = 0; gi < N; gi++) {
+            const float inG = (float)gi / (float)(N - 1);
+            for (int ri = 0; ri < N; ri++) {
+                const float inR = (float)ri / (float)(N - 1);
+                const size_t idx = (((size_t)bi * N + (size_t)gi) * N + (size_t)ri) * 4u;
+                CHECK(baked[idx + 0] == doctest::Approx(remapRed(inR)).epsilon(1e-5));
+                CHECK(baked[idx + 1] == doctest::Approx(inG).epsilon(1e-5));
+                CHECK(baked[idx + 2] == doctest::Approx(inB).epsilon(1e-5));
+                CHECK(baked[idx + 3] == 1.0f);
+            }
+        }
+    }
+}

@@ -7,8 +7,11 @@
 //   - on the WARP software device (a CPU rasterizer — no GPU):
 //       * integer lattices render BIT FOR BIT as before: the overlay's FaldRunPasses with the frozen pre-change HLSL
 //         (tests/fald_shader_legacy.h) and with the current HLSL, every field and the output frame compared — synthetic
-//         panel files (both transfers, one- and two-slice zones, a lattice origin, starfield, the zone debug views) and
-//         the owner's real PA32UCXR files when they are on this machine (FALD_TEST_PANEL_FILES or beside the checkout);
+//         panel files (both transfers, one- and two-slice zones, a lattice origin, the zone debug views) and the owner's
+//         real PA32UCXR files when they are on this machine (FALD_TEST_PANEL_FILES or beside the checkout). Starfield OFF:
+//         its v2 rules (2026-12: the background, the line probe, the gate) differ from the frozen ones on purpose;
+//       * starfield ON, the current HLSL against itself: an integer lattice written as an extent = the whole-pixel file, and
+//         the fused star graph = the separate sweeps, on integer and fractional lattices, every field and the output;
 //       * fractional lattices: the device's zone sweeps (statistic + starfield S0) and its per-pixel zone lookup (debug
 //         view 8) are the CPU reference's, pixel for pixel, on 48 x 24 and 36 x 32 at 2560 x 1440 and on odd lattices.
 #ifndef NOMINMAX
@@ -192,16 +195,15 @@ FaldShaderSources LegacySources() {
     // and the fused-vs-three-pass case there.
     // ... and the current statistic pass needs the current common source (the zone list, the run mode, the change flags);
     // the frozen passes below compile against it too (they use nothing it lost). What this case still holds bit for bit:
-    // the frozen gain / blur (the three passes, forced by g_faldGainFusedOverride below), panel clock, starfield
-    // S0 / S1 / S2 and pixel passes against today's — i.e. the 2026-10-22 rewrites of S2, the fused gain + blur and the
-    // compared LED-lag passes. The pre-fractional-pitch zone math was held to the fractional one when that landed (429cffa).
+    // the frozen gain / blur (the three passes, forced by g_faldGainFusedOverride below), panel clock and pixel passes
+    // against today's — i.e. the 2026-10-22 fused gain + blur and the compared LED-lag passes. The pre-fractional-pitch zone
+    // math was held to the fractional one when that landed (429cffa).
     s.common = g_faldCommonSource; s.stat = g_faldStatSource; s.conv = g_faldConvSource; s.gain = L::g_faldGainSource;
     s.blur = L::g_faldBlurSource; s.gainBlur = g_faldGainBlurSource; s.panelClock = L::g_faldPanelClockSource;
-    s.starStat = L::g_faldStarStatSource; s.starWeight = L::g_faldStarWeightSource;
-    // The starfield's lift was retired 2026-10-26: CB word 53 is now starRetired53, always 0. The frozen plan pass still
-    // computes its lift from that word, so at 0 it holds today's lift-free S2 + Balance to the pre-retirement maths.
-    static const std::string legacyPlan = std::string("#define starLift starRetired53\n") + L::g_faldStarPlanSource;
-    s.starPlan = legacyPlan.c_str(); s.zoneCombineDefine = L::g_faldZoneCombineDefine; s.pixel = L::g_faldPixelSource;
+    // The star passes are today's and never run here: the v2 rules (2026-12) are another result by design, and the frozen S1
+    // needs a constant the common source no longer has (its flank distance, now the CB's starSpan).
+    s.starStat = g_faldStarStatSource; s.starWeight = g_faldStarWeightSource; s.starPlan = g_faldStarPlanSource;
+    s.zoneCombineDefine = L::g_faldZoneCombineDefine; s.pixel = L::g_faldPixelSource;
     s.decide = g_faldDecideSource;   // (the decide pass, 2026-10-22: the frozen set has none)
     return s;
 }
@@ -248,7 +250,23 @@ struct LayerRun {
         for (const auto& f : fields) if (f.first == name) return &f.second;
         return nullptr;
     }
+    // the zones the starfield calls star zones (S0's gate G at 0.5 or more)
+    size_t StarZones() const {
+        const std::vector<uint8_t>* st = Field("star_stat");
+        size_t n = 0;
+        if (st) for (size_t z = 0; z < st->size() / 16; z++) n += ((const float*)st->data())[4 * z + 1] >= 0.5f ? 1 : 0;
+        return n;
+    }
 };
+// the names of what differs between two runs ("" = the same bytes everywhere)
+std::string LayerDiff(const LayerRun& a, const LayerRun& b) {
+    std::string d;
+    if (a.fields.size() != b.fields.size()) return "the field lists";
+    for (size_t i = 0; i < a.fields.size(); i++)
+        if (a.fields[i] != b.fields[i]) d += a.fields[i].first + " ";
+    if (a.out != b.out) d += "OUTPUT";
+    return d;
+}
 
 bool RunLayer(Warp& w, const std::wstring& panel, bool hdr, int width, int height, const std::vector<uint16_t>& frame,
               unsigned int debugMode, bool star, LayerRun& lr) {
@@ -258,6 +276,7 @@ bool RunLayer(Warp& w, const std::wstring& panel, bool hdr, int width, int heigh
     ctx.swapchainFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
     FaldSettings& fs = hdr ? ctx.hdrColorCorrection.fald : ctx.sdrColorCorrection.fald;
     fs.enabled = true; fs.paramsPath = panel; fs.debugMode = debugMode; fs.star.enabled = star;
+    fs.star.autoTune = false;         // CUSTOM, the v1 numbers: what the starfield's expectations below are worked out for
     fs.coreMode = FALD_CORE_MODE_C;   // the always-on core off: this case holds the layer to its C reference
     if (!FaldEnsureResources(&ctx, fs)) {
         lr.error = ctx.fald ? ctx.fald->lastError : std::string("no resources");
@@ -498,32 +517,38 @@ TEST_CASE("FALD fractional pitch: the zone mapping partitions the lattice by pix
 // ---------------------------------------------------------------------------------------------------------------------
 // WARP: integer lattices bit for bit as before
 // ---------------------------------------------------------------------------------------------------------------------
-TEST_CASE("FALD fractional pitch: integer lattices render bit for bit as before (pre-change HLSL on WARP)") {
-    Warp w;
-    REQUIRE(w.ok);
-    struct Case {
-        std::wstring panel; bool hdr; int width, height; const std::vector<uint16_t>* frame; unsigned int debug; bool star;
-        std::string name;
-    };
-    std::vector<std::unique_ptr<PitchTempFile>> temps;
-    std::vector<std::unique_ptr<std::vector<uint16_t>>> frames;
-    std::vector<Case> cases;
-    struct Synth { PanelSpec s; int width, height; const char* name; };
-    std::vector<Synth> synth;
+namespace {
+struct PitchSynth { PanelSpec s; int width, height; const char* name; };
+std::vector<PitchSynth> IntegerLattices() {
+    std::vector<PitchSynth> synth;
     { PanelSpec s; s.cols = 12; s.rows = 8; s.cellW = 40; s.cellH = 45; synth.push_back({ s, 480, 360, "PQ 12x8 of 40x45" }); }
     { PanelSpec s; s.cols = 6; s.rows = 4; s.cellW = 80; s.cellH = 90; s.originX = 8; s.originY = 6;   // 7200-px zones: 2 slices
       synth.push_back({ s, 500, 380, "PQ 6x4 of 80x90 at (8,6), two sweep slices" }); }
     { PanelSpec s; s.cols = 10; s.rows = 6; s.cellW = 48; s.cellH = 40; s.gamma = true; synth.push_back({ s, 480, 240, "SDR 10x6 of 48x40" }); }
     { PanelSpec s; s.cols = 12; s.rows = 8; s.cellW = 40; s.cellH = 45; s.boost = false; synth.push_back({ s, 480, 360, "PQ 12x8 no boost" }); }
-    const std::pair<unsigned int, bool> configs[] = { { 0, false }, { 0, true }, { 1, false }, { 2, false }, { 3, false },
-                                                      { 5, false }, { 7, false }, { 8, false }, { 9, true } };
+    return synth;
+}
+}  // namespace
+
+// (the starfield off in every case: its rules changed on purpose, see the head of the file; on = the case after this one)
+TEST_CASE("FALD fractional pitch: integer lattices render bit for bit as before (pre-change HLSL on WARP)") {
+    Warp w;
+    REQUIRE(w.ok);
+    struct Case {
+        std::wstring panel; bool hdr; int width, height; const std::vector<uint16_t>* frame; unsigned int debug;
+        std::string name;
+    };
+    std::vector<std::unique_ptr<PitchTempFile>> temps;
+    std::vector<std::unique_ptr<std::vector<uint16_t>>> frames;
+    std::vector<Case> cases;
+    const std::vector<PitchSynth> synth = IntegerLattices();
     for (size_t i = 0; i < synth.size(); i++) {
         temps.push_back(std::make_unique<PitchTempFile>(L"test_fald_pitch_bitid_" + std::to_wstring(i) + L".bin"));
         WritePanel(temps.back()->path, MakePanel(synth[i].s));
         frames.push_back(std::make_unique<std::vector<uint16_t>>(SyntheticFrame(synth[i].width, synth[i].height, synth[i].s.gamma)));
-        for (const auto& c : configs)
-            cases.push_back({ temps.back()->path, !synth[i].s.gamma, synth[i].width, synth[i].height, frames.back().get(), c.first,
-                              c.second, std::string(synth[i].name) + " debug " + std::to_string(c.first) + (c.second ? " star" : "") });
+        for (unsigned int debug : { 0u, 1u, 2u, 3u, 5u, 7u, 8u })
+            cases.push_back({ temps.back()->path, !synth[i].s.gamma, synth[i].width, synth[i].height, frames.back().get(), debug,
+                              std::string(synth[i].name) + " debug " + std::to_string(debug) });
     }
     const std::vector<std::wstring> owner = OwnerPanelFiles();
     for (const std::wstring& path : owner) {
@@ -532,9 +557,7 @@ TEST_CASE("FALD fractional pitch: integer lattices render bit for bit as before 
         frames.push_back(std::make_unique<std::vector<uint16_t>>(SyntheticFrame((int)p.latW, (int)p.latH, p.transfer == FALD_TRANSFER_GAMMA)));
         char nameBuf[MAX_PATH * 2] = {};
         WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, nameBuf, (int)sizeof(nameBuf), nullptr, nullptr);
-        for (bool star : { false, true })
-            cases.push_back({ path, p.transfer != FALD_TRANSFER_GAMMA, (int)p.latW, (int)p.latH, frames.back().get(), 0u, star,
-                              std::string(nameBuf) + (star ? " star" : "") });
+        cases.push_back({ path, p.transfer != FALD_TRANSFER_GAMMA, (int)p.latW, (int)p.latH, frames.back().get(), 0u, nameBuf });
     }
     MESSAGE("bit-identity cases: " << cases.size() << " (" << owner.size() << " owner panel file(s) found)");
 
@@ -546,7 +569,7 @@ TEST_CASE("FALD fractional pitch: integer lattices render bit for bit as before 
         const Case& c = cases[i];
         CAPTURE(c.name);
         LayerRun lr;
-        REQUIRE_MESSAGE(RunLayer(w, c.panel, c.hdr, c.width, c.height, *c.frame, c.debug, c.star, lr), lr.error);
+        REQUIRE_MESSAGE(RunLayer(w, c.panel, c.hdr, c.width, c.height, *c.frame, c.debug, false, lr), lr.error);
         for (const auto& f : lr.fields) ref[i].push_back({ f.first, { f.second.size(), Fnv(f.second) } });
         ref[i].push_back({ "OUTPUT", { lr.out.size(), Fnv(lr.out) } });
     }
@@ -559,7 +582,7 @@ TEST_CASE("FALD fractional pitch: integer lattices render bit for bit as before 
         const Case& c = cases[i];
         CAPTURE(c.name);
         LayerRun lr;
-        REQUIRE_MESSAGE(RunLayer(w, c.panel, c.hdr, c.width, c.height, *c.frame, c.debug, c.star, lr), lr.error);
+        REQUIRE_MESSAGE(RunLayer(w, c.panel, c.hdr, c.width, c.height, *c.frame, c.debug, false, lr), lr.error);
         std::vector<std::pair<std::string, std::pair<size_t, uint64_t>>> now;
         for (const auto& f : lr.fields) now.push_back({ f.first, { f.second.size(), Fnv(f.second) } });
         now.push_back({ "OUTPUT", { lr.out.size(), Fnv(lr.out) } });
@@ -570,19 +593,11 @@ TEST_CASE("FALD fractional pitch: integer lattices render bit for bit as before 
             CHECK(now[k].second.second == ref[i][k].second.second);
             if (now[k].second != ref[i][k].second) mismatches++;
         }
-        // the comparison is not vacuous: the layer changed the frame (view 0), the starfield found star-like zones
+        // the comparison is not vacuous: the layer changed the frame (view 0)
         if (c.debug == 0) {
             const std::vector<uint8_t> in((const uint8_t*)c.frame->data(), (const uint8_t*)c.frame->data() + c.frame->size() * 2);
             CHECK(lr.out.size() == in.size());
             CHECK(lr.out != in);
-        }
-        if (c.star) {
-            const std::vector<uint8_t>* st = lr.Field("star_stat");
-            REQUIRE((st && !st->empty()));
-            const float* v = (const float*)st->data();
-            size_t speck = 0;
-            for (size_t z = 0; z < st->size() / 16; z++) speck += v[4 * z + 1] > 0.5f ? 1 : 0;
-            CHECK(speck > 0);
         }
     }
     CHECK(mismatches == 0);
@@ -590,8 +605,40 @@ TEST_CASE("FALD fractional pitch: integer lattices render bit for bit as before 
     {
         LayerRun a;
         REQUIRE(RunLayer(w, cases[0].panel, cases[0].hdr, cases[0].width, cases[0].height, *cases[0].frame, cases[0].debug,
-                         cases[0].star, a));
+                         false, a));
         CHECK(Fnv(a.out) == ref[0].back().second.second);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// WARP: the starfield on, the current HLSL on both sides
+// ---------------------------------------------------------------------------------------------------------------------
+TEST_CASE("FALD fractional pitch: starfield on, an integer lattice renders the same written as cells or as an extent, fused or not (WARP)") {
+    Warp w;
+    REQUIRE(w.ok);
+    REQUIRE(InitFaldShaders());
+    struct FuseRestore { int v = g_faldStarFuseOverride; ~FuseRestore() { g_faldStarFuseOverride = v; } } restore;
+    for (const PitchSynth& y : IntegerLattices()) {
+        PanelSpec ext = y.s;
+        ext.cellW = 0; ext.cellH = 0; ext.extentW = y.s.cols * y.s.cellW; ext.extentH = y.s.rows * y.s.cellH;
+        PitchTempFile cells(L"test_fald_pitch_star_cells.bin"), extent(L"test_fald_pitch_star_extent.bin");
+        WritePanel(cells.path, MakePanel(y.s));
+        WritePanel(extent.path, MakePanel(ext));
+        const std::vector<uint16_t> f = SyntheticFrame(y.width, y.height, y.s.gamma);
+        for (unsigned int debug : { 0u, 9u }) {                    // the picture, and the view that draws the star zones
+            CAPTURE(y.name); CAPTURE(debug);
+            LayerRun a, b, sep;
+            g_faldStarFuseOverride = -1;
+            REQUIRE_MESSAGE(RunLayer(w, cells.path, !y.s.gamma, y.width, y.height, f, debug, true, a), a.error);
+            REQUIRE_MESSAGE(RunLayer(w, extent.path, !y.s.gamma, y.width, y.height, f, debug, true, b), b.error);
+            g_faldStarFuseOverride = 0;
+            REQUIRE_MESSAGE(RunLayer(w, cells.path, !y.s.gamma, y.width, y.height, f, debug, true, sep), sep.error);
+            CHECK_MESSAGE(LayerDiff(a, b).empty(), "cells vs extent: " << LayerDiff(a, b));
+            CHECK_MESSAGE(LayerDiff(a, sep).empty(), "fused vs separate sweeps: " << LayerDiff(a, sep));
+            CHECK(a.StarZones() > 0);                              // (13 to 34 of them by the DLC twin)
+            REQUIRE(a.out.size() == f.size() * 2);
+            CHECK(std::memcmp(a.out.data(), f.data(), a.out.size()) != 0);
+        }
     }
 }
 
@@ -628,19 +675,23 @@ TEST_CASE("FALD fractional pitch: on WARP the zone sweeps and the per-pixel zone
         auto edgeX = [&](uint32_t c) { return FaldZoneEdge(c, p.cols, p.latW); };
         auto edgeY = [&](uint32_t r) { return FaldZoneEdge(r, p.rows, p.latH); };
 
-        // (1) the zone sweeps: per zone a uniform base (neighbours always differ: 1 + (cx + 2 cy) mod 5 nits) + ONE bright
-        // pixel at a zone-local position; the starfield's S0 reports per zone the peak, the darkest pixel, the lit sum and
-        // the brightest pixel's index ly * zw + lx — a pixel swept into the wrong zone moves at least one of them
+        // per zone a uniform base (neighbours always differ: 1 + (cx + 2 cy) mod 5 nits)
+        std::vector<uint16_t> bases((size_t)W * H * 4, 0);
+        for (int i = 0; i < W * H; i++) bases[(size_t)i * 4 + 3] = Half(1.0f);
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                uint32_t cx, cy;
+                if (!zoneOf(x, y, cx, cy)) continue;
+                const float g = (1.0f + (float)((cx + 2 * cy) % 5)) / 80.0f;
+                PutPixel(bases, W, x, y, g, g, g);
+            }
+
+        // (1) the zone sweeps: the bases + ONE bright pixel per zone at a zone-local position; the starfield's S0 reports per
+        // zone the peak, the background (max of the darkest pixel and 0.75 x the geometric mean: the darkest here, the one
+        // bright pixel lifts the mean by 0.5 % at most), the lit sum, the brightest pixel's index ly * zw + lx and the area
+        // above the background — a pixel swept into the wrong zone moves at least one of them — and calls each a star zone
         {
-            std::vector<uint16_t> f((size_t)W * H * 4, 0);
-            for (int i = 0; i < W * H; i++) f[(size_t)i * 4 + 3] = Half(1.0f);
-            for (int y = 0; y < H; y++)
-                for (int x = 0; x < W; x++) {
-                    uint32_t cx, cy;
-                    if (!zoneOf(x, y, cx, cy)) continue;
-                    const float g = (1.0f + (float)((cx + 2 * cy) % 5)) / 80.0f;
-                    PutPixel(f, W, x, y, g, g, g);
-                }
+            std::vector<uint16_t> f = bases;
             for (uint32_t cy = 0; cy < p.rows; cy++)
                 for (uint32_t cx = 0; cx < p.cols; cx++) {
                     const uint32_t zw = edgeX(cx + 1) - edgeX(cx), zh = edgeY(cy + 1) - edgeY(cy);
@@ -658,7 +709,7 @@ TEST_CASE("FALD fractional pitch: on WARP the zone sweeps and the per-pixel zone
             const float* sv = (const float*)st->data();
             const float* bv = (const float*)bg->data();
             const float* av = (const float*)a0->data();
-            size_t badPeak = 0, badMin = 0, badSum = 0, badArg = 0, badActive = 0;
+            size_t badPeak = 0, badMin = 0, badSum = 0, badArg = 0, badActive = 0, badArea = 0;
             for (uint32_t cy = 0; cy < p.rows; cy++)
                 for (uint32_t cx = 0; cx < p.cols; cx++) {
                     const uint32_t x0 = p.originX + edgeX(cx), y0 = p.originY + edgeY(cy);
@@ -677,9 +728,22 @@ TEST_CASE("FALD fractional pitch: on WARP the zone sweeps and the per-pixel zone
                     if (std::fabs(std::exp((double)bv[4 * z]) - mn) > 1e-5 * mn) badMin++;
                     if (std::fabs(bv[4 * z + 2] - total) > 2e-5 * total) badSum++;
                     if ((uint32_t)(bv[4 * z + 1] + 0.5f) != arg) badArg++;
+                    if (std::fabs(bv[4 * z + 3] - 1.0f) > 1e-3f) badArea++;            // one pixel: 1 px^2
                     if (!(av[z] > 0.5f)) badActive++;
                 }
             CHECK(badPeak == 0); CHECK(badMin == 0); CHECK(badSum == 0); CHECK(badArg == 0); CHECK(badActive == 0);
+            CHECK(badArea == 0);
+            CHECK(lr.StarZones() == (size_t)p.cols * p.rows);
+        }
+
+        // (1b) S0's probe across the rounded borders: a 1-px 300-nit line over the whole lattice lights 53 to 72 px^2 of each
+        // zone it crosses — the area of a star — and runs on into the next zone, so it is a line: no star zone anywhere
+        {
+            std::vector<uint16_t> f = bases;
+            for (uint32_t x = 0; x < p.latW; x++) PutPixel(f, W, (int)(p.originX + x), (int)(p.originY + p.latH / 3), 3.75f, 3.75f, 3.75f);
+            LayerRun lr;
+            REQUIRE_MESSAGE(RunLayer(w, tf.path, true, W, H, f, 0, true, lr), lr.error);
+            CHECK(lr.StarZones() == 0);
         }
 
         // (2) the per-pixel zone lookup (debug view 8 = each pixel shows ITS zone's non-black flag) and the zone flags of
@@ -726,11 +790,19 @@ TEST_CASE("FALD fractional pitch: on WARP the zone sweeps and the per-pixel zone
             CHECK(badPx == 0);
         }
 
-        // (3) the correcting path on this lattice: finite output, the layer did something
+        // (3) the correcting path on this lattice: finite output, the layer did something, and the fused star graph gives the
+        // separate sweeps' fields and picture
         {
             std::vector<uint16_t> f = SyntheticFrame(W, H, false);
-            LayerRun lr;
+            LayerRun lr, sep;
             REQUIRE_MESSAGE(RunLayer(w, tf.path, true, W, H, f, 0, true, lr), lr.error);
+            CHECK(lr.StarZones() > 0);
+            const int fuseBefore = g_faldStarFuseOverride;
+            g_faldStarFuseOverride = 0;
+            const bool sepOk = RunLayer(w, tf.path, true, W, H, f, 0, true, sep);
+            g_faldStarFuseOverride = fuseBefore;
+            REQUIRE_MESSAGE(sepOk, sep.error);
+            CHECK_MESSAGE(LayerDiff(lr, sep).empty(), "fused vs separate sweeps: " << LayerDiff(lr, sep));
             REQUIRE(lr.out.size() == f.size() * 2);
             const uint16_t* o = (const uint16_t*)lr.out.data();
             size_t nonFinite = 0, changed = 0;

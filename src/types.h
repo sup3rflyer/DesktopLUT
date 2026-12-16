@@ -105,6 +105,8 @@ enum MhcReloadReason : unsigned { kMhcReloadPending = 0, kMhcReloadOverlayLoss =
 // re-add fallback (ReapplyAllMhcProfiles; worker -> GUI thread). wParam: MhcKickReason.
 #define WM_MHC_KICK_FALLBACK     (WM_USER + 123)
 enum MhcKickReason : unsigned { kMhcKickBlind = 0, kMhcKickRegistry = 1, kMhcKickBurst = 2 };
+// A background DWM hook watchdog re-injection finished (worker -> GUI thread). lParam = heap DwmWatchdogReinjectResult*.
+#define WM_DWM_WATCHDOG_REINJECT_DONE (WM_USER + 124)
 // Registered message a second launch posts to the running instance's hub window: show the active interface.
 #define DESKTOPLUT_SHOW_UI_MESSAGE L"DesktopLUT.ShowUI"
 #define ID_TRAY_SHOW        2001
@@ -427,6 +429,8 @@ inline int TonemapCurveToDropdownIndex(TonemapCurve curve) {
 // panel property: it never goes into the panel file. Clamped by FaldStarfieldClamp (fald.h).
 struct FaldStarfieldSettings {
     bool enabled = false;
+    bool autoTune = true;         // AUTO: resolve areaLo/areaHi/reach/evenReach/keepNits from the active panel file
+                                  // (shared/fald_starfield.h FaldStarfieldResolve); false = CUSTOM (stored values below)
     float even = 0.8f;            // 0..1: how far a star-like peak above the local target is pulled onto it (log domain;
                                   // < 1 compresses the outliers and keeps their order)
     float targetGain = 1.0f;      // 0.05..2: the target relative to exp(mean + targetSigma std) of the local ln peaks
@@ -525,6 +529,7 @@ struct MonitorContext {
     bool isHDRCapable = false;
     bool isFP16SDR = false;  // ACM: FP16 capture but SDR color space (input is linear scRGB at 80 nits)
     bool wasHDREnabled = false;  // Track previous HDR state for mode change detection
+    unsigned int linkBpc = 0;    // Active wire bits-per-color (8/10/12; 0 = unknown/default 10)
     float maxDisplayNits = 1000.0f;
     // Windows SDR white level (nits) while in HDR — desktop gamma's reference white in the shader path.
     // Written by the processing thread (duplication init) and the GUI thread (RefreshDesktopGammaSdrWhite).
@@ -562,6 +567,7 @@ struct MonitorContext {
     ID3D11Texture2D* peakStagingTexture2 = nullptr;  // Second staging for double-buffered readback
     int peakStagingReadIndex = 0;                     // Alternates 0/1 for deferred readback
     std::chrono::steady_clock::time_point lastPeakReadbackTime{};  // Throttles the CPU peak readback (analysis/log)
+    long long lastPeakDispatchQpc = 0;                // CP4: QPC of previous peak CS dispatch (Hz-independent EMA)
     float detectedPeakNits = 0.0f;                    // Last DETECTED/measured peak (observation, for analysis
                                                       //   overlay) — NOT a target/scaling input. docs/NAMING.md §1.
 
@@ -640,6 +646,10 @@ struct MonitorContext {
     float lastSdrWhiteNits = -1.0f;          // sdrWhiteNits last written to the constant buffer (render thread)
     bool lastTetrahedralInterp = false;      // Cached atomic value
     bool lastHdrDither = true;               // Cached atomic value (g_hdrDither)
+    unsigned int lastLinkBpc = 0;            // Cached linkBpc last written to the constant buffer
+    bool lastAcmWideResidual = false;        // Cached g_dwmHookAcmWideResidual
+    bool lastBt2390ChromaScale = false;      // Cached g_dwmHookBt2390ChromaScale
+    bool lastSdrGammaSpliced = false;        // Cached IsDwmSdrGammaSplicedForCurrentDwm()
     bool grayscaleICtCp = false;             // true = shader uses ICtCp offsets for HDR grayscale
     // The FALD layer's frame key (render.cpp -> FaldRunPasses frameKey): the desktop image's generation (a new image per
     // acquired frame with LastPresentTime != 0) and the hash of the last constant buffer the main pass was given
@@ -816,6 +826,8 @@ struct MHCSettings {
 
     // Desktop gamma (HDR only): sRGB->2.2 baked into 1D LUT
     bool desktopGammaEnabled = false;
+    // Runtime-only (never saved): per-monitor hotkey A/B pause in MHC/overlay mode (Win+Shift+G on focused display).
+    bool dgHotkeyOff = false;
     // Desktop gamma's reference white (HDR only): the Windows SDR white level (nits) the installed profile
     // and its cached permutations were baked with. Follows the live value read in HDR mode
     // (RefreshDesktopGammaSdrWhite); persisted so a profile baked under another level is re-baked on load.

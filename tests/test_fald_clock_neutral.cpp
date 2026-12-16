@@ -203,7 +203,7 @@ struct NtOverlay : NtHost {
         ctx.width = W; ctx.height = H; ctx.isHDREnabled = true; ctx.isFP16SDR = false;
         ctx.swapchainFormat = DXGI_FORMAT_R16G16B16A16_FLOAT; ctx.frameTimeExactMs = periodMs;
         FaldSettings& fs = ctx.hdrColorCorrection.fald;
-        fs.enabled = true; fs.paramsPath = panel; fs.star.enabled = true;
+        fs.enabled = true; fs.paramsPath = panel; fs.star.enabled = true; fs.star.autoTune = false;
         fs.star.even = 0.8f; fs.star.targetGain = 1.0f; fs.star.keepNits = 100.0f; fs.star.strength = 1.0f;
         fs.star.areaLo = 40.0f; fs.star.areaHi = 160.0f; fs.star.nbLo = 0.15f; fs.star.nbHi = 0.30f;
         fs.star.reach = 2u; fs.star.evenReach = 8u;

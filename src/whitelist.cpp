@@ -3,6 +3,7 @@
 
 #include "whitelist.h"
 #include "whitelist_logic.h"
+#include "dwm_inject.h"
 #include "globals.h"
 #include "osd.h"
 #include "mhc.h"
@@ -76,7 +77,13 @@ static WhitelistSignature ReadWhitelistSignature() {
     sig.gammaOverride = g_gammaWhitelistUserOverride.load();
     const bool userDg = g_userDesktopGammaMode.load();
     // (the HDR state is only asked for when the rest says the list is live: it takes the monitors lock)
-    sig.gammaArmed = GammaWhitelistArmed(gammaEmpty, userDg, true) && AnyMonitorHdrForWhitelist();
+    // Per-surface DWM hook SDR Gamma 2.2 leaves native HDR10 PQ surfaces untouched, so the global gamma whitelist
+    // does not arm while DWM applies the gamma (or the switch is handing over, or the user paused it): atomics only
+    // (Cp4SuppressesGammaWhitelist). With the switch on but nothing spliced (hook detached, a passive DLL, a
+    // rolled-back engage) the HDR MHC variant with desktop gamma is on screen and the list arms as without the switch.
+    // Cheapest first: the list and the mode, then the atomics, then the HDR state (the monitors lock).
+    sig.gammaArmed = GammaWhitelistArmed(gammaEmpty, userDg, true) && !Cp4SuppressesGammaWhitelist() &&
+                     AnyMonitorHdrForWhitelist();
     sig.vrrArmed = VrrWhitelistArmed(g_vrrWhitelistEnabled.load(), vrrEmpty);
     return sig;
 }
@@ -98,8 +105,9 @@ static bool CheckGammaWhitelist(ProcessRead& pr) {
     // Early exit conditions - only check when:
     // 1. Whitelist is populated
     // 2. User has gamma enabled (checkbox checked)
-    // 3. At least one monitor is in HDR mode
-    if (listEmpty || !g_userDesktopGammaMode.load()) {
+    // 3. Per-surface DWM hook SDR Gamma 2.2 is not superseding the global MHC whitelist
+    // 4. At least one monitor is in HDR mode
+    if (listEmpty || !g_userDesktopGammaMode.load() || Cp4SuppressesGammaWhitelist()) {
         if (g_gammaWhitelistActive.load()) {
             // Was active, now conditions changed (e.g. whitelist cleared while game running) - restore user preference
             g_gammaWhitelistActive.store(false);
@@ -264,7 +272,113 @@ static bool CheckGammaWhitelist(ProcessRead& pr) {
 // SECTION: VRR Whitelist Check
 // ============================================================================
 
-// Check if any VRR-whitelisted process is running and hide/show overlay accordingly
+namespace {
+std::mutex g_vrrTargetsMutex;
+bool g_vrrTargetsActive = false;
+bool g_vrrTargetsAll = false;
+std::vector<std::pair<int, int>> g_vrrTargetOrigins;
+std::vector<DWORD> g_vrrMatchedPids;
+bool g_vrrConfigPushPending = false;
+
+struct VrrWindowEnumCtx {
+    const std::vector<DWORD>* pids = nullptr;
+    std::vector<std::pair<int, int>> origins;
+};
+
+BOOL CALLBACK CollectPidMonitorOrigins(HWND hwnd, LPARAM lp) {
+    auto* ctx = reinterpret_cast<VrrWindowEnumCtx*>(lp);
+    DWORD wpid = 0;
+    GetWindowThreadProcessId(hwnd, &wpid);
+    if (!ctx->pids || std::find(ctx->pids->begin(), ctx->pids->end(), wpid) == ctx->pids->end()) return TRUE;
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+    RECT rc = {};
+    if (!GetWindowRect(hwnd, &rc) || (rc.right - rc.left) < 160 || (rc.bottom - rc.top) < 120)
+        return TRUE;
+    HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (!hm) return TRUE;
+    MONITORINFO mi = { sizeof(mi) };
+    if (GetMonitorInfoW(hm, &mi)) {
+        const std::pair<int, int> pt(mi.rcMonitor.left, mi.rcMonitor.top);
+        if (std::find(ctx->origins.begin(), ctx->origins.end(), pt) == ctx->origins.end())
+            ctx->origins.push_back(pt);
+    }
+    return TRUE;
+}
+
+// Re-sample visible windows for all matched VRR PIDs. "No visible window yet" maps to NO monitor targeted
+// (never "all monitors"), so a splashless launcher or early-startup game never strips calibration off every display.
+bool UpdateVrrPassthroughTargetsForPids(const std::vector<DWORD>& pids) {
+    VrrWindowEnumCtx ctx;
+    ctx.pids = &pids;
+    if (!pids.empty()) EnumWindows(CollectPidMonitorOrigins, reinterpret_cast<LPARAM>(&ctx));
+    std::sort(ctx.origins.begin(), ctx.origins.end());
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(g_vrrTargetsMutex);
+        const bool newActive = !pids.empty();
+        if (g_vrrTargetsActive != newActive || g_vrrTargetsAll || g_vrrTargetOrigins != ctx.origins) {
+            g_vrrTargetsActive = newActive;
+            g_vrrTargetsAll = false;
+            g_vrrTargetOrigins = std::move(ctx.origins);
+            changed = true;
+        }
+        g_vrrMatchedPids = pids;
+    }
+    return changed;
+}
+
+// Periodic re-sample while a VRR-whitelisted app is held (catches windows created after startup and monitor moves).
+bool RefreshHeldVrrPassthroughTargets() {
+    std::vector<DWORD> pids;
+    {
+        std::lock_guard<std::mutex> lk(g_vrrTargetsMutex);
+        if (!g_vrrTargetsActive || g_vrrMatchedPids.empty()) return false;
+        pids = g_vrrMatchedPids;
+    }
+    return UpdateVrrPassthroughTargetsForPids(pids);
+}
+
+bool ClearVrrPassthroughTargets() {
+    std::lock_guard<std::mutex> lk(g_vrrTargetsMutex);
+    const bool had = g_vrrTargetsActive || g_vrrTargetsAll || !g_vrrTargetOrigins.empty() || !g_vrrMatchedPids.empty();
+    g_vrrTargetsActive = false;
+    g_vrrTargetsAll = false;
+    g_vrrTargetOrigins.clear();
+    g_vrrMatchedPids.clear();
+    return had;
+}
+
+void PushOrQueueVrrHookConfig() {
+    if (!g_dwmHookMode.load()) {
+        g_vrrConfigPushPending = false;
+        return;
+    }
+    if (TryUpdateDwmHookSharedConfig()) {
+        g_vrrConfigPushPending = false;
+    } else {
+        g_vrrConfigPushPending = true;
+    }
+}
+}  // namespace
+
+bool IsMonitorVrrPassthrough(int left, int top) {
+    std::lock_guard<std::mutex> lk(g_vrrTargetsMutex);
+    if (!g_vrrTargetsActive) return false;
+    if (g_vrrTargetsAll) return true;
+    for (const auto& pt : g_vrrTargetOrigins) {
+        if (pt.first == left && pt.second == top) return true;
+    }
+    return false;
+}
+
+void SetMonitorVrrPassthroughState(bool active, bool allMonitors, const std::vector<std::pair<int, int>>& origins) {
+    std::lock_guard<std::mutex> lk(g_vrrTargetsMutex);
+    g_vrrTargetsActive = active;
+    g_vrrTargetsAll = active && allMonitors;
+    g_vrrTargetOrigins = active ? origins : std::vector<std::pair<int, int>>{};
+}
+
+// Check if any VRR-whitelisted process is running and hide/show overlay (or toggle hook VRR passthrough) accordingly
 // pr: this tick's process list (caller creates/closes the snapshot); not read = only the reset branch runs
 static void CheckVrrWhitelist(ProcessRead& pr) {
     bool listEmpty;
@@ -275,6 +389,12 @@ static void CheckVrrWhitelist(ProcessRead& pr) {
 
     // Early exit if feature disabled or whitelist empty
     if (!g_vrrWhitelistEnabled.load() || listEmpty) {
+        if (ClearVrrPassthroughTargets()) {
+            PushOrQueueVrrHookConfig();
+            RequestWindowsToneMap(false);
+        } else if (g_vrrConfigPushPending) {
+            PushOrQueueVrrHookConfig();
+        }
         if (g_vrrWhitelistActive.load()) {
             // Was active, now disabled - show overlays again (unless auto-sleeping)
             g_vrrWhitelistActive.store(false);
@@ -297,8 +417,17 @@ static void CheckVrrWhitelist(ProcessRead& pr) {
         return;
     }
 
-    // The list is live. Without a process list this tick, nothing changes.
+    // The list is live. Even without a full process snapshot this tick (e.g. while `hold.vrr` is held),
+    // re-sample visible windows of the matched PID(s) so delayed window creation or monitor moves are caught,
+    // and flush any pending hook config push that was contended on an earlier tick.
     if (!pr.read || pr.snapshot == INVALID_HANDLE_VALUE) {
+        if (g_vrrWhitelistActive.load() && RefreshHeldVrrPassthroughTargets()) {
+            PushOrQueueVrrHookConfig();
+            if (g_dwmHookMode.load() && g_dwmHookSelectiveIFlip.load())
+                RequestWindowsToneMap(false);
+        } else if (g_vrrConfigPushPending) {
+            PushOrQueueVrrHookConfig();
+        }
         return;
     }
     HANDLE snapshot = pr.snapshot;
@@ -316,6 +445,7 @@ static void CheckVrrWhitelist(ProcessRead& pr) {
     bool found = false;
     std::wstring matchedProcess;
     DWORD matchedPid = 0;
+    std::vector<DWORD> matchedPids;
 
     if (Process32FirstW(snapshot, &pe32)) {
         do {
@@ -324,13 +454,15 @@ static void CheckVrrWhitelist(ProcessRead& pr) {
 
             for (const auto& pattern : localWhitelist) {
                 if (MatchesPattern(exeName, exeLen, pattern)) {
-                    found = true;
-                    matchedProcess = pe32.szExeFile;
-                    matchedPid = pe32.th32ProcessID;
+                    if (!found) {
+                        found = true;
+                        matchedProcess = pe32.szExeFile;
+                        matchedPid = pe32.th32ProcessID;
+                    }
+                    matchedPids.push_back(pe32.th32ProcessID);
                     break;
                 }
             }
-            if (found) break;
         } while (Process32NextW(snapshot, &pe32));
     }
 
@@ -342,8 +474,9 @@ static void CheckVrrWhitelist(ProcessRead& pr) {
     // Update state based on result
     bool wasActive = g_vrrWhitelistActive.load();
     if (found) {
+        const bool targetsChanged = UpdateVrrPassthroughTargetsForPids(matchedPids);
         if (!wasActive) {
-            // Just detected whitelisted app - hide overlays
+            // Just detected whitelisted app - hide overlays + push hook VRR passthrough
             g_vrrWhitelistActive.store(true);
             {
                 std::lock_guard<std::mutex> lock(g_vrrWhitelistMutex);
@@ -356,13 +489,20 @@ static void CheckVrrWhitelist(ProcessRead& pr) {
                 }
             }
             if (g_overlayWakeEvent) SetEvent(g_overlayWakeEvent);
-            RequestWindowsToneMap(false);   // overlay mode: nothing tone maps the game, so Auto tells it the real peak
-            std::wcout << L"VRR whitelist: detected " << matchedProcess << L", hiding overlays" << std::endl;
+            PushOrQueueVrrHookConfig();
+            RequestWindowsToneMap(false);   // overlay or selective-iFlip hook: nothing tone maps the game, so Auto reports panel peak
+            std::wcout << L"VRR whitelist: detected " << matchedProcess << L", hiding overlays / engaging hook VRR passthrough" << std::endl;
+        } else if (targetsChanged || g_vrrConfigPushPending) {
+            PushOrQueueVrrHookConfig();
+            if (targetsChanged && g_dwmHookMode.load() && g_dwmHookSelectiveIFlip.load())
+                RequestWindowsToneMap(false);
         }
     } else {
+        const bool cleared = ClearVrrPassthroughTargets();
         if (wasActive) {
-            // Whitelisted app exited - show overlays again (unless auto-sleeping)
+            // Whitelisted app exited - show overlays again + restore hook composition
             g_vrrWhitelistActive.store(false);
+            PushOrQueueVrrHookConfig();
             RequestWindowsToneMap(false);
             std::wstring exitedProcess;
             {
@@ -377,7 +517,11 @@ static void CheckVrrWhitelist(ProcessRead& pr) {
                 }
             }
             if (g_overlayWakeEvent) SetEvent(g_overlayWakeEvent);
-            std::wcout << L"VRR whitelist: " << exitedProcess << L" exited, showing overlays" << std::endl;
+            std::wcout << L"VRR whitelist: " << exitedProcess << L" exited, showing overlays / restoring hook composition" << std::endl;
+        } else if (cleared || g_vrrConfigPushPending) {
+            PushOrQueueVrrHookConfig();
+            if (cleared && g_dwmHookMode.load() && g_dwmHookSelectiveIFlip.load())
+                RequestWindowsToneMap(false);
         }
     }
 }
@@ -578,6 +722,7 @@ static void GammaWhitelistThreadFunc() {
     std::vector<unsigned long> lastPids, pids;
     bool everRead = false;
     bool watchSignaled = false;
+    bool lastVrrPerMonitor = g_dwmHookMode.load() && g_dwmHookSelectiveIFlip.load();   // see readHold in the loop
     ULONGLONG lastFullReadMs = 0;
     ULONGLONG nextHealthMs = GetTickCount64() + kWhitelistHealthMs;
     ULONGLONG nextMhcMs = GetTickCount64() + kWhitelistMhcCheckMs;
@@ -599,15 +744,32 @@ static void GammaWhitelistThreadFunc() {
             lastPids.clear();
         }
 
+        // DWM hook + Selective iFlip: VRR passthrough is per monitor, by the windows of EVERY matched process
+        // (UpdateVrrPassthroughTargetsForPids). A held match — the launcher, found first — says nothing about a
+        // process it starts later (the game itself): with the list counted as held nothing was read any more, the
+        // game's pid never joined the matched set and its monitor never went into passthrough. So for the two read
+        // decisions the VRR list never counts as held in that mode: the pid set keeps being compared (about 0.1 ms)
+        // and the names are read again when it moved (or on the backstop). The handle on the first match stays —
+        // `hold` itself and the wait below are untouched — so its exit is still a read at once.
+        const bool vrrPerMonitor = g_dwmHookMode.load() && g_dwmHookSelectiveIFlip.load();
+        WhitelistHold readHold = hold;
+        if (vrrPerMonitor) readHold.vrr = false;
+        // The mode is an input to the read decision that the signature does not carry: a flip counts as a signature
+        // change, so the first tick after it reads the names (not only on the backstop).
+        if (vrrPerMonitor != lastVrrPerMonitor) {
+            lastVrrPerMonitor = vrrPerMonitor;
+            tick.signatureChanged = true;
+        }
+
         // The pid set first (cheap), the names only when it moved (or something else forces a read).
         bool pidsRead = false;
-        if (WhitelistNeedsPidSet(sig, hold)) {
+        if (WhitelistNeedsPidSet(sig, readHold)) {
             pidsRead = ReadSortedProcessIds(pids);
             tick.pidSetChanged = !pidsRead || !WhitelistPidSetsEqual(pids, lastPids);
         }
 
         ProcessRead pr;
-        pr.read = WhitelistFullReadDue(sig, hold, tick);
+        pr.read = WhitelistFullReadDue(sig, readHold, tick);
         if (pr.read) {
             // The pid set this read is compared against later is taken BEFORE the read: a process that starts or
             // ends during it shows up as a change on the next tick.
@@ -654,6 +816,12 @@ static void GammaWhitelistThreadFunc() {
         // One wait: the stop event, the watched processes, and the next thing due.
         now = GetTickCount64();
         ULONGLONG waitMs = WhitelistNextWaitMs(sig, hold);
+        // While a VRR-whitelisted app is held or a hook config push is pending, cap wait to 500 ms
+        // so late-created game windows, monitor moves, and retried config pushes land promptly.
+        if ((g_vrrWhitelistActive.load() && g_dwmHookMode.load() && g_dwmHookSelectiveIFlip.load()) ||
+            g_vrrConfigPushPending) {
+            waitMs = (std::min)(waitMs, 500ull);
+        }
         waitMs = (std::min)(waitMs, nextHealthMs > now ? nextHealthMs - now : 0ull);
         waitMs = (std::min)(waitMs, nextMhcMs > now ? nextMhcMs - now : 0ull);
         HANDLE waits[3] = { g_whitelistStopEvent, nullptr, nullptr };
@@ -726,7 +894,9 @@ void StopGammaWhitelistThread() {
     }
 
     // Reset VRR whitelist state
-    if (g_vrrWhitelistActive.exchange(false)) RequestWindowsToneMap(false);
+    const bool clearedTargets = ClearVrrPassthroughTargets();
+    g_vrrConfigPushPending = false;
+    if (g_vrrWhitelistActive.exchange(false) || clearedTargets) RequestWindowsToneMap(false);
     {
         std::lock_guard<std::mutex> lock(g_vrrWhitelistMutex);
         g_vrrWhitelistMatch.clear();

@@ -342,6 +342,9 @@ void SaveColorCorrectionSettings(const wchar_t* section, const wchar_t* prefix,
     // starfield balancing (experimental, default off; work guide S1): the GUI row's values + the INI/pipe-only ones
     const FaldStarfieldSettings& st = cc.fald.star;
     WritePrivateProfileBool(section, (p + L"FaldStarfield").c_str(), st.enabled, iniPath);
+    // STAR TUNING: 1 = AUTO, 0 = CUSTOM. The five numbers AUTO governs are saved as stored, never as resolved: an older
+    // build reads its own numbers back, and CUSTOM finds the user's.
+    IniWriteString(section, (p + L"FaldStarAuto").c_str(), st.autoTune ? L"1" : L"0", iniPath);
     WritePrivateProfileFloat(section, (p + L"FaldStarEven").c_str(), st.even, iniPath);
     WritePrivateProfileFloat(section, (p + L"FaldStarTargetGain").c_str(), st.targetGain, iniPath);
     WritePrivateProfileFloat(section, (p + L"FaldStarTargetSigma").c_str(), st.targetSigma, iniPath);
@@ -426,6 +429,11 @@ void LoadColorCorrectionSettings(const wchar_t* section, const wchar_t* prefix,
         st.nbLo = GetPrivateProfileFloat(section, (p + L"FaldStarNbLo").c_str(), st.nbLo, iniPath);
         st.nbHi = GetPrivateProfileFloat(section, (p + L"FaldStarNbHi").c_str(), st.nbHi, iniPath);
         FaldStarfieldClamp(st);
+        // STAR TUNING: an INI without the key (older than AUTO) takes AUTO only when it never moved one of the five numbers
+        // AUTO governs; anything the user changed stays in effect, as CUSTOM.
+        st.autoTune = GetPrivateProfileBool(section, (p + L"FaldStarAuto").c_str(),
+                                            FaldStarIsV1Defaults(st.keepNits, st.evenReach, st.areaLo, st.areaHi, st.reach),
+                                            iniPath);
         cc.fald.star = st;
     }
     // (<mode>_FaldFlankFade, <mode>_FaldLowExt and <mode>_FaldCoreModeTest are no longer read: the flank fade and item L
@@ -1256,6 +1264,19 @@ bool SaveSettingsImpl(const wchar_t* deleteSection) {
         IniWriteString(L"General", L"FrameBufferIdleMs", buf, iniPath.c_str());
     }
     WritePrivateProfileBool(L"General", L"DwmHookMode", g_dwmHookMode.load(), iniPath.c_str());
+    WritePrivateProfileBool(L"General", L"DwmHookSelectiveIFlip", g_dwmHookSelectiveIFlip.load(), iniPath.c_str());
+    WritePrivateProfileBool(L"General", L"DwmHookSelectiveMpo", g_dwmHookSelectiveMpo.load(), iniPath.c_str());
+    WritePrivateProfileBool(L"General", L"DwmHookSdrGamma22", g_dwmHookSdrGamma22.load(), iniPath.c_str());
+    WritePrivateProfileBool(L"General", L"DwmHookAcmWideResidual", g_dwmHookAcmWideResidual.load(), iniPath.c_str());
+    WritePrivateProfileBool(L"General", L"DwmHookBt2390ChromaScale", g_dwmHookBt2390ChromaScale.load(), iniPath.c_str());
+    WritePrivateProfileBool(L"General", L"HwLutSinkEnabled", g_hwLutSinkEnabled.load(), iniPath.c_str());
+    WritePrivateProfileFloat(L"General", L"DwmHookDebandStrength", g_dwmHookDebandStrength.load(), iniPath.c_str());
+    WritePrivateProfileFloat(L"General", L"DwmHookWarmthKelvin", g_dwmHookWarmthKelvin.load(), iniPath.c_str());
+    {
+        wchar_t abuf[32];
+        swprintf_s(abuf, L"%d", g_dwmHookAnalysisMode.load());
+        IniWriteString(L"General", L"DwmHookAnalysisMode", abuf, iniPath.c_str());
+    }
     // CalibrationControl is intentionally per-session (never persisted armed across restarts).
     WritePrivateProfileBool(L"General", L"CalibrationControl", false, iniPath.c_str());
     // One line in the INI: a raw line break in the value would end it there (the rest of the list lost).
@@ -1373,6 +1394,28 @@ bool LoadSettings() {
     if (idleMs > 3600000) idleMs = 3600000;
     g_frameBufferIdleMs.store(idleMs);
     g_dwmHookMode.store(GetPrivateProfileBool(L"General", L"DwmHookMode", DefaultDwmHookMode(), iniPath.c_str()));
+    g_dwmHookSelectiveIFlip.store(GetPrivateProfileBool(L"General", L"DwmHookSelectiveIFlip", false, iniPath.c_str()));
+    g_dwmHookSelectiveMpo.store(GetPrivateProfileBool(L"General", L"DwmHookSelectiveMpo", false, iniPath.c_str()));
+    g_dwmHookSdrGamma22.store(GetPrivateProfileBool(L"General", L"DwmHookSdrGamma22", false, iniPath.c_str()));
+    g_dwmHookAcmWideResidual.store(GetPrivateProfileBool(L"General", L"DwmHookAcmWideResidual", false, iniPath.c_str()));
+    g_dwmHookBt2390ChromaScale.store(GetPrivateProfileBool(L"General", L"DwmHookBt2390ChromaScale", false, iniPath.c_str()));
+    g_hwLutSinkEnabled.store(GetPrivateProfileBool(L"General", L"HwLutSinkEnabled", false, iniPath.c_str()));
+    {
+        float db = GetPrivateProfileFloat(L"General", L"DwmHookDebandStrength", 0.0f, iniPath.c_str());
+        if (!std::isfinite(db) || db < 0.0f) db = 0.0f;
+        if (db > 1.0f) db = 1.0f;
+        g_dwmHookDebandStrength.store(db);
+
+        float wk = GetPrivateProfileFloat(L"General", L"DwmHookWarmthKelvin", 6500.0f, iniPath.c_str());
+        if (!std::isfinite(wk) || wk <= 0.0f) wk = 6500.0f;
+        if (wk < 1900.0f) wk = 1900.0f;
+        if (wk > 10000.0f) wk = 10000.0f;
+        g_dwmHookWarmthKelvin.store(wk);
+
+        int am = (int)IniGetIntW(L"General", L"DwmHookAnalysisMode", 0, iniPath.c_str());
+        if (am < 0 || am > 3) am = 0;
+        g_dwmHookAnalysisMode.store(am);
+    }
     // CalibrationControl is per-session: always start disarmed (ignoring stale CalibrationControl=1 in older INIs).
     g_calibrationControlEnabled.store(false);
 

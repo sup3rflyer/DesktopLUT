@@ -917,6 +917,8 @@ TEST_CASE("FALD HW study: what the panel clock's state does on a static frame (F
             FaldShaderSources src = FaldDefaultShaderSources();
             src.stat = stat.c_str();
             src.common = common.c_str();
+            // "nofloor" replaces the separate stat shader; run unfused when starfield is on so it executes that variant.
+            if (c.variant == "nofloor") { src.starFuse = nullptr; src.starFuseSliceDefine = nullptr; src.starFuseCombineDefine = nullptr; src.starList = nullptr; }
             REQUIRE(InitFaldShadersFrom(src));
         }
         MonitorContext ctx;

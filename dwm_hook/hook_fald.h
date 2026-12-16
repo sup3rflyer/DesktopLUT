@@ -36,10 +36,11 @@ struct ID3D11Texture2D;
 struct ID3D11Buffer;
 
 // The binding ranges the layer touches on DWM's immediate context, as the HLSL declares them
-// (t0..t19, u0..u3). hook_render.cpp clears these same ranges in its own cleanup paths — a slot
+// (t0..t39, u0..u7). hook_render.cpp clears these same ranges in its own cleanup paths — a slot
 // this layer left bound is DWM's problem the moment the hook returns.
-#define HOOK_FALD_SRV_SLOTS 40  // t0..t39: the layer t0..t19 (t20..t35 free), the conv pass's float4 kernel views t36 / t37,
-                                // the touched-zone list t38, the packed fields t39
+#define HOOK_FALD_SRV_SLOTS 40  // t0..t39: the layer t0..t19, the fused star graph's gate t20 and its combine's partials t21 / t22
+                                // (t23..t35 free), the conv pass's float4 kernel views t36 / t37, the touched-zone list (or
+                                // the star list) t38, the packed fields t39
 #define HOOK_FALD_UAV_SLOTS 8   // u0..u7: the statistic pass binds up to u7 (the core's node partials)
 
 // Per-monitor GPU resources + the panel file they were built for. Owned by hook_fald.cpp, handed
@@ -50,7 +51,7 @@ struct FaldMonitor;
 // dwm.exe) and only when a monitor needs the layer — RenderLUT asks on a present of a monitor whose layer switch is on or
 // that has a live panel file announced; a hook user who never enables FALD creates nothing.
 // FaldInitShadersStep does a bounded SLICE of that work per call: it creates shader objects (~0.1 ms each on an RTX 5090,
-// 22 of them, then the sampler / rasterizer state and the two timing rings) until `budgetUs` microseconds of the calling
+// FALD_SH_COUNT = 27 of them, then the sampler / rasterizer state) until `budgetUs` microseconds of the calling
 // present are spent — at least one object per call, budgetUs < 0 = everything now — and returns true once the layer can
 // run (FaldShadersReady). Until then the caller's present takes the path without the layer. A creation the layer cannot
 // run without failing latches FaldShadersFailed for this attach (logged once; FaldReleaseShaders clears it).
@@ -89,6 +90,17 @@ void FaldSyncPanelDeliveries(int left, int top, unsigned int hostPid, const unsi
 // = the entry runs as it is this present (a swap waits; an entry not running stays off once more).
 FaldMonitor* FaldAcquire(int left, int top, bool isHdr, unsigned int width, unsigned int height,
                          DXGI_FORMAT format);
+// Stepped build variant for DWM's Present path: spreads a first/resize BuildMonitor (~9 ms CPU at 4K) across bounded
+// per-present slices (stepBudgetUs, default 250 us) so DWM never drops a frame when enabling FALD. Returns null while
+// building (setting *outInProgress = true and waking that monitor via its settle event so a static desktop finishes in
+// a few refreshes) and returns the borrowed FaldMonitor once complete. Passing stepBudgetUs == 0 behaves identically
+// to synchronous FaldAcquire.
+constexpr unsigned int FALD_BUILD_STEP_BUDGET_US = 250u;
+FaldMonitor* FaldAcquireStepped(int left, int top, bool isHdr, unsigned int width, unsigned int height,
+                                DXGI_FORMAT format, unsigned int stepBudgetUs = FALD_BUILD_STEP_BUDGET_US,
+                                bool* outInProgress = nullptr);
+// Wake a static desktop to run the next stepped FALD init slice on (left, top) via its settle event (or prime fallback).
+void FaldRequestInitStepWake(int left, int top);
 // A non-null FaldAcquire BORROWS the entry for the present: no swap, build, stale mark or release touches it until it
 // is returned. Every non-null result must be returned exactly once, at the end of the present's use of it, on every
 // path (RenderLUT: FaldBorrowScope). Never waits.
@@ -112,7 +124,11 @@ ID3D11Texture2D* FaldIntermediateTexture(FaldMonitor* m);
 // (a full-frame rect has landed since it went stale); until then the caller must not run the layer.
 // FaldMarkStale is called for every present of a monitor the layer did NOT see (layer off, other
 // mode): the rects of that present never reached the copy, so it has to be re-primed.
-bool FaldUpdateClean(FaldMonitor* m, ID3D11Texture2D* backBuffer, const struct tagRECT* rects, int numRects);
+// debandMargin: how far outside a dirty rect the LUT pass of this present changes pixels (4 with the FP16 deband on,
+// whose taps reach 3.5 px; 0 otherwise). The zones and the pixel pass of the change-driven path take the rects widened
+// by it (clamped to the frame); the copy and its priming take the rects as they are.
+bool FaldUpdateClean(FaldMonitor* m, ID3D11Texture2D* backBuffer, const struct tagRECT* rects, int numRects,
+                     int debandMargin = 0);
 // The change-driven path (shared/fald_change.h), decided per present AFTER FaldUpdateClean and FaldSetLiveSettings and
 // BEFORE the LUT / tone map pass: true = this present's run recomputes only the zones the present's rects touched, so the
 // caller draws only those rects into the intermediate (the rest of it is the previous run's frame, which the same LUT
@@ -133,7 +149,8 @@ ID3D11ShaderResourceView* FaldCleanSRV(FaldMonitor* m);
 bool HookRequestFullRecompose();
 
 // Live settings from the shared config (DwmHookSharedConfig::faldFlags + the tuning tail), applied to
-// the next run. star: starfield balancing. tuning = null: its defaults (older host).
+// the next run. star: starfield balancing. tuning = null: its defaults (older host). The tail's starfield fields are the
+// values in effect: the host resolved AUTO from the panel file (shared/fald_starfield.h) before it packed them.
 // monW / monH: the monitor's desktop size (the host's monitors[] entry; 0 = unknown = the frame's). While a debug view is
 // on, the rects in tuning->exempt (DesktopLUT's own windows, monitor pixels; shared/fald_exempt.h) are mapped onto the
 // frame with it and drawn again with the view off.
@@ -227,7 +244,9 @@ bool FaldTestLastPartial(const FaldMonitor* m);
 enum FaldHookPass : unsigned int {
     FALD_HP_CLEAN_COPY = 0,   // FaldUpdateClean: this present's rects, back buffer -> the clean copy
     FALD_HP_PREDECIDE,        // the "frame changed everywhere" word's copy + the decide before any sweep
-    FALD_HP_STAR_S0, FALD_HP_STAR_S0_FULL, FALD_HP_DECIDE_STAR, FALD_HP_STAR_S1, FALD_HP_STAR_S2,
+    // (the fused star graph, shared/fald_shader.h above g_faldStarFuseSource: STAR_S0 / STAR_S0_FULL = S0F, STAR_S3 = the
+    // zone gate and the star list, STAT0 = round 0's sweep over that list, slot FALD_ARGS_STAT0_STAR)
+    FALD_HP_STAR_S0, FALD_HP_STAR_S0_FULL, FALD_HP_DECIDE_STAR, FALD_HP_STAR_S1, FALD_HP_STAR_S2, FALD_HP_STAR_S3,
     FALD_HP_CLOCK_WATCH,      // pass 1c-0: is every zone's clock confined (shared/fald_temporal.h: the clock at rest)
     FALD_HP_CLOCK,
     FALD_HP_STAT0, FALD_HP_STAT0_FULL, FALD_HP_DECIDE0, FALD_HP_CORE_ZONE, FALD_HP_CONV0, FALD_HP_GAIN0, FALD_HP_CORE_CAP0,
@@ -243,6 +262,9 @@ struct FaldHookPassHook {
 extern FaldHookPassHook* g_faldHookPassHook;
 ID3D11Buffer* FaldTestArgs(FaldMonitor* m);
 ID3D11Buffer* FaldTestLateArgs(FaldMonitor* m);
+// The fused star graph's zone gate (shared/fald_shader.h FaldStarGateWords uints, Z = cols * rows): [z] = the threshold's
+// bits, [Z] = "some zone acts", [Z + 1 + z] = act. Null while the starfield is off or the graph's buffers do not exist.
+ID3D11Buffer* FaldTestStarGate(FaldMonitor* m);
 // The run's kind of the last FaldRun: 0 full, 1 partial (the GPU decided the rest), 2 held (the governor's cap), 3 idle
 // (nothing could have changed: no GPU command issued at all).
 unsigned int FaldTestLastRunKind(const FaldMonitor* m);

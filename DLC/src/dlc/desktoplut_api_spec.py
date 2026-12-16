@@ -96,7 +96,12 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
                           "modes 1 / 2 are absent from 2026-11-12), fald_starfield (bool) + fald_star_even, "
                           "fald_star_target_gain, fald_star_target_sigma, fald_star_keep_nits, fald_star_even_reach, fald_star_cap_nits, fald_star_strength, "
                           "fald_star_area_lo, fald_star_area_hi, fald_star_peak_hi, fald_star_reach, fald_star_nb_lo, "
-                          "fald_star_nb_hi (runtime.fald_starfield; absent on builds before 2026-09-19), "
+                          "fald_star_nb_hi (runtime.fald_starfield, the STORED numbers; absent on builds before 2026-09-19), "
+                          "fald_star_auto (bool, default true: the interface's STAR TUNING, AUTO / CUSTOM) + fald_star_effective "
+                          "(object {source, keep_nits, even_reach, area_lo, area_hi, reach, span} = the numbers IN EFFECT: source "
+                          "'auto' = from the panel file, 'fallback' = AUTO without a usable panel file, the defaults 100 / 8 / 40 "
+                          "/ 160 / 2, 'custom' = the stored ones; span = the rule's length scale in px, from area_hi; both "
+                          "absent on builds before 2026-12-16: the stored numbers are in effect there), "
                           "fald_core_mode (4 = KC5, the always-on core's rule — the 2026-10-23 fill re-run + live blind test; the "
                           "A/B test modes and runtime.fald_core_mode were removed 2026-11-12) + "
                           "fald_core_mode_name ('KC5') + fald_core_governor (object {active, state, ...}; "
@@ -549,10 +554,11 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
             "runtime.fald_starfield",
             "FALD compensation layer: starfield balancing (EXPERIMENT, default off; work guide ticket S1; the complete "
             "rules = the module docstring of dlc/fald/starfield.py, GPU-order twin dlc/fald/gpuemu.py, HLSL "
-            "src/fald_shader.h). On a mini-LED panel a sparse sub-zone highlight sets its zone's LED drive by its REQUESTED "
+            "shared/fald_shader.h). On a mini-LED panel a sparse sub-zone highlight sets its zone's LED drive by its REQUESTED "
             "level, so a field of scattered specks drives its zones unevenly (zone-shaped haze patches). A zone with "
-            "star-like content (effective lit area ABOVE THE ZONE'S BACKGROUND — its darkest pixel, so a lit or grainy sky "
-            "does not count — between area_lo and area_hi px^2; optionally peak below peak_hi) has its peak pulled toward "
+            "star-like content (effective lit area ABOVE THE ZONE'S BACKGROUND, so a lit or grainy sky does not count, measured "
+            "across zone borders, between area_lo and area_hi px^2, and no line: a UI stroke is left alone; optionally peak "
+            "below peak_hi) has its peak pulled toward "
             "a spread-aware target — exp(mean + target_sigma x std) of ln peak over the star-like peaks within `even_reach` "
             "zones (tapered window; the spill of a bright star into a neighbour zone does not count), x target_gain, never "
             "below keep_nits (specks up to ~100 nits make no visible haze: a field below it is left bit-identical), "
@@ -560,30 +566,35 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
             "0.8, keep_nits 100; keep_nits is what spares a dim heavy-tailed star field, target_sigma > 0 is a tunable that "
             "compresses the outliers only, even < 1 keeps their order), nothing is ever brightened (`lift` was retired 2026-10-26 and is refused), all under `strength`. Solid content (drive nb_lo..nb_hi) "
             "protects its neighbourhood through a tapered field — `reach` zones fully, one more at half — interpolated "
-            "per pixel. Per pixel one hue-preserving scale, only inside zones that hold a speck, never below the zone's "
+            "per pixel. STAR TUNING: AUTO (`auto`, the default) takes keep_nits, even_reach, area_lo, area_hi and reach from "
+            "the panel file (dlc.fald.starfield.resolve_auto; what it gives: state.get fald_star_effective) and leaves the stored "
+            "numbers as they are; sending one of the five without `auto` switches to CUSTOM, with auto true it is refused; auto "
+            "false alone starts CUSTOM from AUTO's numbers while the stored five are still the defaults. "
+            "Per pixel one hue-preserving scale, only inside zones that hold a speck, never below the zone's "
             "background; zone fields bilinear between zone centres; untouched content bit-identical. It CHANGES the "
             "content on purpose; the rest of the layer (statistic, boost count, correction) works on the balanced frame. "
             "Partial updates (any subset; at least one), persisted per mode (= the GUI 'Starfield' row, which sets both "
-            "modes). Measuring phases must run with it OFF (fald_profile forces it off and restores it).",
+            "modes). The reply's numbers are the STORED ones. Measuring phases must run with it OFF (fald_profile forces it off and restores it).",
             {
                 "monitor": _monitor_param(),
                 "mode": _mode_param(),
                 "enabled": ApiParamSpec("boolean", required=False, description="the switch (default false)"),
+                "auto": ApiParamSpec("boolean", required=False, description="STAR TUNING: true = AUTO, false = CUSTOM (default true); true cannot be combined with keep_nits, even_reach, area_lo, area_hi or reach"),
                 "even": ApiParamSpec("number", required=False, description="0..1 log-domain pull toward the target (default 0.8)"),
                 "target_sigma": ApiParamSpec("number", required=False, description="0..4 standard deviations of ln peak above the local mean (default 0 = geometric mean)"),
-                "keep_nits": ApiParamSpec("number", required=False, description="0..10000 as-if-white nits: the target never falls below it (default 100; 0 = no floor)"),
+                "keep_nits": ApiParamSpec("number", required=False, description="0..10000 as-if-white nits: the target never falls below it (default 100; 0 = no floor); without auto: CUSTOM"),
                 "target_gain": ApiParamSpec("number", required=False, description="0.05..2 (default 1)"),
-                "even_reach": ApiParamSpec("number", required=False, description="integer 0..12 zones (default 8)"),
+                "even_reach": ApiParamSpec("number", required=False, description="integer 0..12 zones (default 8); without auto: CUSTOM"),
                 "cap_nits": ApiParamSpec("number", required=False, description="0..10000 as-if-white nits, 0 = none (default 0)"),
                 "strength": ApiParamSpec("number", required=False, description="0..1 (default 1)"),
-                "area_lo": ApiParamSpec("number", required=False, description="px^2, fully star-like at / below (default 40)"),
-                "area_hi": ApiParamSpec("number", required=False, description="px^2, not star-like at / above; >= area_lo (default 160)"),
+                "area_lo": ApiParamSpec("number", required=False, description="px^2, fully star-like at / below (default 40); without auto: CUSTOM"),
+                "area_hi": ApiParamSpec("number", required=False, description="px^2, not star-like at / above; >= area_lo (default 160); without auto: CUSTOM"),
                 "peak_hi": ApiParamSpec("number", required=False, description="0..10000 nits, 0 = no limit (default 0)"),
-                "reach": ApiParamSpec("number", required=False, description="integer 0..4 zones of full protection around solid content; the taper adds one at half (default 2)"),
+                "reach": ApiParamSpec("number", required=False, description="integer 0..4 zones of full protection around solid content; the taper adds one at half (default 2); without auto: CUSTOM"),
                 "nb_lo": ApiParamSpec("number", required=False, description="0..1 solid neighbour drive, full effect at / below (default 0.15)"),
                 "nb_hi": ApiParamSpec("number", required=False, description="0..1, no effect at / above; >= nb_lo (default 0.30)"),
             },
-            {"monitor_mode": "string", "enabled": "boolean", "even": "number", "target_gain": "number", "target_sigma": "number", "keep_nits": "number",
+            {"monitor_mode": "string", "enabled": "boolean", "auto": "boolean", "even": "number", "target_gain": "number", "target_sigma": "number", "keep_nits": "number",
              "even_reach": "number", "cap_nits": "number", "strength": "number", "area_lo": "number", "area_hi": "number",
              "peak_hi": "number", "reach": "number", "nb_lo": "number", "nb_hi": "number"},
             mutates_state=True,
@@ -594,11 +605,12 @@ def build_desktoplut_api_spec() -> dict[str, Any]:
             "FALD compensation layer: on the next frame the layer runs, dump its drive map, both "
             "backlight fields and the frame it saw into `dir` (reference comparison against the Python "
             "model, see results/.../sim/fald_compare_dump.py). With starfield balancing on it adds five zone textures, "
-            "cols x rows x 4 float32 each: fald_star_stat.f32 (peak, speck-zone flag, sparse, solid), fald_star_bg.f32 "
-            "(ln background of the zone's darkest pixel, the brightest pixel's index ly * zw + lx inside the zone [zw = its own width], lit sum,"
-            "a_eff above the background), fald_star_w.f32 (wt = the zone's weight in the target average [0 on a flank zone], "
-            "wt ln peak, flank flag, speck-zone flag), fald_star_plan.f32 (w0_field, ln target, 0 [unused], ln peak) and "
-            "fald_star_plan2.f32 (ln background, near = the tapered protection field, speck-zone flag, w) — and `starfield ...` lines "
+            "cols x rows x 4 float32 each: fald_star_stat.f32 (peak, zone gate 0..1 [a speck zone > 0; a 0 / 1 flag before "
+            "2026-12-16], sparse, solid), fald_star_bg.f32 "
+            "(ln of the zone's background, the brightest pixel's index ly * zw + lx inside the zone [zw = its own width], lit sum, "
+            "the feature's lit area in px^2 above the background), fald_star_w.f32 (wt = the zone's weight in the target average [0 on a flank zone], "
+            "wt ln peak, flank flag, gate), fald_star_plan.f32 (w0_field, ln target, 0 [unused], ln peak) and "
+            "fald_star_plan2.f32 (ln background, near = the tapered protection field, gate, w) — and `starfield ...` lines "
             "in fald_dump.txt; fald_frame.* stays the SOURCE frame.",
             {
                 "monitor": _monitor_param(),

@@ -117,6 +117,10 @@ Audit RunAudit(const DwmcoreImage& img, const std::string& label) {
         for (DwmPattern m : p.missing) t += std::string(" [missing ") + DwmPatternName(m) + "]";
         t += "\n";
     }
+    const uint32_t auditOs = (img.version.valid && img.version.build >= 10000u)
+        ? img.version.build
+        : DwmHookBuildCheck().osBuild;
+    t += FormatDwmcoreCp4Summary(img, auditOs);
     MESSAGE(t);
     return a;
 }
@@ -200,13 +204,28 @@ TEST_CASE("dwmcore scan: offline pattern audit of this machine's dwmcore.dll (an
         MESSAGE("dwmcore scan: pre-flight for this machine (OS build " << b.osBuild << "): branch "
                 << std::string(BranchTag(p.branch)) << ", " << std::string(p.ok ? "ok" : "BLOCK") << ", " << p.scanMs
                 << " ms (read + scan)");
-        // The release machine's dwmcore (10.0.26100.9168): the 25H2 set must resolve in full.
+        // The release machine's dwmcore (10.0.26100.9168): the 25H2 anchors + active secondary hooks must resolve with zero ambiguity.
         if (img.version.valid && CompareDwmcoreVersion(img.version, MakeDwmcoreVersion(10, 0, 26100, 9168)) == 0) {
             CHECK(a.s25.Hit(DwmPattern::Present).found);
+            CHECK(a.s25.Hit(DwmPattern::IsCandidateDirectFlipCompatible).found);
             CHECK(a.s25.Hit(DwmPattern::OverlaysEnabled).found);
+            CHECK(a.s25.Hit(DwmPattern::COverlayContext_IsDirectFlipSupportedOnTarget).found);
+            CHECK(a.s25.Hit(DwmPattern::CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible).found);
+            for (int k = 0; k < (int)DwmPattern::Count; k++) {
+                CHECK_FALSE(a.s25.hits[k].ambiguous);
+            }
             CHECK(a.s25.overlayTestModeResolved);
             CHECK(a.s25.disableIndependentFlipResolved);
             CHECK(Dwmcore25h2AnchorsResolve(img));
+            CHECK(PreflightDwmcore(26100, img).ok);
+            CHECK(PreflightDwmcore(26200, img).ok);
+            CHECK(img.hasCodeView);
+            CHECK(img.timeDateStamp != 0);
+            CHECK(img.sizeOfImage == img.bytes.size());
+            CHECK_FALSE(img.pdbName.empty());
+            const std::string cp4Summary = FormatDwmcoreCp4Summary(img, 26200u);
+            CHECK(cp4Summary.find("liveEvict=READY") != std::string::npos);
+            CHECK(cp4Summary.find("structural=ok") != std::string::npos);
         }
     }
 
@@ -221,4 +240,79 @@ TEST_CASE("dwmcore scan: offline pattern audit of this machine's dwmcore.dll (an
             MESSAGE("dwmcore scan: DLUT_DWMCORE could not be read: " << o.error);
         }
     }
+}
+
+TEST_CASE("dwmcore scan: full-image scan finds secondary hooks past Present and fails closed on duplicate AOB matches") {
+    // 1. Secondary 25H2 hook placed at a higher RVA than Present, IsCandidateDirectFlipCompatible, and OverlaysEnabled:
+    //    the full-image scan must NOT break early and miss it.
+    DwmcoreImage img = Synthetic(true, true);
+    img.bytes.resize(0x8000, 0xCC);
+    const size_t candRva = 0x1800;
+    memcpy(img.bytes.data() + candRva, COverlayContext_IsCandidateDirectFlipCompatbile_bytes_w11_25h2,
+           sizeof COverlayContext_IsCandidateDirectFlipCompatbile_bytes_w11_25h2);
+    for (size_t i = 0; i < sizeof COverlayContext_IsCandidateDirectFlipCompatbile_bytes_w11_25h2; ++i)
+        if (img.bytes[candRva + i] == '?') img.bytes[candRva + i] = 0x22;
+
+    const size_t secRva = 0x5000;   // well past Present (0x1000), Candidate (0x1800), and OverlaysEnabled (0x2000)
+    memcpy(img.bytes.data() + secRva, COverlayContext_IsDirectFlipSupportedOnTarget_bytes_w11_25h2,
+           sizeof COverlayContext_IsDirectFlipSupportedOnTarget_bytes_w11_25h2);
+    for (size_t i = 0; i < sizeof COverlayContext_IsDirectFlipSupportedOnTarget_bytes_w11_25h2; ++i)
+        if (img.bytes[secRva + i] == '?') img.bytes[secRva + i] = 0x33;
+
+    const DwmcoreScan sFull = ScanDwmcoreBranch(img, DwmHookBranch::Win11_25H2);
+    CHECK(sFull.Hit(DwmPattern::Present).found);
+    CHECK(sFull.Hit(DwmPattern::OverlaysEnabled).found);
+    CHECK(sFull.Hit(DwmPattern::COverlayContext_IsDirectFlipSupportedOnTarget).found);
+    CHECK(sFull.Hit(DwmPattern::COverlayContext_IsDirectFlipSupportedOnTarget).rva == secRva);
+    CHECK(PreflightDwmcore(26200, img).ok);
+
+    // 2. Duplicate Present pattern: must fail closed (found == false, ambiguous == true, matchCount == 2).
+    DwmcoreImage dup = img;
+    memcpy(dup.bytes.data() + 0x6000, dup.bytes.data() + 0x1000, sizeof COverlayContext_Present_bytes_w11_25h2);
+    const DwmcoreScan sDup = ScanDwmcoreBranch(dup, DwmHookBranch::Win11_25H2);
+    CHECK_FALSE(sDup.Hit(DwmPattern::Present).found);
+    CHECK(sDup.Hit(DwmPattern::Present).ambiguous);
+    CHECK(sDup.Hit(DwmPattern::Present).matchCount == 2u);
+    CHECK_FALSE(PreflightDwmcore(26200, dup).ok);
+    CHECK_FALSE(Dwmcore25h2AnchorsResolve(dup));
+
+    // 3. Prefix overlap: CCompSwapChain_IsCandidateDirectFlipCompatible (30 B) contains
+    //    COverlayContext_IsCandidateDirectFlipCompatible (27 B) as a prefix; presence of CCompSwapChain
+    //    must NOT make COverlayContext_IsCandidateDirectFlipCompatible ambiguous.
+    DwmcoreImage withCompSc = img;
+    const size_t compScRva = 0x7000;
+    memcpy(withCompSc.bytes.data() + compScRva, CCompSwapChain_IsCandidateDirectFlipCompatible_bytes_w11_25h2,
+           sizeof CCompSwapChain_IsCandidateDirectFlipCompatible_bytes_w11_25h2);
+    for (size_t i = 0; i < sizeof CCompSwapChain_IsCandidateDirectFlipCompatible_bytes_w11_25h2; ++i)
+        if (withCompSc.bytes[compScRva + i] == '?') withCompSc.bytes[compScRva + i] = 0x44;
+    const DwmcoreScan sOverlap = ScanDwmcoreBranch(withCompSc, DwmHookBranch::Win11_25H2);
+    CHECK(sOverlap.Hit(DwmPattern::IsCandidateDirectFlipCompatible).found);
+    CHECK(sOverlap.Hit(DwmPattern::IsCandidateDirectFlipCompatible).rva == candRva);
+    CHECK(sOverlap.Hit(DwmPattern::CCompSwapChain_IsCandidateDirectFlipCompatible).found);
+    CHECK(sOverlap.Hit(DwmPattern::CCompSwapChain_IsCandidateDirectFlipCompatible).rva == compScRva);
+
+    // 4. 24H2 relative OverlaysEnabled CALL deduplication: two call sites to the SAME target are unambiguous;
+    //    two call sites to DIFFERENT targets fail closed.
+    DwmcoreImage img24;
+    img24.valid = true;
+    img24.bytes.assign(0x4000, 0xCC);
+    const size_t call1 = 0x1000, call2 = 0x1400, targetA = 0x2000, targetB = 0x2200;
+    auto plantCall = [&](size_t site, size_t target) {
+        memcpy(img24.bytes.data() + site, COverlayContext_OverlaysEnabled_bytes_relative_w11_24h2,
+               sizeof COverlayContext_OverlaysEnabled_bytes_relative_w11_24h2);
+        for (size_t i = 0; i < sizeof COverlayContext_OverlaysEnabled_bytes_relative_w11_24h2; ++i)
+            if (img24.bytes[site + i] == '?') img24.bytes[site + i] = 0x00;
+        const int32_t rel = (int32_t)((int64_t)target - ((int64_t)site + 5));
+        memcpy(img24.bytes.data() + site + 1, &rel, 4);
+    };
+    plantCall(call1, targetA);
+    plantCall(call2, targetA);
+    const DwmcoreScan s24Same = ScanDwmcoreBranch(img24, DwmHookBranch::Win11_24H2);
+    CHECK(s24Same.Hit(DwmPattern::OverlaysEnabled).found);
+    CHECK(s24Same.Hit(DwmPattern::OverlaysEnabled).rva == targetA);
+
+    plantCall(call2, targetB);
+    const DwmcoreScan s24Diff = ScanDwmcoreBranch(img24, DwmHookBranch::Win11_24H2);
+    CHECK_FALSE(s24Diff.Hit(DwmPattern::OverlaysEnabled).found);
+    CHECK(s24Diff.Hit(DwmPattern::OverlaysEnabled).ambiguous);
 }

@@ -32,6 +32,8 @@
 #include "mhc_fallback.h"
 #include "fald.h"
 #include "fald_core_status.h"   // the core layer's rate-cap governor's report (state.get)
+#include "hw_lut_sink.h"        // ResetAllActiveHwLutSinks on calibration.exit
+#include "dwm_diagnostics.h"    // Mixed-Hz / HAGS / Compositor Clock advisor (state.get)
 #include "../shared/fald_core_mode.h"   // the always-on core's mode name (state.get)
 #include "displayconfig.h"
 #include "ipc_json.h"
@@ -42,11 +44,13 @@
 #include "settings.h"
 #include "processing.h"
 #include "gui.h"
+#include "actions/actions.h"            // the starfield's STAR TUNING (runtime.fald_starfield, state.get)
 #include "actions/notify.h"
 #include "actions/reconcile.h"
 #include "actions/gs_live.h"
 #include "actions/mhc_edit.h"
 #include "dwm_inject.h"
+#include "dwm_etw_monitor.h"
 #include "dwm_hook_build.h"
 #include "dwmcore_scan.h"
 #include "windows_tonemap.h"
@@ -435,6 +439,146 @@ JsonValue BuildHookStateJson() {
         panels.arr.push_back(j);
     }
     hook.set("fald_panels", panels);
+    // Host-side CP4 live state machine (available even before the hook writes its first telemetry block).
+    hook.set("sdr_gamma_host_state", JStr(Cp4LiveStateName(Cp4LiveStateNow())));
+    // Positive per-monitor telemetry from DwmHook.dll (DwmHookTelemetryBlock) + opt-in ETW summary.
+    {
+        const DwmEtwSnapshot etw = SnapshotDwmEtwStats();
+        const uint32_t nowMs = GetTickCount();
+        const bool hookLive = IsDwmHookActive();
+        auto presentModeName = [](DwmPresentMode m) -> const char* {
+            switch (m) {
+            case DwmPresentMode::Composed:          return "composed";
+            case DwmPresentMode::IndependentFlip:   return "independent_flip";
+            case DwmPresentMode::MpoDirect:         return "mpo_direct";
+            case DwmPresentMode::HardwareProtected: return "hardware_protected";
+            default:                                return "unknown";
+            }
+        };
+        DwmHookTelemetryBlock tb = {};
+        std::vector<std::pair<int, int>> bypassPositions;
+        if (ReadDwmHookTelemetry(tb)) {
+            JsonValue tObj = JObj();
+            tObj.set("dwm_pid", JNum((double)tb.dwmPid));
+            // sdrGammaHookArmed is a DWM_HOOK_SDR_GAMMA_FLAG_* bitmask since CP4 (an older DLL wrote 0 / 1): "armed"
+            // stays the CreatePixelShader detour bit; the mask and the live-eviction status are additive fields.
+            tObj.set("sdr_gamma_hook_armed", JBool((tb.sdrGammaHookArmed & DWM_HOOK_SDR_GAMMA_FLAG_ARMED) != 0u));
+            tObj.set("sdr_gamma_splice_count", JNum((double)tb.sdrGammaSpliceCount));
+            tObj.set("sdr_gamma_spliced_this_dwm", JBool(IsDwmSdrGammaSplicedForCurrentDwm()));
+            tObj.set("sdr_gamma_armed_flags", JNum((double)tb.sdrGammaHookArmed));
+            {
+                // The DLL's own account of its live eviction (DwmHookSdrGammaStatus, the telemetry block's V2 tail);
+                // absent (and live_capable false) when the DLL wrote none: an older DLL, or none attached.
+                DwmHookSdrGammaStatus gs = {};
+                const bool haveStatus = ReadDwmHookSdrGammaStatus(gs);
+                tObj.set("sdr_gamma_live_capable", JBool(haveStatus && gs.capability >= 2u));
+                if (haveStatus) {
+                    JsonValue g = JObj();
+                    g.set("capability", JNum((double)gs.capability));
+                    g.set("latched", JNum((double)gs.latched));
+                    g.set("acm_guarded", JNum((double)gs.acmGuarded));
+                    g.set("serial", JNum((double)gs.serial));
+                    g.set("last_result", JNum((double)gs.lastResult));
+                    g.set("devices", JNum((double)gs.devices));
+                    g.set("ps_total", JNum((double)gs.psTotal));
+                    g.set("boost_class", JNum((double)gs.boostClass));
+                    g.set("spliced", JNum((double)gs.spliced));
+                    g.set("stock", JNum((double)gs.stock));
+                    g.set("untagged", JNum((double)gs.untagged));
+                    g.set("evicted", JNum((double)gs.evicted));
+                    g.set("rewrite_failures", JNum((double)gs.rewriteFailures));
+                    g.set("sweep_us", JNum((double)gs.sweepUs));
+                    tObj.set("sdr_gamma_status", g);
+                }
+            }
+            // Where the host's live switch stands: off | arming | engaging | active | disengaging | restoring | stranded.
+            tObj.set("sdr_gamma_host_state", JStr(Cp4LiveStateName(Cp4LiveStateNow())));
+            JsonValue slots = JArr();
+            uint32_t n = tb.activeSlots <= MAX_DWM_HOOK_MONITORS ? tb.activeSlots : MAX_DWM_HOOK_MONITORS;
+            for (uint32_t i = 0; i < n; i++) {
+                const auto& s = tb.slots[i];
+                const EtwSourceFlipStats* matchedEtw = nullptr;
+                for (const auto& es : etw.sources) {
+                    if (es.vidPnSourceId == s.vidPnSourceId) { matchedEtw = &es; break; }
+                }
+                const bool monHasWork = ((s.bypassFlags & DWM_HOOK_BYPASS_NO_WORK) == 0);
+                const DwmBypassVerdict verdict = ClassifyDwmBypass(
+                    matchedEtw, &s, /*hookPresentsDelta=*/0u, monHasWork, hookLive, nowMs, 1500u);
+                if (verdict.bypassSuspected)
+                    bypassPositions.emplace_back(s.left, s.top);
+                JsonValue sj = JObj();
+                sj.set("left", JNum(s.left));
+                sj.set("top", JNum(s.top));
+                sj.set("adapter_luid_low", JNum((double)s.adapterLuidLow));
+                sj.set("adapter_luid_high", JNum((double)s.adapterLuidHigh));
+                sj.set("vidpn_source_id", JNum((double)s.vidPnSourceId));
+                sj.set("vidpn_target_id", JNum((double)s.vidPnTargetId));
+                sj.set("dxgi_format", JNum((double)s.dxgiFormat));
+                sj.set("color_mode", JNum((double)s.colorMode));
+                sj.set("routing_method", JNum((double)s.routingMethod));
+                sj.set("bypass_flags", JNum((double)s.bypassFlags));
+                sj.set("present_count", JNum((double)s.presentCount));
+                sj.set("lut_drawn_count", JNum((double)s.lutDrawnCount));
+                sj.set("fald_drawn_count", JNum((double)s.faldDrawnCount));
+                sj.set("last_tick_ms", JNum((double)s.lastTickMs));
+                sj.set("applied_lut_gen_sdr", JNum((double)s.appliedLutGen[0]));
+                sj.set("applied_lut_gen_hdr", JNum((double)s.appliedLutGen[1]));
+                sj.set("present_mode", JStr(presentModeName(verdict.mode)));
+                sj.set("bypass_suspected", JBool(verdict.bypassSuspected));
+                slots.arr.push_back(std::move(sj));
+            }
+            tObj.set("monitors", std::move(slots));
+            hook.set("telemetry", std::move(tObj));
+        }
+        JsonValue eObj = JObj();
+        eObj.set("available", JBool(etw.available));
+        eObj.set("running", JBool(etw.running));
+        eObj.set("total_events", JNum((double)etw.totalEvents));
+        eObj.set("present_history_events", JNum((double)etw.presentHistoryEvents));
+        JsonValue srcs = JArr();
+        for (const auto& src : etw.sources) {
+            JsonValue sj = JObj();
+            sj.set("vidpn_source_id", JNum((double)src.vidPnSourceId));
+            sj.set("composed_flips", JNum((double)src.composedFlips));
+            sj.set("direct_flips", JNum((double)src.directFlips));
+            sj.set("mpo_flips", JNum((double)src.mpoFlips));
+            sj.set("mmio_flips", JNum((double)src.mmioFlips));
+            srcs.arr.push_back(std::move(sj));
+        }
+        eObj.set("sources", std::move(srcs));
+        hook.set("etw", std::move(eObj));
+        // Read-only Mixed-Hz / HAGS / Compositor Clock diagnostic advisor (CP5).
+        const DwmDiagnosticReport diag = CollectDwmDiagnostics(&bypassPositions);
+        JsonValue dObj = JObj();
+        dObj.set("hw_sch_mode", JNum(diag.input.hwSchMode));
+        dObj.set("compositor_clock_policy", JNum(diag.input.compositorClockPolicy));
+        dObj.set("parallel_mode_policy", JNum(diag.input.parallelModePolicy));
+        dObj.set("mixed_refresh_rates", JBool(diag.mixedRefreshRates));
+        dObj.set("non_integer_refresh_ratio", JBool(diag.nonIntegerRefreshRatio));
+        dObj.set("min_refresh_hz", JNum(diag.minRefreshHz));
+        dObj.set("max_refresh_hz", JNum(diag.maxRefreshHz));
+        dObj.set("hw_lut_sink_enabled", JBool(diag.input.hwLutSinkEnabled));
+        JsonValue dItems = JArr();
+        for (const auto& it : diag.items) {
+            JsonValue ij = JObj();
+            ij.set("severity", JStr(it.severity));
+            ij.set("code", JStr(it.code));
+            ij.set("summary", JStr(it.summary));
+            ij.set("recommendation", JStr(it.recommendation));
+            dItems.arr.push_back(std::move(ij));
+        }
+        dObj.set("items", std::move(dItems));
+        hook.set("diagnostics", std::move(dObj));
+        // Report CP5 in-DWM viewing/diagnostic modules so DLC can verify neutrality / calibration suppression.
+        {
+            JsonValue xm = JObj();
+            xm.set("deband_strength", JNum((double)g_dwmHookDebandStrength.load()));
+            xm.set("warmth_kelvin", JNum((double)g_dwmHookWarmthKelvin.load()));
+            xm.set("analysis_mode", JNum(g_dwmHookAnalysisMode.load()));
+            xm.set("suppressed_for_calibration", JBool(IsCalibrationSessionActive()));
+            hook.set("extra_modules", std::move(xm));
+        }
+    }
     return hook;
 }
 
@@ -538,6 +682,8 @@ void HandleStateGet(JsonValue& result) {
     JsonValue mhc = JObj();
     JsonValue runtime = JObj();
     JsonValue layers = JObj();
+    struct StarRow { std::string key; std::wstring paramsPath; FaldStarfieldSettings star; };
+    std::vector<StarRow> stars;   // per layers entry: what fald_star_effective needs, resolved after the lock
     {
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
         for (size_t idx = 0; idx < g_gui.monitorSettings.size(); ++idx) {
@@ -578,7 +724,7 @@ void HandleStateGet(JsonValue& result) {
                 JsonValue l = JObj();
                 l.set("white_balance", JBool(m.whiteBalanceEnabled));
                 l.set("grayscale", JBool(m.correctionGrayscale.enabled));
-                l.set("desktop_gamma", JBool(isHDR && m.desktopGammaEnabled));
+                l.set("desktop_gamma", JBool(isHDR && m.desktopGammaEnabled && !m.dgHotkeyOff));   // as LayersJson
                 l.set("tonemap", JBool(isHDR && s.hdrColorCorrection.tonemap.enabled));
                 if (isHDR) {
                     // Desktop gamma's reference: the SDR white level (nits) recorded for this display — what
@@ -609,8 +755,11 @@ void HandleStateGet(JsonValue& result) {
                 l.set("bypass_grayscale", JBool(m.bypassGrayscale));
                 l.set("fald_temporal_closure", JNum((double)fs.clockClosure));   // temporal mode 3 "panel clock" (work guide C13)
                 l.set("fald_temporal_parity", JNum((double)fs.clockParity));
-                // starfield balancing (runtime.fald_starfield; work guide S1)
+                // starfield balancing (runtime.fald_starfield; work guide S1). fald_star_* = the STORED numbers; the ones in
+                // effect (STAR TUNING: AUTO takes five of them from the panel file) are fald_star_effective, set below.
                 l.set("fald_starfield", JBool(fs.star.enabled));
+                l.set("fald_star_auto", JBool(fs.star.autoTune));
+                stars.push_back({ key, fs.paramsPath, fs.star });
                 l.set("fald_star_even", JNum((double)fs.star.even));
                 l.set("fald_star_target_gain", JNum((double)fs.star.targetGain));
                 l.set("fald_star_target_sigma", JNum((double)fs.star.targetSigma));
@@ -681,6 +830,21 @@ void HandleStateGet(JsonValue& result) {
                 layers.set(key, l);
             }
         }
+    }
+    // The starfield numbers in effect: outside the settings lock, AUTO reads a panel file that is new or changed.
+    for (const StarRow& s : stars) {
+        const act::FaldStarEffective eff = act::FaldStarEffectiveOf(
+            s.star, s.star.autoTune ? act::FaldStarFactsForFile(s.paramsPath) : FaldStarPanelFacts{});
+        JsonValue e = JObj();
+        e.set("source", JStr(eff.source));   // "auto", "fallback" (AUTO without a usable panel file) or "custom"
+        e.set("keep_nits", JNum((double)eff.v.keepNits));
+        e.set("even_reach", JNum((double)eff.v.evenReach));
+        e.set("area_lo", JNum((double)eff.v.areaLo));
+        e.set("area_hi", JNum((double)eff.v.areaHi));
+        e.set("reach", JNum((double)eff.v.reach));
+        e.set("span", JNum((double)eff.v.span));
+        for (auto& kv : layers.members)
+            if (kv.first == s.key) kv.second.set("fald_star_effective", e);
     }
     result.set("mhc", mhc);
     result.set("runtime", runtime);
@@ -1123,6 +1287,10 @@ void DoEnterNeutral(const JsonValue& p, JsonValue& result, std::string& error) {
         mhc.hasPerChannelTRC = false;
         mhc.sourceIs1DCube = false;
         mhc.desktopGammaEnabled = false;
+        // ...and the desktop gamma hotkey's per-display off with it (runtime state; captured above like the rest): a
+        // session that switches desktop gamma on (layers.set) must get it on screen, not a setting that reads on
+        // under a leftover "off by the hotkey".
+        mhc.dgHotkeyOff = false;
         // The interface's stage bypasses: a build measures and installs whole layers (the capture
         // above keeps the user's switches for restore).
         mhc.bypassPrimaries = false;
@@ -1161,22 +1329,34 @@ void DoEnterNeutral(const JsonValue& p, JsonValue& result, std::string& error) {
         FaldTrace("EnterNeutral: identity MHC swap");
         identityName = ReplaceMhcProfileWithIdentity(mon, isHDR, identityPeak, removeName);
     }
+    // If DesktopLUT applied any experimental vendor HW 3D LUT in this process, clear it before neutral measurement.
+    ResetAllActiveHwLutSinks(false);
     FaldTrace("EnterNeutral: settings cleared, SaveSettings");
     SaveSettings();
     FaldTrace("EnterNeutral: UpdateMhcFlagsLive");
     UpdateMhcFlagsLive(mon);
-    // Synchronously clear any standing MHC stage and its live-layer need BEFORE ReapplyProcessing() evaluates
-    // LiveLayersNeeded(), so calibration.enter never leaves or re-injects a standing stage for the neutral display.
-    if (MhcFallbackEngaged()) ReconcileMhcFallback("calibration.enter");
-    FaldTrace("EnterNeutral: ReapplyProcessing");
-    ReapplyProcessing();
-    FaldTrace("EnterNeutral: ReapplyProcessing done");
-    GuiNotifySettingsChanged(mon);
-    // NOTE: dummy-ICC association is deferred to live bring-up; neutrality here comes from the
-    // identity-MHC swap above (when an MHC was active) + cleared layers, plus DLC's own `dispwin -c`.
-
+    // Mark calibration active BEFORE ReapplyProcessing() so LiveLayersNeeded() and UpdateDwmHookSharedConfig()
+    // suppress CP5 viewing/diagnostic modules and DWM_HOOK_GLOBAL_SDR_GAMMA22_HOOK on the very first transition
+    // (zero BoostSDRLuminance splice race, zero double eject/reinject flash). Roll back if an exception unwinds.
+    // The roll-back puts the session's own fields back as they were, not "inactive": this may be a RE-enter (another
+    // display or mode of a session that is already active). An unconditional active = false there ended a session
+    // whose displays were still neutral and whose captures were still held — nothing held the live layers off any
+    // more (the SDR gamma switch, the in-DWM modules, a suspend), and the next enter read as a fresh session.
+    bool calibCommitted = false;
+    struct CalibSessionFields {
+        bool active = false;
+        int monitor = -1;
+        std::wstring mode, dummyIcc, reason;
+        bool correctionsReset = false;
+    } calibBefore;
     {
         std::lock_guard<std::mutex> ck(g_calibMutex);
+        calibBefore.active = g_calib.active;
+        calibBefore.monitor = g_calib.monitor;
+        calibBefore.mode = g_calib.mode;
+        calibBefore.dummyIcc = g_calib.dummyIcc;
+        calibBefore.reason = g_calib.reason;
+        calibBefore.correctionsReset = g_calib.correctionsReset;
         g_calib.active = true;
         g_calib.monitor = mon;
         g_calib.mode = isHDR ? L"HDR" : L"SDR";
@@ -1184,6 +1364,41 @@ void DoEnterNeutral(const JsonValue& p, JsonValue& result, std::string& error) {
         g_calib.reason = reason;
         g_calib.correctionsReset = true;
     }
+    struct CalibActiveRollback {
+        bool& committed;
+        const CalibSessionFields& before;
+        ~CalibActiveRollback() {
+            if (!committed) {
+                std::lock_guard<std::mutex> ck(g_calibMutex);
+                g_calib.active = before.active;
+                g_calib.monitor = before.monitor;
+                g_calib.mode = before.mode;
+                g_calib.dummyIcc = before.dummyIcc;
+                g_calib.reason = before.reason;
+                g_calib.correctionsReset = before.correctionsReset;
+            }
+        }
+    } calibRollback{ calibCommitted, calibBefore };
+
+    // Synchronously clear any standing MHC stage and its live-layer need BEFORE ReapplyProcessing() evaluates
+    // LiveLayersNeeded(), so calibration.enter never leaves or re-injects a standing stage for the neutral display.
+    if (MhcFallbackEngaged()) ReconcileMhcFallback("calibration.enter");
+    FaldTrace("EnterNeutral: ReapplyProcessing");
+    ReapplyProcessing();
+    FaldTrace("EnterNeutral: ReapplyProcessing done");
+    if (g_dwmHookMode.load() && IsDwmHookActive())
+        UpdateDwmHookSharedConfig();
+    // SDR gamma 2.2 switched live through the hook: the session withdraws it (the publish above already carries no
+    // flag), and the DLL's eviction of its spliced shaders is waited for here, so the first patch is measured through
+    // stock DWM shaders — not whenever the next present happens to come. The machine is not told "stopped": the
+    // session is what holds it off, and calibration.exit lets it engage again. (A passive DLL cannot revert live: the
+    // warning below then says so, as before.)
+    DisengageCp4LiveSync(g_gui.hwndMain, 400, /*stopping=*/false);
+    GuiNotifySettingsChanged(mon);
+    // NOTE: dummy-ICC association is deferred to live bring-up; neutrality here comes from the
+    // identity-MHC swap above (when an MHC was active) + cleared layers, plus DLC's own `dispwin -c`.
+    calibCommitted = true;
+
     result.set("active", JBool(true));
     result.set("snapshot_id", JStr("calib-snapshot"));
     result.set("monitor", JNum(mon));
@@ -1191,6 +1406,10 @@ void DoEnterNeutral(const JsonValue& p, JsonValue& result, std::string& error) {
     result.set("dummy_icc_path", JStr(WideToUtf8(dummy)));
     result.set("corrections_reset", JBool(true));
     result.set("identity_profile", JStr(WideToUtf8(identityName)));
+    if (isHDR && IsDwmSdrGammaSplicedForCurrentDwm()) {
+        result.set("sdr_gamma_spliced_warning",
+                   JStr("BoostSDRLuminance is already spliced in the active dwm.exe shader cache; restart dwm.exe or sign out/in to restore stock SDR-in-HDR gamma"));
+    }
     // The session switched tone mapping off: the flags follow at once (a profile DLC installs bakes the panel's peak);
     // the swaps and overrides wait for calibration.exit.
     RequestWindowsToneMap(false);
@@ -1315,6 +1534,12 @@ void DoExitCalibration(const JsonValue& p, JsonValue& result, std::string& error
                     savedStopped = g_calib.savedUserStopped;
                     savedDg = g_calib.savedUserDesktopGamma;
                 }
+                // Clear calibration state BEFORE ReapplyProcessing() so user-configured CP5 modules resume
+                // in a single transition (zero double eject/reinject flash).
+                g_calib.active = false;
+                g_calib.correctionsReset = false;
+                g_calib.hasGlobalSnapshot = false;
+                g_calib.snapshots.Clear();
             }
             if (restoreGlobal) {
                 g_userDesktopGammaMode.store(savedDg);
@@ -1335,6 +1560,8 @@ void DoExitCalibration(const JsonValue& p, JsonValue& result, std::string& error
             restored = true;
         }
     }
+    // Safety cleanup: if any experimental vendor HW 3D LUT was applied during this run, restore it cleanly on exit.
+    ResetAllActiveHwLutSinks(false);
     {
         std::lock_guard<std::mutex> ck(g_calibMutex);
         g_calib.active = false;
@@ -1347,12 +1574,65 @@ void DoExitCalibration(const JsonValue& p, JsonValue& result, std::string& error
         // snapshot over the user's current setup.
         g_calib.snapshots.Clear();
     }
+    // On the apply path (restored == false), resume any user-configured CP5 DWM modules / SDR-gamma-2.2 flag
+    // that were suppressed during calibration (restore path already reconciled above after clearing g_calib.active).
+    if (!restored && g_dwmHookMode.load()) {
+        const float db = g_dwmHookDebandStrength.load();
+        const float wk = g_dwmHookWarmthKelvin.load();
+        const int am = g_dwmHookAnalysisMode.load();
+        const bool extraConfigured =
+            (std::isfinite(db) && db > 0.0f && AnyDxgiMonitorFp16()) ||
+            (std::isfinite(wk) && wk > 0.0f && std::fabs(wk - 6500.0f) >= 1.0f) ||
+            (am >= 1 && am <= 3);
+        // M3: Match processing.cpp's live-layer rule (keep hook resident while SDR Gamma 2.2 is opted in or spliced on HDR).
+        const bool sdrGammaNeeded =
+            (g_dwmHookSdrGamma22.load() || IsDwmSdrGammaSplicedForCurrentDwm()) && AnyDxgiMonitorHdr();
+        if (extraConfigured || sdrGammaNeeded) {
+            // A hook that is resident takes the modules' switches from the shared config: the publish below is all
+            // it needs. Only a hook that is NOT there (the session ran without it, or stopped it) is started — a
+            // Stop + Start under a healthy hook ejected and re-injected it at every calibration exit (a blink, the
+            // twin routing rolled again) for nothing.
+            if (!g_userStopped.load() && (!g_gui.isRunning || !IsDwmHookActive())) ReapplyProcessing();
+            UpdateDwmHookSharedConfig();
+        } else if (g_dwmHookSdrGamma22.load() && IsDwmHookActive()) {
+            UpdateDwmHookSharedConfig();
+        }
+    }
+    // SDR gamma 2.2 through the hook, apply path: the resident DLL may have attached WITHOUT its CreatePixelShader
+    // detour — injected during the session by a DLL that predates the arm-only flag (the session held the switch's
+    // flag back, and that DLL arms only on the flag itself). The live switch cannot engage through such a DLL: the
+    // machine would publish the flag, wait out its timeout and back off, the HDR MHC variants stepped aside meanwhile.
+    // One re-injection gives it an armed DLL. (The restore path above restarted the live layers already; a hook that
+    // is not resident was started above.)
+    // At most once in a row: a DLL that comes up unarmed from our own re-injection cannot arm on this system (a
+    // dwmcore it could not resolve, a diagnostic hook level) — another blink at every calibration.exit would not
+    // change that. A hook found armed at a later exit clears it. GUI thread (the pipe's commands run there).
+    bool cp4Reinjected = false;
+    {
+        static bool s_reinjectedForUnarmed = false;
+        const bool hookResident = !restored && g_dwmHookMode.load() && IsDwmHookActive();
+        const bool armed = hookResident && IsDwmHookSdrGammaArmed();
+        if (hookResident && armed) s_reinjectedForUnarmed = false;
+        if (hookResident && !armed && g_dwmHookSdrGamma22.load() && AnyDxgiMonitorHdr() &&
+            !g_sdrGammaHotkeyPaused.load(std::memory_order_acquire) && !g_userStopped.load() &&
+            !s_reinjectedForUnarmed) {
+            s_reinjectedForUnarmed = true;
+            std::cout << "[SDR gamma 2.2] calibration.exit: the resident DWM hook attached without its shader detour; "
+                         "re-injecting so the switch can engage" << std::endl;
+            ReapplyProcessing();
+            cp4Reinjected = true;
+        }
+    }
     // Desktop gamma waited for the session: catch up with the SDR white level now (debounced re-check).
     if (g_gui.hwndMain) SetTimer(g_gui.hwndMain, SDR_WHITE_CHECK_TIMER_ID, SDR_WHITE_CHECK_DEBOUNCE_MS, nullptr);
     // ...and the Windows tone map + refresh trim + MHC software fallback (held/restored for the session).
     RequestWindowsToneMap(true);
     RequestRefreshTrim();
     RequestMhcFallback();
+    // ...and SDR gamma 2.2 through the hook, withdrawn for the session: the live switch engages again (the HDR MHC
+    // variants step aside first, then the flag) on a restored snapshot and on the apply path alike. (After the
+    // re-injection above the start itself prepares the machine and its attach notice ticks it.)
+    if (!cp4Reinjected) TickCp4LiveStateMachine("calibration.exit");
     if (!restored) GuiNotifySettingsChanged(-1);
     result.set("active", JBool(false));
     result.set("restored", JBool(restored));
@@ -1381,7 +1661,10 @@ static void LayersJson(const MonitorSettings& s, bool isHDR, JsonValue& out) {
     const MHCSettings& m = isHDR ? s.hdrMHC : s.sdrMHC;
     out.set("white_balance", JBool(m.whiteBalanceEnabled));
     out.set("grayscale", JBool(m.correctionGrayscale.enabled));
-    out.set("desktop_gamma", JBool(isHDR && m.desktopGammaEnabled));
+    // What is applied, like the other layers: off while the desktop gamma hotkey holds this display off (dgHotkeyOff),
+    // although the setting is kept. A client that captures the layers, measures and restores them then restores what
+    // was on screen; desktop_gamma=true ends the hotkey's off (DoLayersSet).
+    out.set("desktop_gamma", JBool(isHDR && m.desktopGammaEnabled && !m.dgHotkeyOff));
     out.set("tonemap", JBool(isHDR && s.hdrColorCorrection.tonemap.enabled));
     const FaldSettings& fs = isHDR ? s.hdrColorCorrection.fald : s.sdrColorCorrection.fald;   // per mode
     out.set("fald", JBool(fs.enabled));
@@ -1476,7 +1759,15 @@ void DoLayersSet(const JsonValue& p, JsonValue& result, std::string& error) {
             }
             mhcChanged = true;
         }
-        if (hasDg && m.desktopGammaEnabled != dg) { m.desktopGammaEnabled = dg; mhcChanged = true; dgChanged = true; }
+        // Compare against the effective on-screen state (desktopGammaEnabled && !dgHotkeyOff) so asking for false
+        // while the hotkey already holds the display off is a clean no-op that preserves desktopGammaEnabled, while
+        // asking for true clears dgHotkeyOff and rebuilds with desktop gamma.
+        if (hasDg && ((m.desktopGammaEnabled && !m.dgHotkeyOff) != dg)) {
+            m.desktopGammaEnabled = dg;
+            m.dgHotkeyOff = false;
+            mhcChanged = true;
+            dgChanged = true;
+        }
         if (hasTm && ms.hdrColorCorrection.tonemap.enabled != tm) {
             ms.hdrColorCorrection.tonemap.enabled = tm;
             tmChanged = true;
@@ -1511,6 +1802,7 @@ void DoLayersSet(const JsonValue& p, JsonValue& result, std::string& error) {
                     m.whiteBalanceEnabled = prevMhc.whiteBalanceEnabled;
                     m.correctionGrayscale.enabled = prevMhc.correctionGrayscale.enabled;
                     m.desktopGammaEnabled = prevMhc.desktopGammaEnabled;
+                    m.dgHotkeyOff = prevMhc.dgHotkeyOff;
                     m.bypassPrimaries = prevMhc.bypassPrimaries;
                     m.bypassGrayscale = prevMhc.bypassGrayscale;
                 }
@@ -1527,7 +1819,8 @@ void DoLayersSet(const JsonValue& p, JsonValue& result, std::string& error) {
         {
             std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
             for (const auto& s : g_gui.monitorSettings) {
-                if (s.hdrMHC.enabled && s.hdrMHC.desktopGammaEnabled) { anyDg = true; break; }
+                // (a display the desktop gamma hotkey holds off does not count: act::ToggleDesktopGammaHotkey's rule)
+                if (s.hdrMHC.enabled && s.hdrMHC.desktopGammaEnabled && !s.hdrMHC.dgHotkeyOff) { anyDg = true; break; }
             }
         }
         g_userDesktopGammaMode.store(anyDg);
@@ -1617,9 +1910,11 @@ void DoLayersSet(const JsonValue& p, JsonValue& result, std::string& error) {
 
 void DoDisableAll(const JsonValue& /*p*/, JsonValue& result, std::string& /*error*/) {
     CleanupActiveGsLive();  // revert any in-flight grayscale live preview first
+    bool calibActive = false;
     {
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
         std::lock_guard<std::mutex> ck(g_calibMutex);
+        calibActive = g_calib.active;
         // If called inside a calibration session, snapshot any non-entered display before wiping
         // its runtime LUT/shader corrections so calibration.exit(restore_snapshot=true) restores it too.
         if (g_calib.active) {
@@ -1652,6 +1947,19 @@ void DoDisableAll(const JsonValue& /*p*/, JsonValue& result, std::string& /*erro
             s.sdrColorCorrection.fald.enabled = false;
         }
     }
+    // "All corrections off" includes what the hook draws besides the per-display layers: deband, warmth and the
+    // in-DWM analysis view each kept the hook resident and the picture altered after this answered
+    // corrections_enabled=false. Outside a calibration only: inside one the session already holds them off
+    // (IsCalibrationSessionActive), they are no part of its snapshot, and zeroing them here would lose the user's
+    // values for good at calibration.exit.
+    if (!calibActive) {
+        g_dwmHookDebandStrength.store(0.0f);
+        g_dwmHookWarmthKelvin.store(6500.0f);
+        g_dwmHookAnalysisMode.store(0);
+    }
+    // ...and a vendor hardware 3D LUT this process uploaded (the experimental scanout sinks): back to neutral. A no-op
+    // unless one was applied.
+    ResetAllActiveHwLutSinks(false);
     SaveSettings();
     if (MhcFallbackEngaged()) ReconcileMhcFallback("disable_all");
     ReapplyProcessing();
@@ -2203,36 +2511,43 @@ void DoFaldTemporal(const JsonValue& p, JsonValue& result, std::string& error) {
     result.set("settle_frames_60hz", JNum((double)(mode == FALD_TEMPORAL_PANEL ? FaldPanelClockSettleFrames(closure) : 0u)));
 }
 
-// runtime.fald_starfield {monitor, mode, enabled?, even?, target_gain?, target_sigma?, keep_nits?, even_reach?, cap_nits?, strength?,
-// area_lo?, area_hi?, peak_hi?, reach?, nb_lo?, nb_hi?}: starfield balancing (EXPERIMENT, default off; work guide S1,
+// runtime.fald_starfield {monitor, mode, enabled?, auto?, even?, target_gain?, target_sigma?, keep_nits?, even_reach?, cap_nits?,
+// strength?, area_lo?, area_hi?, peak_hi?, reach?, nb_lo?, nb_hi?}: starfield balancing (EXPERIMENT, default off; work guide S1,
 // reference DLC dlc/fald/starfield.py). Partial updates; persisted per mode (the GUI row sets both modes). Every value
 // is validated BEFORE anything is stored; error texts are mirrored by the DLC mock word for word. `lift` was retired
 // 2026-10-26 (the starfield only pulls peaks down): a request that still sends it is refused, not silently ignored.
+// auto = the interface's STAR TUNING (the numbers in the reply are the STORED ones; state.get fald_star_effective has the
+// ones in effect). AUTO governs keep_nits, even_reach, area_lo, area_hi and reach: true with one of them is an error, one of
+// them without `auto` switches to CUSTOM (clients older than AUTO keep their numbers), false alone starts CUSTOM from the
+// AUTO numbers while the stored five are still the v1 defaults (act::SetFaldStarAuto, as the interface does).
 void DoFaldStarfield(const JsonValue& p, JsonValue& result, std::string& error) {
     int mon; bool isHDR;
     if (!ParseMonitorMode(p, mon, isHDR, error)) return;
-    struct NumKey { const char* name; double lo, hi; bool integer; const char* text; };
+    struct NumKey { const char* name; double lo, hi; bool integer; const char* text; bool governed; };   // governed: by AUTO
     static const NumKey keys[] = {
-        { "even", 0.0, 1.0, false, "even must be 0..1" },
-        { "target_gain", 0.05, 2.0, false, "target_gain must be 0.05..2" },
-        { "even_reach", 0.0, (double)FALD_STAR_EVEN_REACH_MAX, true, "even_reach must be an integer 0..12" },
-        { "cap_nits", 0.0, 10000.0, false, "cap_nits must be 0..10000 (0 = none)" },
-        { "strength", 0.0, 1.0, false, "strength must be 0..1" },
-        { "area_lo", 0.0, 1.0e6, false, "area_lo must be 0..1000000 px^2" },
-        { "area_hi", 0.0, 1.0e6, false, "area_hi must be 0..1000000 px^2" },
-        { "peak_hi", 0.0, 10000.0, false, "peak_hi must be 0..10000 (0 = no limit)" },
-        { "reach", 0.0, (double)FALD_STAR_REACH_MAX, true, "reach must be an integer 0..4" },
-        { "nb_lo", 0.0, 1.0, false, "nb_lo must be 0..1" },
-        { "nb_hi", 0.0, 1.0, false, "nb_hi must be 0..1" },
-        { "target_sigma", 0.0, 4.0, false, "target_sigma must be 0..4" },
-        { "keep_nits", 0.0, 10000.0, false, "keep_nits must be 0..10000 (0 = no floor)" },
+        { "even", 0.0, 1.0, false, "even must be 0..1", false },
+        { "target_gain", 0.05, 2.0, false, "target_gain must be 0.05..2", false },
+        { "even_reach", 0.0, (double)FALD_STAR_EVEN_REACH_MAX, true, "even_reach must be an integer 0..12", true },
+        { "cap_nits", 0.0, 10000.0, false, "cap_nits must be 0..10000 (0 = none)", false },
+        { "strength", 0.0, 1.0, false, "strength must be 0..1", false },
+        { "area_lo", 0.0, 1.0e6, false, "area_lo must be 0..1000000 px^2", true },
+        { "area_hi", 0.0, 1.0e6, false, "area_hi must be 0..1000000 px^2", true },
+        { "peak_hi", 0.0, 10000.0, false, "peak_hi must be 0..10000 (0 = no limit)", false },
+        { "reach", 0.0, (double)FALD_STAR_REACH_MAX, true, "reach must be an integer 0..4", true },
+        { "nb_lo", 0.0, 1.0, false, "nb_lo must be 0..1", false },
+        { "nb_hi", 0.0, 1.0, false, "nb_hi must be 0..1", false },
+        { "target_sigma", 0.0, 4.0, false, "target_sigma must be 0..4", false },
+        { "keep_nits", 0.0, 10000.0, false, "keep_nits must be 0..10000 (0 = no floor)", true },
     };
     const size_t nKeys = sizeof(keys) / sizeof(keys[0]);
     const JsonValue* en = p.find("enabled");
     if (en && en->type != JsonValue::Bool) { error = "enabled must be a boolean"; return; }
+    const JsonValue* au = p.find("auto");
+    if (au && au->type != JsonValue::Bool) { error = "auto must be a boolean"; return; }
     if (p.find("lift")) { error = "lift was retired: the starfield only pulls peaks down"; return; }
     const JsonValue* vals[sizeof(keys) / sizeof(keys[0])] = {};
-    bool any = (en != nullptr);
+    bool any = (en != nullptr || au != nullptr);
+    bool governed = false;
     for (size_t i = 0; i < nKeys; i++) {
         const JsonValue* v = p.find(keys[i].name);
         if (!v || v->type == JsonValue::Null) continue;
@@ -2241,17 +2556,33 @@ void DoFaldStarfield(const JsonValue& p, JsonValue& result, std::string& error) 
             error = keys[i].text; return;
         }
         vals[i] = v; any = true;
+        governed = governed || keys[i].governed;
     }
     if (!any) {
-        error = "missing parameter: enabled, even, target_gain, target_sigma, keep_nits, even_reach, cap_nits, strength, area_lo, area_hi, peak_hi, reach, nb_lo or nb_hi";
+        error = "missing parameter: enabled, even, target_gain, target_sigma, keep_nits, even_reach, cap_nits, strength, area_lo, area_hi, peak_hi, reach, nb_lo, nb_hi or auto";
         return;
+    }
+    if (au && au->b && governed) { error = "auto cannot be combined with keep_nits, even_reach, area_lo, area_hi or reach"; return; }
+    // `auto: false` alone may start from the AUTO numbers: this mode's panel file, read outside the settings lock.
+    std::wstring factsPath;
+    FaldStarPanelFacts facts;
+    if (au && !au->b && !governed) {
+        {
+            std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+            const MonitorSettings& ms = g_gui.monitorSettings[mon];
+            factsPath = isHDR ? ms.hdrColorCorrection.fald.paramsPath : ms.sdrColorCorrection.fald.paramsPath;
+        }
+        facts = act::FaldStarFactsForFile(factsPath);
     }
     FaldStarfieldSettings out;
     {
         std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
         FaldSettings& fs = isHDR ? g_gui.monitorSettings[mon].hdrColorCorrection.fald : g_gui.monitorSettings[mon].sdrColorCorrection.fald;
-        FaldStarfieldSettings st = fs.star;
+        FaldSettings next = fs;
+        FaldStarfieldSettings& st = next.star;
         if (en) st.enabled = en->b;
+        if (governed) st.autoTune = false;
+        else if (au) act::SetFaldStarAuto(next, au->b, fs.paramsPath == factsPath ? facts : FaldStarPanelFacts{});
         float* fdst[] = { &st.even, &st.targetGain, nullptr, &st.capNits, &st.strength, &st.areaLo, &st.areaHi,
                           &st.peakHi, nullptr, &st.nbLo, &st.nbHi, &st.targetSigma, &st.keepNits };
         for (size_t i = 0; i < nKeys; i++) {
@@ -2271,6 +2602,7 @@ void DoFaldStarfield(const JsonValue& p, JsonValue& result, std::string& error) 
     FaldPropagate(mon, isHDR);
     result.set("monitor_mode", JStr(MonitorModeKey(mon, isHDR)));
     result.set("enabled", JBool(out.enabled));
+    result.set("auto", JBool(out.autoTune));
     result.set("even", JNum((double)out.even));
     result.set("target_gain", JNum((double)out.targetGain));
     result.set("target_sigma", JNum((double)out.targetSigma));
@@ -2339,6 +2671,101 @@ void DoFaldDump(const JsonValue& p, std::shared_ptr<void> clientToken, JsonValue
     result.set("note", JStr("written by the render thread on the next frame the FALD layer runs; look for fald_dump.txt"));
 }
 
+// --- Live 3D LUT delivery over the pipe: the bounded wait for the hook's answer ---
+// runtime.set_3dlut / clear_3dlut answer "live" as soon as the delivery is SENT. A client (DLC) then measures — and
+// during a calibration nothing else ever noticed a delivery the hook refused or never answered (the GUI's own
+// fallback re-injection is held while the live layers are busy, which a calibration is): the run read patches through
+// the old cube. So the handlers leave an internal marker in their result, and Dispatch — on the pipe's worker thread,
+// never the GUI thread (the same shape as hook.set_routing's `_settle_written`) — waits for the hook's answer:
+//   applied / cleared  -> "live", after the delivery's full-screen recompose has finished (no read mid-flash)
+//   refused / no answer in kLutAckWaitMs -> the old path, a re-injection with the cube staged, marshalled to the GUI
+//                         thread as the internal command kLutReinjectMethod; the answer says "reinject", generation 0
+const char* const kLutAckMarker = "_lut_ack";
+const char* const kLutReinjectMethod = "_internal.lut_reinject";   // never a client's: not a mutating method, so
+                                                                   // Dispatch answers a client "unknown method"
+const int kLutAckWaitMs = 600;        // the hook answers within a present or two of the recompose (about 150-250 ms)
+const int kLutAckPollMs = 15;
+const int kLutRecomposeWaitMs = 300;  // the recompose window is up for about 100 ms
+
+void SetLutAckMarker(JsonValue& result, int mon, bool isHDR, uint32_t gen) {
+    if (gen == 0 || mon < 0 || mon >= (int)g_gui.monitors.size()) return;
+    MONITORINFO mi = { sizeof(mi) };
+    if (!GetMonitorInfo(g_gui.monitors[mon], &mi)) return;   // (GUI thread: the delivery just resolved the same one)
+    JsonValue m = JObj();
+    m.set("left", JNum((double)mi.rcMonitor.left));
+    m.set("top", JNum((double)mi.rcMonitor.top));
+    m.set("hdr", JBool(isHDR));
+    m.set("gen", JNum((double)gen));
+    result.set(kLutAckMarker, m);
+}
+
+// Takes the marker out of `result` (it never reaches a client). False = there was none.
+bool TakeLutAckMarker(JsonValue& result, int& left, int& top, bool& hdr, uint32_t& gen) {
+    for (size_t i = 0; i < result.members.size(); i++) {
+        if (result.members[i].first != kLutAckMarker) continue;
+        const JsonValue m = result.members[i].second;
+        result.members.erase(result.members.begin() + (ptrdiff_t)i);
+        const JsonValue* h = m.find("hdr");
+        const JsonValue* g = m.find("gen");
+        if (!m.tryGetInt("left", left) || !m.tryGetInt("top", top) || !h || h->type != JsonValue::Bool ||
+            !g || g->type != JsonValue::Num || !(g->num >= 1.0) || !(g->num <= 4294967295.0))
+            return false;
+        hdr = h->b;
+        gen = (uint32_t)g->num;
+        return true;
+    }
+    return false;
+}
+
+void ReplaceResultMember(JsonValue& result, const char* key, JsonValue v) {
+    for (auto& kv : result.members)
+        if (kv.first == key) { kv.second = std::move(v); return; }
+    result.set(key, std::move(v));
+}
+
+// GUI thread (kLutReinjectMethod): a live 3D LUT delivery was refused or not answered in time. The re-injection that
+// stages the cube, unless the hook's answer arrived meanwhile or a re-injection has already put the wanted set in.
+// Allowed during a calibration (the session's own cube swap asked for it): ReapplyProcessing, not the live-layer
+// reconcile, which holds while the live layers are busy.
+void DoLutLiveReinject(const JsonValue& p, JsonValue& result, std::string& error) {
+    int left = 0, top = 0;
+    const JsonValue* h = p.find("hdr");
+    const JsonValue* g = p.find("gen");
+    if (!p.tryGetInt("left", left) || !p.tryGetInt("top", top) || !h || h->type != JsonValue::Bool ||
+        !g || g->type != JsonValue::Num || !(g->num >= 1.0) || !(g->num <= 4294967295.0)) {
+        error = "internal: malformed live 3D LUT fallback";
+        return;
+    }
+    const uint32_t gen = (uint32_t)g->num;
+    const uint32_t st = DwmHookLutAckStatus(left, top, h->b, gen);
+    if (st == DWM_HOOK_LUT_ACK_APPLIED || st == DWM_HOOK_LUT_ACK_CLEARED) {
+        result.set("reinjected", JBool(false));   // the answer came in while this command was queued
+        return;
+    }
+    // Give the delivery up (a pending one is closed as failed: the injected set names the previous cube again). False
+    // = nothing to give up: applied in this very moment, replaced by a later delivery, or gone with a hook that was
+    // torn down since — then a hook that is resident with the wanted set already has the cube staged (a display
+    // change or the watchdog re-injected meanwhile) and a second re-injection would only blink.
+    const bool failedLive = AbandonDwmHookLutDelivery(left, top, h->b, gen);
+    if (!failedLive) {
+        const uint32_t now = DwmHookLutAckStatus(left, top, h->b, gen);
+        if (now == DWM_HOOK_LUT_ACK_APPLIED || now == DWM_HOOK_LUT_ACK_CLEARED) {
+            result.set("reinjected", JBool(false));
+            return;
+        }
+    }
+    const bool alreadyStaged = !failedLive && g_gui.isRunning && IsDwmHookActive() &&
+                               DwmHookResidentWith(DesiredDwmHookStagingSet());
+    if (!alreadyStaged) {
+        std::cout << "[Calibration IPC] live 3D LUT delivery (gen " << gen << ") "
+                  << (st == DWM_HOOK_LUT_ACK_REFUSED ? "refused" : "not acknowledged in time")
+                  << ": re-injecting the DWM hook with the cube staged" << std::endl;
+        TakeDwmHookLutFallback();   // the full re-injection below stages every display's cube: nothing stays owed
+        ReapplyProcessing();
+    }
+    result.set("reinjected", JBool(true));
+}
+
 void DoSet3dlut(const JsonValue& p, JsonValue& result, std::string& error) {
     int mon; bool isHDR;
     if (!ParseMonitorMode(p, mon, isHDR, error)) return;
@@ -2353,22 +2780,39 @@ void DoSet3dlut(const JsonValue& p, JsonValue& result, std::string& error) {
             return;
         }
     }
-    MonitorSettingsPin pin;
+    uint32_t liveGen = 0;
+    bool live = false;
     {
-        std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
-        if (mon < 0 || mon >= (int)g_gui.monitorSettings.size()) { error = "monitor index out of range"; return; }
-        MonitorSettings& ms = g_gui.monitorSettings[mon];
-        if (isHDR) ms.hdrPath = cube; else ms.sdrPath = cube;
-        (isHDR ? ms.hdrLutBypass : ms.sdrLutBypass) = false;   // a pipe apply makes its cube live
+        MonitorSettingsPin pin;
+        {
+            std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+            if (mon < 0 || mon >= (int)g_gui.monitorSettings.size()) { error = "monitor index out of range"; return; }
+            MonitorSettings& ms = g_gui.monitorSettings[mon];
+            if (isHDR) ms.hdrPath = cube; else ms.sdrPath = cube;
+            (isHDR ? ms.hdrLutBypass : ms.sdrLutBypass) = false;   // a pipe apply makes its cube live
+        }
+        SaveSettings();
+        // A pipe apply resumes suspended live layers, on BOTH paths and before either is chosen: the re-injection
+        // path always did (ReapplyProcessing), the live path did not — a pipeline something started while the user
+        // had it suspended (a routing swap, a preview) took the cube live and was then stopped by the reconcile below.
+        act::ResumeLiveLayersForPipe();
+        if (g_gui.isRunning && g_dwmHookMode.load() && IsDwmHookActive() &&
+            LutFileChangedLive(mon, isHDR, &liveGen)) {
+            live = true;
+        } else {
+            ReapplyProcessing();
+        }
+        // The interface shows the pipe-applied path (mutating methods run on the GUI thread, via WM_CALIB_CMD).
+        GuiNotifySettingsChanged(mon);
     }
-    SaveSettings();
-    ReapplyProcessing();
-    // The interface shows the pipe-applied path (mutating methods run on the GUI thread, via WM_CALIB_CMD).
-    GuiNotifySettingsChanged(mon);
+    if (live) act::ReconcileLiveLayers("pipe 3D LUT live");
     JsonValue rt = JObj();
     rt.set("cube_path", JStr(WideToUtf8(cube)));
     result.set("monitor_mode", JStr(MonitorModeKey(mon, isHDR)));
+    result.set("hook_delivery", JStr(live ? "live" : (g_dwmHookMode.load() && g_gui.isRunning ? "reinject" : "none")));
+    result.set("hook_gen", JNum((double)liveGen));
     result.set("runtime", rt);
+    if (live) SetLutAckMarker(result, mon, isHDR, liveGen);   // Dispatch waits for the hook's answer off this thread
 }
 
 // hook.set_routing {action: swap|confirm|clear|assign|identify, monitor?, entries?} — see BuildHookStateJson.
@@ -2464,18 +2908,52 @@ void DoHookSetRouting(const JsonValue& p, JsonValue& result, std::string& error)
 void DoClear3dlut(const JsonValue& p, JsonValue& result, std::string& error) {
     int mon; bool isHDR;
     if (!ParseMonitorMode(p, mon, isHDR, error)) return;
-    MonitorSettingsPin pin;
+    uint32_t liveGen = 0;
+    bool live = false;
+    bool stopOnly = false;   // the cube was the last live-layer need: stop, deliver nothing
     {
-        std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
-        if (mon < 0 || mon >= (int)g_gui.monitorSettings.size()) { error = "monitor index out of range"; return; }
-        MonitorSettings& ms = g_gui.monitorSettings[mon];
-        if (isHDR) ms.hdrPath.clear(); else ms.sdrPath.clear();
+        MonitorSettingsPin pin;
+        {
+            std::lock_guard<std::mutex> lk(g_monitorSettingsMutex);
+            if (mon < 0 || mon >= (int)g_gui.monitorSettings.size()) { error = "monitor index out of range"; return; }
+            MonitorSettings& ms = g_gui.monitorSettings[mon];
+            if (isHDR) ms.hdrPath.clear(); else ms.sdrPath.clear();
+        }
+        SaveSettings();
+        // The cube was the last live-layer need: nothing is delivered. The reconcile stops the live layers (the hook
+        // is ejected), and the answer says so — "none", generation 0. It used to send a live clear first and answer
+        // "live" with a generation the hook, ejected a moment later, never acknowledged, leaving the delivery's
+        // 150 ms recompose to flash over a desktop nothing shades any more. (Never during a calibration or a live
+        // edit — the live layers are busy then, the reconcile would only defer — so that case goes live as before.)
+        // (act::LiveLayersBusy with this function's own settings pin left out: the pin is released before the
+        // reconcile runs, below.)
+        const bool busyElsewhere = IsProcessingTransitionActive() || g_monitorSettingsPins > 1 ||
+                                   g_mhcEditDialogOpen.load() || IsCalibrationOrLiveEditActive();
+        stopOnly = !LiveLayersNeeded() && !busyElsewhere;
+        if (stopOnly) {
+            // decided; the reconcile runs once the pin is gone
+        } else if (g_gui.isRunning && g_dwmHookMode.load() && IsDwmHookActive() &&
+                   LutFileChangedLive(mon, isHDR, &liveGen)) {
+            live = true;
+        } else {
+            ReapplyProcessing();
+        }
+        GuiNotifySettingsChanged(mon);
     }
-    SaveSettings();
-    ReapplyProcessing();
-    GuiNotifySettingsChanged(mon);
+    if (stopOnly) {
+        act::ReconcileLiveLayers("pipe 3D LUT clear");
+        result.set("monitor_mode", JStr(MonitorModeKey(mon, isHDR)));
+        result.set("hook_delivery", JStr("none"));
+        result.set("hook_gen", JNum(0.0));
+        result.set("runtime", JObj());
+        return;
+    }
+    if (live) act::ReconcileLiveLayers("pipe 3D LUT clear live");
     result.set("monitor_mode", JStr(MonitorModeKey(mon, isHDR)));
+    result.set("hook_delivery", JStr(live ? "live" : (g_dwmHookMode.load() && g_gui.isRunning ? "reinject" : "none")));
+    result.set("hook_gen", JNum((double)liveGen));
     result.set("runtime", JObj());
+    if (live) SetLutAckMarker(result, mon, isHDR, liveGen);   // Dispatch waits for the hook's answer off this thread
 }
 
 // Runtime (shader) grayscale tweak = DesktopLUT's main-GUI grayscale-correction
@@ -2656,6 +3134,91 @@ bool IsMutatingMethod(const std::string& m) {
            m.rfind("hook.", 0) == 0;       // set_routing (re-injects => GUI thread)
 }
 
+// Pipe worker thread: one bounded wait that the server's stop event cuts short. True = the server is stopping.
+static bool PipeWaitOrStopped(int ms) {
+    if (g_stopEvent) return WaitForSingleObject(g_stopEvent, (DWORD)ms) == WAIT_OBJECT_0;
+    Sleep((DWORD)ms);
+    return false;
+}
+
+// Pipe worker thread: runs one command on the GUI thread (WM_CALIB_CMD) and waits for it, exactly as Dispatch does
+// for a client's mutating method. False = it did not complete (`error` says why; the outcome is then unknown).
+static bool RunGuiCommandFromPipe(const std::string& method, const JsonValue& params, JsonValue& result, std::string& error) {
+    if (!g_gui.hwndMain) { error = "GUI window not available"; return false; }
+    auto call = std::make_shared<CalibGuiCall>();
+    call->method = method;
+    call->params = params;
+    uint64_t id;
+    {
+        std::lock_guard<std::mutex> lk(g_guiCallsMutex);
+        id = g_nextGuiCallId++;
+        g_guiCalls[id] = call;
+    }
+    DWORD w = WAIT_FAILED;
+    const bool posted = call->doneEvent && PostMessageW(g_gui.hwndMain, WM_CALIB_CMD, (WPARAM)id, 0);
+    if (posted) {
+        HANDLE waits[2] = { call->doneEvent, g_stopEvent };
+        w = WaitForMultipleObjects(g_stopEvent ? 2 : 1, waits, FALSE, kGuiTimeoutMs);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_guiCallsMutex);   // a still-queued WM_CALIB_CMD finds nothing and runs nothing
+        g_guiCalls.erase(id);
+    }
+    if (call->done.load(std::memory_order_acquire)) {
+        result = std::move(call->result);
+        error = call->error;
+        return error.empty();
+    }
+    if (!posted) error = "GUI thread did not accept the command";
+    else if (w == WAIT_OBJECT_0 + 1) error = "calibration control was disarmed";
+    else error = "GUI thread did not respond in time";
+    return false;
+}
+
+// Pipe worker thread, after runtime.set_3dlut / clear_3dlut answered "live" (see kLutAckMarker): the hook's answer on
+// delivery `gen`, waited for at most kLutAckWaitMs. Rewrites `hook_delivery` / `hook_gen` in `result` when the
+// delivery did not go through live, and sets `error` only when the cube's state is left unknown.
+static void SettleLiveLutDelivery(int left, int top, bool hdr, uint32_t gen, JsonValue& result, std::string& error) {
+    uint32_t st = DWM_HOOK_LUT_ACK_NONE;
+    for (int waited = 0; waited < kLutAckWaitMs; waited += kLutAckPollMs) {
+        st = DwmHookLutAckStatus(left, top, hdr, gen);
+        if (st != DWM_HOOK_LUT_ACK_NONE) break;
+        if (PipeWaitOrStopped(kLutAckPollMs)) return;   // the server is stopping: answer what is known
+    }
+    if (st == DWM_HOOK_LUT_ACK_NONE) st = DwmHookLutAckStatus(left, top, hdr, gen);   // the last poll's sleep counts too
+
+    bool appliedLive = (st == DWM_HOOK_LUT_ACK_APPLIED || st == DWM_HOOK_LUT_ACK_CLEARED);
+    if (!appliedLive) {
+        // Refused, or no answer in time (a display that presents nothing: off, occluded, a game's in VRR passthrough;
+        // or a hook that is not well): the re-injection with the cube staged, on the GUI thread. Allowed during a
+        // calibration: this is the session's own cube swap.
+        JsonValue fp = JObj();
+        fp.set("left", JNum((double)left));
+        fp.set("top", JNum((double)top));
+        fp.set("hdr", JBool(hdr));
+        fp.set("gen", JNum((double)gen));
+        JsonValue fr = JObj();
+        std::string ferr;
+        if (!RunGuiCommandFromPipe(kLutReinjectMethod, fp, fr, ferr)) {
+            error = "the DWM hook did not acknowledge the live 3D LUT delivery and the fallback re-injection did not "
+                    "complete (" + ferr + "); re-read state";
+            return;
+        }
+        const JsonValue* re = fr.find("reinjected");
+        if (re && re->type == JsonValue::Bool && re->b) {
+            const bool hookRuns = g_dwmHookMode.load() && g_gui.isRunning.load();
+            ReplaceResultMember(result, "hook_delivery", JStr(hookRuns ? "reinject" : "none"));
+            ReplaceResultMember(result, "hook_gen", JNum(0.0));
+            return;
+        }
+        appliedLive = true;   // the hook's answer arrived while the fallback was queued: live after all
+    }
+    // Applied: the delivery's one full-screen recompose (a 1/255-alpha topmost window for about 100 ms) may still be
+    // up. Hand the answer back once it is down, so a meter read never starts inside the flash.
+    for (int waited = 0; waited < kLutRecomposeWaitMs && DesktopRecomposePending(); waited += kLutAckPollMs)
+        if (PipeWaitOrStopped(kLutAckPollMs)) return;
+}
+
 // ===========================================================================
 // Dispatch
 // ===========================================================================
@@ -2754,6 +3317,13 @@ std::string Dispatch(const std::string& request) {
                             result = std::move(clean);
                         }
                     }
+                    // runtime.set_3dlut / clear_3dlut sent a cube to the resident hook live: wait, bounded and off
+                    // the GUI thread, for the hook's answer (see kLutAckMarker). The marker never reaches the client.
+                    int ackLeft = 0, ackTop = 0;
+                    bool ackHdr = false;
+                    uint32_t ackGen = 0;
+                    if (TakeLutAckMarker(result, ackLeft, ackTop, ackHdr, ackGen) && error.empty())
+                        SettleLiveLutDelivery(ackLeft, ackTop, ackHdr, ackGen, result, error);
                 } else if (!posted) {
                     error = "GUI thread did not accept the command";
                 } else if (w == WAIT_OBJECT_0 + 1) {
@@ -3078,6 +3648,10 @@ void AbortCalibrationSession() {
     }
     GuiNotifySettingsChanged(-1);
     StopCalibrationIpcServer();
+    // This abort also serves any request that arrived while it ran: the exit above pumps messages, and an Abort
+    // clicked then found g_inCalibGuiCmd set (by this very call) and only left the flag. Left standing, the flag ran
+    // a second abort at the end of the NEXT pipe command — of a new session the user had armed since.
+    g_pendingAbortCalibration = false;
 }
 
 bool IsCalibrationOrLiveEditActive() {
@@ -3201,6 +3775,7 @@ LRESULT HandleCalibrationGuiCommand(WPARAM wParam, LPARAM /*lParam*/) {
             else if (m == "runtime.fald_temporal") DoFaldTemporal(params, result, error);
             else if (m == "runtime.fald_starfield") DoFaldStarfield(params, result, error);
             else if (m == "hook.set_routing") DoHookSetRouting(params, result, error);
+            else if (m == kLutReinjectMethod) DoLutLiveReinject(params, result, error);   // internal (SettleLiveLutDelivery)
             else if (m == "runtime.set_grayscale_tweak") DoSetGrayscaleTweak(params, result, error);
             else if (m == "runtime.disable_grayscale_tweak") DoDisableGrayscaleTweak(params, result, error);
             else error = "unknown method: " + m;

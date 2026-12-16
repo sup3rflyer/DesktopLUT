@@ -11,6 +11,7 @@
 #include "mhc.h"
 #include "mhc_fallback.h"
 #include "displayconfig.h"
+#include "dwm_inject.h"
 #include <mutex>
 #include <map>
 #include <commctrl.h>
@@ -579,7 +580,29 @@ bool BuildMHC2ParamsForPerm(const MHCSettings& mhc, bool isHDR, int monitorIndex
     return true;
 }
 
-uint8_t ComputeMhcPermutation(const MHCSettings& mhc, bool isHDR) {
+// DWM applies SDR gamma 2.2 itself on display `monitorIndex` (-1 = no particular display), so no HDR variant with
+// desktop gamma belongs on its scanout: BoostSDRLuminance is spliced in this dwm.exe, or the live switch is handing
+// over (Cp4HoldsMhcDesktopGamma: from before the flag is published until the splice is confirmed gone). Except under
+// the mixed HDR + ACM SDR guard, for an HDR display whose Windows SDR white level is <= 81 nits: the DLL's guarded
+// template (2.2 only where SDRBoost > 1.001) leaves that display stock, and its MHC desktop gamma is the only gamma
+// it gets.
+// The user's pause of the per-surface switch (the desktop gamma hotkey / the title switch while DWM HOOK + SDR GAMMA
+// 2.2 are on: g_sdrGammaHotkeyPaused) is part of the plan itself: paused means stock sRGB on every display, so no
+// variant with desktop gamma belongs anywhere — the guard's keep mask included (that display is paused too). The pause
+// used to be expressed by clearing g_userDesktopGammaMode, which every later reader of that flag (a display change's
+// settings re-attach, the whitelist, a new bake) could undo or misread.
+static bool SdrGammaUserPaused() {
+    return g_sdrGammaHotkeyPaused.load(std::memory_order_acquire) && g_dwmHookMode.load() && g_dwmHookSdrGamma22.load();
+}
+
+static bool SdrGammaKeepsMhcDgOut(int monitorIndex) {
+    if (SdrGammaUserPaused()) return true;
+    if (!IsDwmSdrGammaSplicedForCurrentDwm() && !Cp4HoldsMhcDesktopGamma()) return false;
+    if (monitorIndex >= 0 && monitorIndex < 32 && ((Cp4AcmGuardKeepDgMask() >> monitorIndex) & 1u)) return false;
+    return true;
+}
+
+uint8_t ComputeMhcPermutation(const MHCSettings& mhc, bool isHDR, int monitorIndex) {
     uint8_t perm = 0;
 
     // WB: enabled AND not D65 (within tolerance) AND meaningful gains
@@ -590,9 +613,12 @@ uint8_t ComputeMhcPermutation(const MHCSettings& mhc, bool isHDR) {
             perm |= MHCSettings::PERM_WB;
     }
 
-    // DG: HDR only
-    if (isHDR && mhc.desktopGammaEnabled)
-        perm |= MHCSettings::PERM_DG;
+    // DG: HDR only — suppressed when the current dwm.exe PID has spliced BoostSDRLuminance (double-gamma interlock),
+    // or the live switch holds it out (SdrGammaKeepsMhcDgOut). Callers that know the display index pass it directly
+    // (L1: avoids unlocked monitorSettings traversal and keeps mhcCopy bakes ACM-guard aware).
+    if (isHDR && mhc.desktopGammaEnabled && !mhc.dgHotkeyOff) {
+        if (!SdrGammaKeepsMhcDgOut(monitorIndex)) perm |= MHCSettings::PERM_DG;
+    }
 
     // GS: correction grayscale with actual data
     if (mhc.correctionGrayscale.enabled && !mhc.correctionGrayscale.points.empty())
@@ -821,8 +847,31 @@ static std::mutex g_mhcSwapMutex;
 static bool SwapMhcToPermutationLocked(int monitorIndex, bool isHDR, uint8_t newPerm) {
     // Callers flip single bits on the active permutation; a bypassed stage keeps its bits clear.
     newPerm = NormalizeMhcPerm(newPerm);
+    // Double-gamma interlock, in the one place every swap passes (SwapMhcPermBits, SwapDgAll, MhcSetDesktopGamma,
+    // RetryDgSwap, the whitelist, the Windows tone map's bit): while this dwm.exe has BoostSDRLuminance spliced, SDR
+    // content already gets gamma 2.2 inside DWM, so no HDR variant with desktop gamma baked in may go on scanout.
+    // The swap lands on the same variant without the bit (the setting itself, desktopGammaEnabled, is untouched:
+    // ReconcileMhcDesktopGammaPerm puts the bit back when the splice is gone).
+    // The user's pause of the per-surface switch keeps it out the same way (stock sRGB everywhere until resumed).
+    if (isHDR && (newPerm & MHCSettings::PERM_DG) != 0 && SdrGammaKeepsMhcDgOut(monitorIndex)) {
+        newPerm = NormalizeMhcPerm(static_cast<uint8_t>(newPerm & ~MHCSettings::PERM_DG));
+        std::cout << "MHC perm: desktop gamma left out for monitor " << monitorIndex
+                  << (SdrGammaUserPaused()
+                          ? " (per-surface SDR gamma 2.2 is paused by the user: stock sRGB until resumed)"
+                          : " (DWM applies SDR gamma 2.2 itself: BoostSDRLuminance is spliced or being switched on)")
+                  << std::endl;
+    }
     // Ensure the target variant exists
     if (!EnsureMhcPermProfile(monitorIndex, isHDR, newPerm)) return false;
+
+    // Re-check after EnsureMhcPermProfile: baking a missing variant can take tens of milliseconds, during which
+    // CP4 Arming/Engaging (or user pause) may have engaged the double-gamma hold.
+    if (isHDR && (newPerm & MHCSettings::PERM_DG) != 0 && SdrGammaKeepsMhcDgOut(monitorIndex)) {
+        newPerm = NormalizeMhcPerm(static_cast<uint8_t>(newPerm & ~MHCSettings::PERM_DG));
+        std::cout << "MHC perm: desktop gamma left out for monitor " << monitorIndex
+                  << " (interlock engaged during variant bake)" << std::endl;
+        if (!EnsureMhcPermProfile(monitorIndex, isHDR, newPerm)) return false;
+    }
 
     DisplayInfo displayInfo;
     if (!GetDisplayInfoForMonitor(monitorIndex, displayInfo)) return false;
@@ -1121,8 +1170,8 @@ static bool SwapDgAll(bool dgEnabled) {
             if (i >= (int)g_gui.monitorSettings.size()) break;
             auto& mhc = g_gui.monitorSettings[i].hdrMHC;
             if (mhc.profileName.empty() || !mhc.enabled) continue;
-            // Never swap a monitor with desktopGammaEnabled==false into PERM_DG.
-            if (dgEnabled && !mhc.desktopGammaEnabled) continue;
+            // Never swap a monitor with desktopGammaEnabled==false (or hotkey-paused) into PERM_DG.
+            if (dgEnabled && (!mhc.desktopGammaEnabled || mhc.dgHotkeyOff)) continue;
 
             newPerm = mhc.activePerm;
             if (dgEnabled) newPerm |= MHCSettings::PERM_DG;
@@ -1135,6 +1184,126 @@ static bool SwapDgAll(bool dgEnabled) {
                                          dgEnabled ? 0 : MHCSettings::PERM_DG)) ok = false;
     }
     return ok;
+}
+
+// ----------------------------------------------------------------------------
+// Desktop gamma: the active HDR variant against what should be on screen
+// ----------------------------------------------------------------------------
+// The PERM_DG bit of an HDR profile's active permutation is derived state: it must say "desktop gamma is baked into
+// scanout" exactly when the display's setting asks for it (desktopGammaEnabled), the user's mode is on
+// (g_userDesktopGammaMode: the hotkey), no whitelisted app holds it off (g_gammaWhitelistActive) and DWM is not doing
+// the gamma itself (BoostSDRLuminance spliced). Two ways it went wrong:
+//   * stale at startup: the INI says HDR_MHCDesktopGamma=false while the saved active permutation still carries the
+//     bit (38 = PEAK_MAX|GS|DG, where 36 is meant) — the start re-associated the DG variant and nothing ever swapped
+//     it, because every swap is driven by a CHANGE of the mode;
+//   * the splice appeared or went away while the profile was on screen: ComputeMhcPermutation leaves the bit out of
+//     new bakes, but the variant already associated kept it (double gamma), or lost it for good (no gamma).
+bool PlanMhcDesktopGammaPermSync(bool enabled, bool hasProfile, bool desktopGammaEnabled, int activePerm,
+                                 bool sdrGammaSpliced, bool gammaWhitelistActive, bool userDesktopGammaMode,
+                                 int* outTargetPerm) {
+    if (outTargetPerm) *outTargetPerm = activePerm;
+    if (!enabled || !hasProfile) return false;   // no profile of ours on the HDR list: nothing on screen to put right
+    const bool wantDg = desktopGammaEnabled && userDesktopGammaMode && !gammaWhitelistActive && !sdrGammaSpliced;
+    const int flipped = wantDg ? (activePerm | MHCSettings::PERM_DG) : (activePerm & ~MHCSettings::PERM_DG);
+    const int target = NormalizeMhcPerm(static_cast<uint8_t>(flipped & 0xFF));   // a bypassed grayscale stage has no DG
+    if (outTargetPerm) *outTargetPerm = target;
+    return target != activePerm;
+}
+
+namespace {
+struct DgPermSync {
+    int index = -1;
+    bool wantDg = false;
+};
+
+// The HDR profiles whose active permutation's desktop-gamma bit disagrees with the plan. `*held` (optional): one of
+// them is under a live edit's preview scanout (the edit's own re-bake installs the right variant at its end).
+std::vector<DgPermSync> CollectDgPermSyncs(bool* held) {
+    if (held) *held = false;
+    // Outside the settings lock: it reads the process list (cached) and a kernel object.
+    // The live switch's hold counts as the splice (the variants step aside BEFORE the flag is published, and stay
+    // aside until the splice is confirmed gone). Under the mixed HDR + ACM SDR guard, an HDR display whose SDR white
+    // level leaves it stock (<= 81 nits, bit set in the mask) is planned as "not spliced": it keeps its desktop gamma.
+    const bool spliced = IsDwmSdrGammaSplicedForCurrentDwm() || Cp4HoldsMhcDesktopGamma();
+    const uint32_t guardKeepsDg = Cp4AcmGuardKeepDgMask();
+    // The user's pause of the per-surface switch plans every display as "no desktop gamma" (SdrGammaKeepsMhcDgOut: the
+    // same rule for new bakes), the guard's low-boost displays included.
+    const bool paused = SdrGammaUserPaused();
+    const bool whitelist = g_gammaWhitelistActive.load();
+    const bool userDg = g_userDesktopGammaMode.load();
+    std::vector<DgPermSync> out;
+    std::lock_guard<std::mutex> lock(g_monitorSettingsMutex);
+    for (int i = 0; i < (int)g_gui.monitorSettings.size(); i++) {
+        const MHCSettings& mhc = g_gui.monitorSettings[i].hdrMHC;
+        const bool splicedHere = paused || (spliced && !(i < 32 && ((guardKeepsDg >> i) & 1u)));
+        int target = 0;
+        if (!PlanMhcDesktopGammaPermSync(mhc.enabled, !mhc.profileName.empty(),
+                                         mhc.desktopGammaEnabled && !mhc.dgHotkeyOff,
+                                         mhc.activePerm, splicedHere, whitelist, userDg, &target))
+            continue;
+        const bool wantDg = (target & MHCSettings::PERM_DG) != 0;
+        if (wantDg == ((mhc.activePerm & MHCSettings::PERM_DG) != 0)) continue;   // only this bit is synced here
+        if (!mhc.previewScanoutName.empty()) {
+            if (held) *held = true;
+            continue;
+        }
+        out.push_back({ i, wantDg });
+    }
+    return out;
+}
+}  // namespace
+
+bool MhcDesktopGammaPermSyncPending() {
+    bool held = false;
+    return !CollectDgPermSyncs(&held).empty() || held;
+}
+
+void ReconcileMhcDesktopGammaPerm() {
+    // A calibration or live edit owns the profiles until it ends (the edit's re-bake installs its own variant), and
+    // an open MHC dialog holds a reference into the settings: wait. The callers (the MHC verify tick, the hook
+    // watchdog while MhcDesktopGammaPermSyncPending, the injection notice) come back.
+    if (IsCalibrationOrLiveEditActive() || g_mhcEditDialogOpen.load()) return;
+    // A swap that keeps failing (a variant that cannot be built or associated) is retried with a growing pause, not on
+    // every tick of every caller: 5 s, 10 s, ... up to about 5 min. GUI thread only, so plain statics.
+    static ULONGLONG s_notBeforeMs = 0;
+    static int s_failures = 0;
+    if (s_failures > 0 && GetTickCount64() < s_notBeforeMs) return;
+    bool swapped = false, failed = false;
+    // Two passes: the whitelist thread and the hotkey swap the same bit (serialized inside SwapMhcPermBits, but
+    // decided on their own reading of the mode), so what was planned may be stale by the time it lands.
+    for (int pass = 0; pass < 2; pass++) {
+        const std::vector<DgPermSync> todo = CollectDgPermSyncs(nullptr);
+        if (todo.empty()) break;
+        // The processing thread's start pass re-associates the active profile under this lock, and re-bakes hold it:
+        // a swap beside either could leave the other variant associated. Never wait for it on the GUI thread.
+        std::unique_lock<std::mutex> maintenance(g_mhcMaintenanceMutex, std::try_to_lock);
+        if (!maintenance.owns_lock()) break;    // contended, not failed: the caller's next tick tries again
+        bool anyLanded = false;
+        failed = false;
+        for (const DgPermSync& s : todo) {
+            std::cout << "MHC perm: monitor " << s.index << " HDR: desktop gamma "
+                      << (s.wantDg ? "belongs in" : "does not belong in") << " the active variant; syncing" << std::endl;
+            if (SwapMhcPermBits(s.index, true, s.wantDg ? MHCSettings::PERM_DG : 0,
+                                s.wantDg ? 0 : MHCSettings::PERM_DG))
+                anyLanded = true;
+            else
+                failed = true;
+        }
+        if (anyLanded) swapped = true;
+        if (!anyLanded) break;   // nothing moved: the pause below, then the next call retries
+    }
+    if (failed) {
+        const int step = (std::min)(s_failures, 6);
+        s_failures++;
+        s_notBeforeMs = GetTickCount64() + (5000ull << step);   // 5 s .. 320 s
+    } else {
+        s_failures = 0;
+        s_notBeforeMs = 0;
+    }
+    if (swapped) {
+        SaveSettings();                 // the active variant: the next start re-associates this one
+        GuiNotifySettingsChanged(-1);
+    }
 }
 
 bool HdrFirstInstallRecords(const MHCSettings& m, bool isHDR) {
@@ -1221,7 +1390,7 @@ bool GenerateAndInstallMhcProfile(int monitorIndex, bool isHDR) {
 
     // Built for the variant the settings ask for, stage bypasses included: the profile filed under that
     // permutation must be the one on screen.
-    const uint8_t installPerm = ComputeMhcPermutation(mhcCopy, isHDR);
+    const uint8_t installPerm = ComputeMhcPermutation(mhcCopy, isHDR, monitorIndex);
     MHC2ProfileParams params;
     if (!BuildMHC2ParamsForPerm(mhcCopy, isHDR, monitorIndex, installPerm, params)) return false;   // nothing installed
 
@@ -1438,7 +1607,7 @@ MhcRegenResult RegenerateMhcIfActive(int monitorIndex, bool isHDR) {
     if (!IsMHC2ApiAvailable()) return MhcRegenResult::Failed;
 
     // Recompute the active permutation (corrections or stage bypasses may have changed) and bake that variant.
-    const uint8_t perm = ComputeMhcPermutation(mhcCopy, isHDR);
+    const uint8_t perm = ComputeMhcPermutation(mhcCopy, isHDR, monitorIndex);
     MHC2ProfileParams params;
     if (!BuildMHC2ParamsForPerm(mhcCopy, isHDR, monitorIndex, perm, params)) {
         std::cerr << "[MHC] monitor " << monitorIndex << (isHDR ? " HDR" : " SDR")

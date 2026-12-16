@@ -46,8 +46,22 @@ float3 DlutDitherPQ(float3 pq, float3 u, float lsb) {
 
 // Host side, both paths: the amplitude written into the pixel shader's constant buffer. The dither rides only on a
 // pass that actually PROCESSES the HDR image (LUT / tonemap / shader corrections) — a pure passthrough stays
-// bit-exact — and the [General] HdrDither switch (GUI "HDR output dither") can turn it off. Fixed at 1 LSB of a
-// 10-bit PQ link: the hook logs an HDR monitor whose link runs below 10 bpc (the driver usually dithers there).
-inline float DlutHdrDitherLsb(bool hdr, bool processing, bool enabled) {
-	return (hdr && processing && enabled) ? 1.0f / 1023.0f : 0.0f;
+// bit-exact — and the [General] HdrDither switch (GUI "HDR output dither") can turn it off.
+// Link-depth guard (CP4): `linkBpc` describes the cable link, not the panel's native bit depth (HDMI 2.1 TVs often
+// negotiate a 12-bit link while driving a 10-bit panel that truncates 12->10). Therefore the default keeps +-1 LSB
+// of 10-bit PQ (1/1023) on both 10-bpc and 12-bpc links unless `confirmed12BitPanel` is explicitly true (1/4095).
+// 8-bpc links also keep 1/1023 so we do not stack coarse static grain on top of GPU temporal FRC dithering.
+inline float DlutHdrDitherLsb(bool hdr, bool processing, bool enabled,
+                              unsigned int linkBpc = 10u, bool confirmed12BitPanel = false) {
+	if (!hdr || !processing || !enabled) return 0.0f;
+	if (confirmed12BitPanel && linkBpc >= 12u) return 1.0f / 4095.0f;
+	return 1.0f / 1023.0f;
+}
+
+// Explicit quantizer-depth variant (e.g. for diagnostics or un-dithered 8-bit links): 8 -> 1/255, 10 -> 1/1023, 12 -> 1/4095.
+inline float DlutHdrDitherLsbExactBpc(bool hdr, bool processing, bool enabled, unsigned int linkBpc) {
+	if (!hdr || !processing || !enabled) return 0.0f;
+	if (linkBpc == 8u)  return 1.0f / 255.0f;
+	if (linkBpc >= 12u) return 1.0f / 4095.0f;
+	return 1.0f / 1023.0f;
 }

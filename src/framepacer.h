@@ -45,3 +45,16 @@ void ResetFramePacerState(FramePacer* fp, const char* reason);
 // Pure math helpers (exposed for testing)
 int64_t SnapVBlankForward(int64_t lastVBlank, int64_t refreshPeriod, int64_t now);
 void RecalcRefreshThresholds(FramePacer* fp);
+
+// Per-target hardware scanout refresh counter captured via DCompositionGetTargetStatistics (CP4, Win11+).
+// Collection is strictly opt-in via Register/UnregisterDCompTargetStatsConsumer so default overlay pacing
+// incurs zero extra DComp syscalls per VBlank.
+void RegisterDCompTargetStatsConsumer();
+void UnregisterDCompTargetStatsConsumer();
+// Returns true iff a fresh target statistics sample exists for (adapterLuid, vidPnSourceId, vidPnTargetId).
+// Set `matchAnyTarget = true` to match by (adapterLuid, vidPnSourceId) regardless of vidPnTargetId (since 0 can be real).
+bool GetDCompTargetRefreshCount(LUID displayAdapterLuid, UINT vidPnSourceId, UINT vidPnTargetId,
+                                uint64_t& outRefreshCount, uint64_t& outVblankDuration,
+                                bool matchAnyTarget = false);
+// Test/diagnostic helper to query how many display targets have live DComp target statistics cached.
+int GetDCompTargetStatsCount();

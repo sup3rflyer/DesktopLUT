@@ -8,6 +8,7 @@
 
 #include "types.h"
 #include "actions/notify.h"
+#include "../shared/fald_starfield.h"   // FaldStarPanelFacts / FaldStarResolved (the starfield's AUTO resolver)
 #include <functional>
 #include <string>
 
@@ -27,6 +28,11 @@ Result SetLutPath(int mon, bool hdr, const std::wstring& path);   // empty path 
 void SetTetrahedral(bool on);
 void SetHdrDither(bool on);
 void SetDwmHookMode(bool on);
+void SetDwmHookSdrGamma22(bool on);
+void SetPerSurfaceSdrGammaLive(bool on);   // runtime live toggle when per-surface DWM hook SDR 2.2 is active
+void SetDwmHookSelectiveIFlip(bool on);
+void SetDwmHookBt2390ChromaScale(bool on);
+void SetDwmHookAcmWideResidual(bool on);
 
 // ---- DWM hook routing of identical twin displays (HookRoutingView, gui.h) -----------------------------------
 // IDENTIFY: an identity-beacon session now (a small coloured square in each display's corner for a moment; the hook
@@ -83,9 +89,26 @@ bool FaldViewOn();
 bool ClearFaldViews();
 // The starfield fields the interface shows (the others are INI / pipe only), clamped to the ranges the classic rows
 // use: even and strength 0..1, spread (targetSigma) 0..4, keep 0..10000 nits, reach (evenReach) whole zones
-// 0..FALD_STAR_EVEN_REACH_MAX. NaN and negatives = 0.
+// 0..FALD_STAR_EVEN_REACH_MAX. NaN and negatives = 0. Keep and Reach are numbers AUTO governs: setting one = CUSTOM.
 enum class FaldStarField { Even, Strength, Spread, Keep, Reach };
 bool SetFaldStarField(FaldStarfieldSettings& s, FaldStarField field, float v);
+// STAR TUNING: AUTO (the five panel-dependent numbers follow the mode's panel file) or CUSTOM (the stored ones). AUTO
+// never touches the stored numbers. AUTO -> CUSTOM with the five still at the v1 defaults starts from what AUTO had on
+// screen (`facts` = this mode's panel file; invalid = nothing is copied); numbers the user set come back as they were.
+bool SetFaldStarAuto(FaldSettings& s, bool autoTune, const FaldStarPanelFacts& facts);
+// STAR TUNING for both modes of a display, each mode with its own panel file (EditFaldShared + SetFaldStarAuto).
+Result SetFaldStarTuning(int mon, bool autoTune);
+// What the AUTO resolver reads of the panel file at `path`, cached by the file's size and time: one stat per call, the
+// file itself is read only when it changed. Invalid for an empty path, a missing or an unusable file. Any thread; reads
+// the disk, so never call it under g_monitorSettingsMutex.
+FaldStarPanelFacts FaldStarFactsForFile(const std::wstring& path);
+// The starfield numbers in effect (pure): AUTO = resolved from `facts` (the v1 numbers when they are invalid), CUSTOM =
+// the stored ones, clamped as the layer clamps them. `source` = "auto" / "fallback" / "custom" (state.get's words).
+struct FaldStarEffective {
+    FaldStarResolved v;
+    const char* source = "custom";
+};
+FaldStarEffective FaldStarEffectiveOf(const FaldStarfieldSettings& s, const FaldStarPanelFacts& facts);
 
 // ---- MHC profile (per mode) -----------------------------------------------------------------------
 Result MhcInstall(int mon, bool hdr);

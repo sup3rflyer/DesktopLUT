@@ -88,6 +88,16 @@ std::atomic<bool> g_frameBufferEnabled{ true };  // Enable auto frame buffer (de
 std::atomic<bool> g_framePacerLogEnabled{ false }; // Log frame pacer stats to CSV (default: off)
 std::atomic<int> g_frameBufferIdleMs{ 3000 };  // Idle timeout before buffer engages (default: 3s)
 std::atomic<bool> g_dwmHookMode{ false };      // DWM hook mode (set by LoadSettings; a first run's default: DefaultDwmHookMode)
+std::atomic<bool> g_dwmHookSelectiveIFlip{ false }; // Opt-in selective iFlip / G-SYNC VRR (default off: preserves legacy behavior)
+std::atomic<bool> g_dwmHookSelectiveMpo{ false };   // Experimental opt-in selective MPO (requires selective iFlip)
+std::atomic<bool> g_dwmHookSdrGamma22{ false };     // Opt-in per-surface SDR 2.2 gamma in HDR (BoostSDRLuminance)
+std::atomic<bool> g_sdrGammaHotkeyPaused{ false };  // Runtime-only: user paused per-surface SDR 2.2 via hotkey / UI toggle
+std::atomic<bool> g_dwmHookAcmWideResidual{ false }; // Opt-in ACM SDR wide-gamut residual preservation
+std::atomic<bool> g_dwmHookBt2390ChromaScale{ false }; // Opt-in BT.2390 ICtCp chroma attenuation
+std::atomic<bool> g_hwLutSinkEnabled{ false };      // Opt-in experimental vendor HW 3D LUT sinks (ADLX / IGCL)
+std::atomic<float> g_dwmHookDebandStrength{ 0.0f }; // Opt-in FP16 deband strength (0..1; 0 = off)
+std::atomic<float> g_dwmHookWarmthKelvin{ 6500.0f }; // Opt-in CAT16 circadian warmth CCT (6500K = identity/off)
+std::atomic<int> g_dwmHookAnalysisMode{ 0 };        // Opt-in in-DWM analysis (0=off, 1=heatmap, 2=gamut, 3=zebra)
 std::atomic<bool> g_appShuttingDown{ false };
 std::atomic<bool> g_deferredDestroyRequested{ false };
 std::atomic<int> g_previewForceMonitor{ -1 };

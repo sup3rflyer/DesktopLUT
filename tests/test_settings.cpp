@@ -29,6 +29,13 @@ struct TempIni {
     const wchar_t* c_str() const { return path.c_str(); }
 };
 
+// ASCII only: key names for CAPTURE.
+static std::string Narrow(const wchar_t* w) {
+    std::string s;
+    for (; *w; w++) s.push_back((char)*w);
+    return s;
+}
+
 // ============================================================================
 // Boolean Parsing
 // ============================================================================
@@ -282,6 +289,7 @@ TEST_CASE("CC settings: FALD layer round-trips per mode (SDR under ACM and HDR)"
         original.fald.clockClosure = 0.65f;  // panel clock (temporal mode 3, 2026-09-20, work guide C13): persisted
         original.fald.clockParity = 1;
         original.fald.star.enabled = true;   // starfield balancing (2026-09-19, work guide S1): persisted
+        original.fald.star.autoTune = prefix[0] == L'H';   // STAR TUNING: either way, with the same numbers stored
         original.fald.star.even = 0.75f; original.fald.star.targetGain = 0.8f;
         original.fald.star.targetSigma = 1.75f; original.fald.star.keepNits = 60.0f;
         original.fald.star.evenReach = 5; original.fald.star.capNits = 400.0f; original.fald.star.strength = 0.5f;
@@ -311,6 +319,7 @@ TEST_CASE("CC settings: FALD layer round-trips per mode (SDR under ACM and HDR)"
         CHECK(loaded.fald.clockClosure == doctest::Approx(0.65f).epsilon(1e-4));
         CHECK(loaded.fald.clockParity == 1);
         CHECK(loaded.fald.star.enabled);
+        CHECK(loaded.fald.star.autoTune == original.fald.star.autoTune);
         CHECK(loaded.fald.star.even == doctest::Approx(0.75f).epsilon(1e-4));
         CHECK(loaded.fald.star.targetGain == doctest::Approx(0.8f).epsilon(1e-4));
         CHECK(loaded.fald.star.targetSigma == doctest::Approx(1.75f).epsilon(1e-4));
@@ -377,6 +386,7 @@ TEST_CASE("CC settings: FALD layer round-trips per mode (SDR under ACM and HDR)"
         }
         // starfield balancing: a fresh INI = OFF with the reference defaults; out-of-range values are clamped
         CHECK_FALSE(fresh.fald.star.enabled);
+        CHECK(fresh.fald.star.autoTune);                                // nothing was ever moved: AUTO
         CHECK(fresh.fald.star.even == doctest::Approx(0.8f));
         CHECK(fresh.fald.star.targetSigma == 0.0f);
         CHECK(fresh.fald.star.keepNits == 100.0f);
@@ -430,6 +440,130 @@ TEST_CASE("CC settings: FALD layer round-trips per mode (SDR under ACM and HDR)"
     CHECK(loadedHdr.fald.paramsPath.empty());
 }
 
+
+// STAR TUNING (<mode>_FaldStarAuto, 1 = AUTO / 0 = CUSTOM, 2026-12-16). An INI from before the key: AUTO only when none of
+// the five numbers AUTO governs was ever moved — a user's own numbers must stay in effect across the update. With the key,
+// the key decides. AUTO never writes a resolved number over a stored one, so an older build reads its own numbers back.
+TEST_CASE("CC settings: STAR TUNING takes over an old INI only when its five numbers were never moved") {
+    for (const wchar_t* prefix : { L"SDR_", L"HDR_" }) {
+        const std::wstring p(prefix);
+        struct Key { const wchar_t* key; const wchar_t* value; bool wantAuto; };
+        // the five governed keys as an older build saved them (%.4f floats), then one of them moved at a time
+        const Key oldDefaults[] = { { L"FaldStarKeepNits", L"100.0000", true }, { L"FaldStarEvenReach", L"8", true },
+                                    { L"FaldStarAreaLo", L"40.0000", true }, { L"FaldStarAreaHi", L"160.0000", true },
+                                    { L"FaldStarReach", L"2", true } };
+        const Key cases[] = {
+            { nullptr, nullptr, true },                                 // all five at the old defaults
+            { L"FaldStarKeepNits", L"120.0000", false },
+            { L"FaldStarEvenReach", L"4", false },
+            { L"FaldStarAreaHi", L"200.0000", false },
+            { L"FaldStarAreaLo", L"30.0000", false },
+            { L"FaldStarReach", L"3", false },
+            { L"FaldStarEven", L"0.5000", true },                       // not a number AUTO governs
+            { L"FaldStarStrength", L"0.5000", true },
+            { L"FaldStarTargetSigma", L"1.0000", true },
+        };
+        for (const Key& c : cases) {
+            CAPTURE(c.key ? Narrow(c.key) : std::string("old defaults"));
+            TempIni ini;
+            auto put = [&](const wchar_t* k, const wchar_t* v) { WritePrivateProfileStringW(L"TestMon", (p + k).c_str(), v, ini.c_str()); };
+            put(L"FaldStarfield", L"true");
+            for (const Key& k : oldDefaults) put(k.key, k.value);
+            if (c.key) put(c.key, c.value);
+            ColorCorrectionSettings loaded;
+            LoadColorCorrectionSettings(L"TestMon", prefix, loaded, ini.c_str());
+            CHECK(loaded.fald.star.autoTune == c.wantAuto);
+            // the answer is written down: what the next load finds no longer depends on the numbers
+            SaveColorCorrectionSettings(L"TestMon", prefix, loaded, ini.c_str());
+            wchar_t key[8] = {};
+            GetPrivateProfileStringW(L"TestMon", (p + L"FaldStarAuto").c_str(), L"", key, 8, ini.c_str());
+            CHECK(std::wstring(key) == (c.wantAuto ? L"1" : L"0"));
+            ColorCorrectionSettings again;
+            LoadColorCorrectionSettings(L"TestMon", prefix, again, ini.c_str());
+            CHECK(again.fald.star.autoTune == c.wantAuto);
+        }
+        // a partial old file: absent numbers are the defaults
+        {
+            TempIni ini;
+            WritePrivateProfileStringW(L"TestMon", (p + L"FaldStarfield").c_str(), L"true", ini.c_str());
+            ColorCorrectionSettings loaded;
+            LoadColorCorrectionSettings(L"TestMon", prefix, loaded, ini.c_str());
+            CHECK(loaded.fald.star.autoTune);
+        }
+    }
+}
+
+TEST_CASE("CC settings: an explicit FaldStarAuto decides, and AUTO leaves the stored numbers alone") {
+    for (const wchar_t* prefix : { L"SDR_", L"HDR_" }) {
+        const std::wstring p(prefix);
+        TempIni ini;
+        auto put = [&](const wchar_t* k, const wchar_t* v) { WritePrivateProfileStringW(L"TestMon", (p + k).c_str(), v, ini.c_str()); };
+        auto get = [&](const wchar_t* k) {
+            wchar_t v[32] = {};
+            GetPrivateProfileStringW(L"TestMon", (p + k).c_str(), L"", v, 32, ini.c_str());
+            return std::wstring(v);
+        };
+        // CUSTOM at the old defaults stays CUSTOM, over a save and a load
+        put(L"FaldStarAuto", L"0");
+        for (int round = 0; round < 2; round++) {
+            ColorCorrectionSettings cc;
+            LoadColorCorrectionSettings(L"TestMon", prefix, cc, ini.c_str());
+            CHECK_FALSE(cc.fald.star.autoTune);
+            CHECK(FaldStarIsV1Defaults(cc.fald.star.keepNits, cc.fald.star.evenReach, cc.fald.star.areaLo,
+                                       cc.fald.star.areaHi, cc.fald.star.reach));
+            SaveColorCorrectionSettings(L"TestMon", prefix, cc, ini.c_str());
+            CHECK(get(L"FaldStarAuto") == L"0");
+        }
+        // AUTO over the user's own numbers: AUTO is in effect, the numbers are still there after a save
+        put(L"FaldStarAuto", L"1");
+        put(L"FaldStarKeepNits", L"120");
+        put(L"FaldStarEvenReach", L"4");
+        put(L"FaldStarAreaLo", L"30");
+        put(L"FaldStarAreaHi", L"200");
+        put(L"FaldStarReach", L"3");
+        for (int round = 0; round < 2; round++) {
+            ColorCorrectionSettings cc;
+            LoadColorCorrectionSettings(L"TestMon", prefix, cc, ini.c_str());
+            CHECK(cc.fald.star.autoTune);
+            CHECK(cc.fald.star.keepNits == 120.0f);
+            CHECK(cc.fald.star.evenReach == 4u);
+            CHECK(cc.fald.star.areaLo == 30.0f);
+            CHECK(cc.fald.star.areaHi == 200.0f);
+            CHECK(cc.fald.star.reach == 3u);
+            SaveColorCorrectionSettings(L"TestMon", prefix, cc, ini.c_str());
+            CHECK(get(L"FaldStarAuto") == L"1");
+            CHECK(std::stof(get(L"FaldStarKeepNits")) == 120.0f);
+            CHECK(get(L"FaldStarEvenReach") == L"4");
+            CHECK(std::stof(get(L"FaldStarAreaLo")) == 30.0f);
+            CHECK(std::stof(get(L"FaldStarAreaHi")) == 200.0f);
+            CHECK(get(L"FaldStarReach") == L"3");
+        }
+        // hand-edited: the words every other switch takes work here too; garbage reads as an absent key
+        put(L"FaldStarAuto", L"false");
+        ColorCorrectionSettings off;
+        LoadColorCorrectionSettings(L"TestMon", prefix, off, ini.c_str());
+        CHECK_FALSE(off.fald.star.autoTune);
+        put(L"FaldStarAuto", L"true");
+        ColorCorrectionSettings on;
+        LoadColorCorrectionSettings(L"TestMon", prefix, on, ini.c_str());
+        CHECK(on.fald.star.autoTune);
+        put(L"FaldStarAuto", L"maybe");
+        ColorCorrectionSettings garbage;
+        LoadColorCorrectionSettings(L"TestMon", prefix, garbage, ini.c_str());
+        CHECK_FALSE(garbage.fald.star.autoTune);                        // the numbers were moved: CUSTOM
+    }
+    // per mode: one mode's switch never moves the other's
+    TempIni ini;
+    ColorCorrectionSettings sdr, hdr;
+    sdr.fald.star.autoTune = false;
+    SaveColorCorrectionSettings(L"TestMon", L"SDR_", sdr, ini.c_str());
+    SaveColorCorrectionSettings(L"TestMon", L"HDR_", hdr, ini.c_str());
+    ColorCorrectionSettings a, b;
+    LoadColorCorrectionSettings(L"TestMon", L"SDR_", a, ini.c_str());
+    LoadColorCorrectionSettings(L"TestMon", L"HDR_", b, ini.c_str());
+    CHECK_FALSE(a.fald.star.autoTune);
+    CHECK(b.fald.star.autoTune);
+}
 
 // An INI written before the 2026-11-12 FALD removals: the flank fade (<mode>_FaldFlankFade, its reserved item L
 // <mode>_FaldLowExt, [General] FaldFlankFadeForce), LED lag's first-order modes 1 / 2 (<mode>_FaldTemporalMode 1 / 2 with

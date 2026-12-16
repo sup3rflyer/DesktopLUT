@@ -8,12 +8,14 @@
 #include "dwm_hook_config.h"
 #include "dwm_hook_host_alive.h"
 #include "dwm_hook_unload.h"
+#include "dwm_hook_resolution.h" // resolution.dat GUID-verified RVAs + IPA-safe x64 thunk emitter
 #include "dwm_hook_security.h"   // explicit descriptors for heartbeat and unload events (stack-built: DllMain)
 #include "dwm_hook_scan.h"       // shared AOB matcher and RIP-relative registry-global derivation
 #include "hook_log.h"
 #include "hook_lut.h"
 #include "hook_render.h"
 #include "hook_fald.h"
+#include "hook_sdr_gamma.h"
 
 #include <io.h>
 #include <string>
@@ -66,11 +68,6 @@ const int IOverlaySwapChain_HardwareProtected_offset_w11_24h2 = 0x64;
 
 
 int COverlayContext_DeviceClipBox_offset_w11_25h2 = 0x7698;
-
-const int IOverlaySwapChain_HardwareProtected_offset_w11_25h2 = 0x4C;
-
-
-const int IOverlaySwapChain_GetSwapChain_vtable_offset_w11_25h2 = 0x108;
 
 
 bool isWindows11 = false;
@@ -228,6 +225,8 @@ static HANDLE g_heartbeatEvent = NULL;
 // Capability: this DLL takes live FALD panel-file deliveries (dwm_hook_config.h DWM_HOOK_FALD_PANEL_LIVE_EVENT).
 // Created and closed with the heartbeat: the host checks it before delivering instead of re-injecting.
 static HANDLE g_faldPanelLiveEvent = NULL;
+// Capability: this DLL takes live hot 3D LUT deliveries (dwm_hook_config.h DWM_HOOK_LUT_LIVE_EVENT).
+static HANDLE g_lutLiveEvent = NULL;
 // Both events are closed from two places that can overlap (the host monitor thread on host exit, DLL_PROCESS_DETACH
 // when that thread's 200 ms join times out): exactly one closer takes the handle.
 static void CloseHandleOnce(HANDLE* h) {
@@ -245,9 +244,14 @@ static DWORD g_hostPid = 0;
 static bool g_hostAliveMutexOffered = false;   // host.pid said the host owns its liveness mutex
 static HANDLE g_hostMonitorThread = NULL;
 static HANDLE g_hostMonitorStopEvent = NULL;
+static HANDLE g_routingSaveEvent = NULL;       // async routing-pin writes off DWM's Present thread
 static SRWLOCK g_revertLock = SRWLOCK_INIT;
 static bool g_hookRevertedDone = false;        // protected by g_revertLock: ensures concurrent callers wait for completion
 static std::atomic<bool> g_hooksInstalled{ false };
+// CP4: the Present hooks call SdrGammaPresentSweepIfNeeded only while the CreatePixelShader detour is armed for this
+// injection (set by the attach worker before MH_EnableHook, cleared in HookUninitialize after the drain). A user who
+// never opted into SDR Gamma 2.2 pays one relaxed bool load per present.
+static std::atomic<bool> g_sdrGammaPresentSweep{ false };
 
 // --- Leaving dwm.exe (shared/dwm_hook_unload.h) ---
 // The DLL is unmapped only after it has seen that no thread of dwm.exe is inside it. g_hookCalls counts the threads
@@ -283,6 +287,15 @@ static MH_STATUS HookCreateTracked(LPVOID target, LPVOID detour, LPVOID* origina
 // MinHook's trampoline pages freed: the remembered slots are no longer ours to look for.
 static void HookUninitialize()
 {
+	// CP4: the CreatePixelShader detour's trampoline goes with MinHook's pages: the SDR gamma hook forgets it first,
+	// and the live-eviction state (dwmcore RVAs / offsets, render-thread latch, pending census) with it. Every caller
+	// runs before MH_EnableHook or after the drain: no Present thread can be inside the sweep here.
+	g_sdrGammaPresentSweep.store(false, std::memory_order_release);
+	SetCreatePixelShaderOriginal(NULL);
+	SetCreatePixelShaderTarget(NULL);
+	SetSdrGammaHookArmed(false);
+	ResetSdrGammaLiveEvictState();
+	ConfigureSdrGammaHook(NULL, NULL);
 	(MH_Uninitialize)();
 	g_numTrampolines = 0;
 }
@@ -299,6 +312,7 @@ static DwmHookFailureLatch g_hookFailedLatch;
 static HANDLE g_sharedMemHandle = NULL;
 static const DwmHookSharedConfig* g_sharedConfig = NULL;
 static bool g_sharedHasTail = false;   // the view covers DwmHookSharedConfigEx (host is new enough)
+static bool g_sharedHasV2 = false;     // the view covers DwmHookSharedConfigV2 (deterministic VidPn identity, hot LUTs, policies)
 static uint32_t g_localConfigVersion = 0;
 
 // Local tonemap params per monitor (updated from shared memory)
@@ -306,7 +320,7 @@ static LocalTonemapParams g_localTonemap[MAX_DWM_HOOK_MONITORS] = {};
 static int g_numLocalTonemap = 0;
 
 // Forward declarations for shared memory functions
-static void UpdateLocalTonemapFromShared();
+static bool UpdateLocalTonemapFromShared();
 
 static bool IsProcessAlive(DWORD pid)
 {
@@ -388,7 +402,9 @@ static bool PatchOverlaysEnabledSafely(unsigned char* func, const unsigned char 
 				if (GetLastError() != ERROR_INVALID_PARAMETER) unseen = true;
 				continue;
 			}
-			if (GetProcessIdOfThread(t) != pid) { CloseHandle(t); continue; }
+			const DWORD tpid = GetProcessIdOfThread(t);
+			if (tpid == 0) { unseen = true; CloseHandle(t); continue; }
+			if (tpid != pid) { CloseHandle(t); continue; }
 			if (SuspendThread(t) == (DWORD)-1) {
 				if (WaitForSingleObject(t, 0) != WAIT_OBJECT_0) unseen = true;
 				CloseHandle(t);
@@ -438,11 +454,443 @@ static bool PatchOverlaysEnabledSafely(unsigned char* func, const unsigned char 
 	return false;
 }
 
+// MinHook executes dynamically allocated RWX trampolines; bypass CFG solely for the indirect
+// jump into those trampolines while keeping full Control Flow Guard on all other indirect calls.
+template <typename Fn, typename... Args>
+__declspec(noinline) __declspec(guard(nocf))
+static auto CallMinHookTrampoline(Fn fn, Args... args) -> decltype(fn(args...))
+{
+	return fn(args...);
+}
+
+// ---------------------------------------------------------------------------
+// CP3: Per-monitor / per-window Selective iFlip (vtable swap on vt[36]) &
+//      Experimental Selective MPO (IPA-safe register-preserving thunk)
+// ---------------------------------------------------------------------------
+typedef bool (__fastcall *CheckIFlipSupport_t)(void* swapChain);
+static void** g_ddCheckIFlipVtSlot = NULL;
+static std::atomic<CheckIFlipSupport_t> g_ddCheckIFlipOrig{ NULL };
+static void** g_legCheckIFlipVtSlot = NULL;
+static std::atomic<CheckIFlipSupport_t> g_legCheckIFlipOrig{ NULL };
+static std::atomic<bool> g_detachRequested{ false };
+
+static uint8_t* g_selectiveMpoThunk = NULL;   // VirtualAlloc executable page (freed ONLY after DrainHookThreads)
+static size_t g_selectiveMpoThunkSize = 0;
+#if defined(_M_X64)
+static PRUNTIME_FUNCTION g_selectiveMpoRtFn = NULL;
+#endif
+static std::atomic<CheckIFlipSupport_t> g_selectiveMpoOrig{ NULL };
+static bool g_selectiveMpoActive = false;
+
+// CP3 S1: the loaded dwmcore.dll's own identity (RSDS GUID / age / SizeOfImage, read at attach) and whether it is the
+// build the flip diagnostics' offsets were audited on (hook_render.cpp ReadOverlayCtxFlipState_25H2). Written once by
+// the attach worker before the hooks are enabled; the Present hook only reads them.
+static DwmHookResolution g_flipDiagRes;
+static bool g_flipDiagSupported = false;
+static std::atomic<bool> g_flipDiagEnabled{ false };
+
+// A DWM vtable slot pointed into this DLL at some moment of this attach (also when the swap was rolled back). Such a
+// slot is live the instant it is written, long before MH_EnableHook: from here on the image may only be unmapped after
+// a drain. Written and read by the attach worker alone.
+static bool g_vtableSwapRan = false;
+
+static bool SwapVtableSlot(void** slot, void* replacement, void** outOrig)
+{
+	if (!slot || !replacement) return false;
+	DWORD oldProt = 0;
+	if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProt)) return false;
+	void* prev = InterlockedExchangePointer(slot, replacement);
+	DWORD dummy = 0;
+	VirtualProtect(slot, sizeof(void*), oldProt, &dummy);
+	if (outOrig) *outOrig = prev;
+	return true;
+}
+
+// The selective decisions themselves are pure (shared/dwm_hook_selective_policy.h, unit-tested); this file only
+// snapshots the monitor state they decide on. Never blocks: false = g_hookStateLock was busy (the caller fails closed).
+static bool SnapshotSelectivePolicyRows(DwmHookSelectivePolicyRow* rows, int cap, int* count)
+{
+	*count = 0;
+	if (!TryAcquireSRWLockShared(&g_hookStateLock)) return false;
+	int n = g_numMonitorHdrStates;
+	if (n > cap) n = cap;
+	if (n > (int)_countof(g_monitorHdrStates)) n = (int)_countof(g_monitorHdrStates);
+	if (n < 0) n = 0;
+	for (int m = 0; m < n; m++) {
+		const MonitorHdrState& ms = g_monitorHdrStates[m];
+		DwmHookSelectivePolicyRow& r = rows[m];
+		r.policyFlags = ms.policyFlags;
+		r.identityValid = ms.identityValid;
+		r.adapterLuidLow = ms.adapterLuidLow;
+		r.adapterLuidHigh = ms.adapterLuidHigh;
+		r.vidPnSourceId = ms.vidPnSourceId;
+		r.vidPnTargetId = ms.vidPnTargetId;
+		r.left = ms.left;
+		r.top = ms.top;
+	}
+	ReleaseSRWLockShared(&g_hookStateLock);
+	*count = n;
+	return true;
+}
+
+// vt[36] swap chain side. `outWhy`: DWM_HOOK_SELECTIVE_MATCHED / _UNMATCHED / _CONTENDED (diagnostics only).
+static bool ShouldSuppressIFlipForIdentity(const MonitorVidPnIdentity& scId, int* outWhy)
+{
+	DwmHookSelectivePolicyRow rows[_countof(g_monitorHdrStates)];
+	int n = 0;
+	if (!SnapshotSelectivePolicyRows(rows, (int)_countof(rows), &n)) {
+		if (outWhy) *outWhy = DWM_HOOK_SELECTIVE_CONTENDED;
+		return true;   // fail closed if contended
+	}
+	// Unknown identity -> fail closed only if some monitor needs composition; clones -> any matching row decides.
+	return DwmHookSelectiveRefuseByIdentity(rows, n, scId.valid, scId.adapterLuidLow, scId.adapterLuidHigh,
+		scId.vidPnSourceId, scId.targetValid, scId.vidPnTargetId, outWhy);
+}
+
+// ---------------------------------------------------------------------------
+// CP3 S1: one change-gated log line per swap chain when its vt[36] identity or decision changes (never per call:
+// vt[36] runs for every flip candidate). The same rate limit as the context flip diagnostics (hook_render.cpp):
+// 250 ms apart for a swap chain's first 32 lines, 30 s apart afterwards; the settled state is still logged.
+// ---------------------------------------------------------------------------
+struct ScIFlipDiagEntry {
+	const void* sc;
+	bool legacy;
+	bool idValid;
+	bool targetValid;
+	uint32_t luidLow;
+	int32_t luidHigh;
+	uint32_t source;
+	uint32_t target;
+	int why;                         // DWM_HOOK_SELECTIVE_MATCHED / _UNMATCHED
+	bool refuse;
+	unsigned long long lastUse;
+	unsigned long long lastLogTick;  // 0 = never
+	uint32_t lines;
+	uint32_t suppressed;
+	bool pendingLog;
+};
+static SRWLOCK g_scIFlipDiagLock = SRWLOCK_INIT;
+static ScIFlipDiagEntry g_scIFlipDiag[16] = {};
+static int g_numScIFlipDiag = 0;
+static unsigned long long g_scIFlipDiagClock = 0;
+
+static void NoteSwapChainIFlipDecision(const void* sc, bool legacy, const MonitorVidPnIdentity& id, int why, bool refuse)
+{
+	if (!sc || why == DWM_HOOK_SELECTIVE_CONTENDED) return;   // a busy state lock is not a decision of its own
+	char msg[256];
+	msg[0] = '\0';
+	if (!TryAcquireSRWLockExclusive(&g_scIFlipDiagLock)) return;   // diagnostics never wait
+	int idx = -1;
+	for (int i = 0; i < g_numScIFlipDiag; i++)
+		if (g_scIFlipDiag[i].sc == sc && g_scIFlipDiag[i].legacy == legacy) { idx = i; break; }
+	bool isNew = false;
+	if (idx < 0) {
+		if (g_numScIFlipDiag < (int)_countof(g_scIFlipDiag)) {
+			idx = g_numScIFlipDiag++;
+		} else {
+			idx = 0;
+			for (int i = 1; i < g_numScIFlipDiag; i++)
+				if (g_scIFlipDiag[i].lastUse < g_scIFlipDiag[idx].lastUse) idx = i;
+		}
+		memset(&g_scIFlipDiag[idx], 0, sizeof(g_scIFlipDiag[idx]));
+		g_scIFlipDiag[idx].sc = sc;
+		g_scIFlipDiag[idx].legacy = legacy;
+		isNew = true;
+	}
+	ScIFlipDiagEntry& e = g_scIFlipDiag[idx];
+	e.lastUse = ++g_scIFlipDiagClock;
+	const bool changed = isNew || e.idValid != id.valid || e.targetValid != id.targetValid ||
+		e.luidLow != id.adapterLuidLow || e.luidHigh != id.adapterLuidHigh ||
+		e.source != id.vidPnSourceId || e.target != id.vidPnTargetId || e.why != why || e.refuse != refuse;
+	if (!changed && !e.pendingLog) {
+		ReleaseSRWLockExclusive(&g_scIFlipDiagLock);
+		return;
+	}
+	if (changed) {
+		e.idValid = id.valid;
+		e.targetValid = id.targetValid;
+		e.luidLow = id.adapterLuidLow;
+		e.luidHigh = id.adapterLuidHigh;
+		e.source = id.vidPnSourceId;
+		e.target = id.vidPnTargetId;
+		e.why = why;
+		e.refuse = refuse;
+	}
+	const unsigned long long now = GetTickCount64();
+	const unsigned long long gap = e.lines < 32u ? 250ull : 30000ull;
+	if (!isNew && e.lastLogTick != 0 && now - e.lastLogTick < gap) {
+		if (changed) { e.suppressed++; e.pendingLog = true; }
+		ReleaseSRWLockExclusive(&g_scIFlipDiagLock);
+		return;
+	}
+	char tgt[16], sup[48];
+	if (e.targetValid) snprintf(tgt, sizeof(tgt), "%u", e.target); else snprintf(tgt, sizeof(tgt), "n/a");
+	if (e.suppressed) snprintf(sup, sizeof(sup), " (+%u changes suppressed)", e.suppressed); else sup[0] = '\0';
+	snprintf(msg, sizeof(msg),
+		"Selective iFlip: %s swap chain %p%s: identity %s luid %08X:%08X source %u target %s, %s -> %s%s",
+		e.legacy ? "Legacy" : "DD", sc, isNew ? " (new)" : "", e.idValid ? "valid" : "INVALID",
+		(unsigned)e.luidHigh, e.luidLow, e.source, tgt,
+		e.why == DWM_HOOK_SELECTIVE_MATCHED ? "matched" : "unmatched (any display needing composition decides)",
+		e.refuse ? "refuse iFlip (composed)" : "native", sup);
+	e.lastLogTick = now ? now : 1ull;
+	e.lines++;
+	e.suppressed = 0;
+	e.pendingLog = false;
+	ReleaseSRWLockExclusive(&g_scIFlipDiagLock);
+	log_to_file(msg);   // outside the lock: file I/O, on a change only
+}
+
+static bool __fastcall CheckIndependentFlipSupport_DDisplay_hook(void* swapChain)
+{
+	DwmHookCallScope _callScope(g_hookCalls);
+	CheckIFlipSupport_t orig = g_ddCheckIFlipOrig.load(std::memory_order_acquire);
+	if (!g_hooksInstalled.load(std::memory_order_acquire))
+		return orig ? orig(swapChain) : false;
+	MonitorVidPnIdentity scId = {};
+	ReadSwapChainIdentity_25H2(swapChain, scId);
+	int why = DWM_HOOK_SELECTIVE_UNMATCHED;
+	const bool suppress = ShouldSuppressIFlipForIdentity(scId, &why);
+	NoteSwapChainIFlipDecision(swapChain, false, scId, why, suppress);
+	if (suppress) return false;
+	return orig ? orig(swapChain) : false;
+}
+
+static bool __fastcall CheckIndependentFlipSupport_Legacy_hook(void* swapChain)
+{
+	DwmHookCallScope _callScope(g_hookCalls);
+	CheckIFlipSupport_t orig = g_legCheckIFlipOrig.load(std::memory_order_acquire);
+	if (!g_hooksInstalled.load(std::memory_order_acquire))
+		return orig ? orig(swapChain) : false;
+	MonitorVidPnIdentity scId = {};
+	ReadSwapChainIdentity_25H2(swapChain, scId);
+	int why = DWM_HOOK_SELECTIVE_UNMATCHED;
+	const bool suppress = ShouldSuppressIFlipForIdentity(scId, &why);
+	NoteSwapChainIFlipDecision(swapChain, true, scId, why, suppress);
+	if (suppress) return false;
+	return orig ? orig(swapChain) : false;
+}
+
+// The context's desktop position for a selective decision, and whether it is authoritative: on 25H2 the routing
+// cache's position counts only when its method identified the display (DwmHookRoutingMethodIsAuthoritative: an
+// order-matched / provisional / replaced twin or an unconfirmed pin is a guess); before 25H2 the context's own clip
+// box. False = the routing cache was busy (nothing read).
+static bool SelectiveContextPosition(void* ctx, int& left, int& top, bool& posAuthoritative)
+{
+	left = 0;
+	top = 0;
+	posAuthoritative = false;
+	if (isWindows11_25h2) {
+		int method = CTXPOS_UNKNOWN;
+		bool confirmed = false;
+		const int r = TryLookupContextPositionEx(ctx, left, top, method, &confirmed);
+		if (r == CTXLOOKUP_CONTENDED) return false;
+		posAuthoritative = (r == CTXLOOKUP_FOUND) && DwmHookRoutingMethodIsAuthoritative((uint16_t)method, confirmed);
+		return true;
+	}
+	GetMonitorPositionFromContext(ctx, left, top);
+	posAuthoritative = true;
+	return true;
+}
+
+// CP3 S2: with Selective iFlip installed, a context on a display that needs composition refuses DirectFlip BY POLICY,
+// not only while its LUT happened to draw on its last present (IsLUTActive). Unknown or guessed positions fail closed
+// iff any display needs composition. A context whose last present was hardware-protected keeps its DirectFlip
+// (protected content cannot be composed through the LUT). Never waits: a busy lock takes the context's last
+// uncontended decision, and with none cached it refuses (fail closed). Only called while HookSelectiveIFlipActive().
+static bool SelectiveContextRefusesDirectFlip(void* ctx)
+{
+	if (SelectiveCtxLastPresentProtected(ctx)) return false;
+	int left = 0, top = 0;
+	bool posAuthoritative = false;
+	DwmHookSelectivePolicyRow rows[_countof(g_monitorHdrStates)];
+	int n = 0;
+	const bool readable = SelectiveContextPosition(ctx, left, top, posAuthoritative) &&
+	                      SnapshotSelectivePolicyRows(rows, (int)_countof(rows), &n);
+	if (!readable) {
+		bool cached = true;
+		if (SelectiveCtxCachedDecision(ctx, &cached)) return cached;
+		return true;
+	}
+	const bool refuse = DwmHookSelectiveRefuseByPos(rows, n, posAuthoritative, left, top);
+	SelectiveCtxStoreDecision(ctx, refuse);
+	return refuse;
+}
+
+// Invoked ONLY through g_selectiveMpoThunk (which preserves RCX, RDX, R8..R11, XMM0..XMM5 for PGO/IPA callers).
+// CP3 S5: Selective MPO is EXPERIMENTAL and off by default (opt-in DWM_HOOK_GLOBAL_SELECTIVE_MPO, installed only
+// with Selective iFlip). Same rule as the DirectFlip refusal: a guessed or unknown position counts as unknown.
+extern "C" bool __fastcall SelectiveOverlaysEnabled_Helper(void* cOverlayContext) noexcept
+{
+	DwmHookCallScope _callScope(g_hookCalls);
+	CheckIFlipSupport_t origFn = g_selectiveMpoOrig.load(std::memory_order_acquire);
+	bool origRes = origFn ? CallMinHookTrampoline(origFn, cOverlayContext) : false;
+	if (!origRes || !g_hooksInstalled.load(std::memory_order_acquire))
+		return origRes;
+
+	// This COverlayContext's monitor position from the lock-protected 25H2 routing cache (or legacy offset). A busy
+	// cache is an unknown position (as before): blocked iff any display needs composition.
+	int left = 0, top = 0;
+	bool posAuthoritative = false;
+	(void)SelectiveContextPosition(cOverlayContext, left, top, posAuthoritative);   // busy: stays non-authoritative
+
+	DwmHookSelectivePolicyRow rows[_countof(g_monitorHdrStates)];
+	int n = 0;
+	if (!SnapshotSelectivePolicyRows(rows, (int)_countof(rows), &n)) return false;   // busy: fail closed
+	const bool block = DwmHookSelectiveRefuseByPos(rows, n, posAuthoritative, left, top);
+	return block ? false : origRes;
+}
+
+// No-destructor SEH wrapper around DwmHookReadLoadedModuleIdentity.
+static bool ReadLoadedModuleIdentitySeh(const unsigned char* base, size_t mappedSize,
+                                        size_t* outSizeOfImage, uint8_t outGuid[16], uint32_t* outAge)
+{
+	__try {
+		return DwmHookReadLoadedModuleIdentity(base, mappedSize, outSizeOfImage, outGuid, outAge);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
+	}
+}
+
+static bool LoadVerifiedResolution(const unsigned char* dwmcoreBase, size_t dwmcoreSize, DwmHookResolution& out)
+{
+	out = DwmHookResolution{};
+	size_t loadedImgSz = 0;
+	uint8_t loadedGuid[16] = {};
+	uint32_t loadedAge = 0;
+	if (!ReadLoadedModuleIdentitySeh(dwmcoreBase, dwmcoreSize, &loadedImgSz, loadedGuid, &loadedAge))
+		return false;
+
+	char path[MAX_PATH] = {};
+	if (!g_hookDirs.stage[0]) return false;
+	snprintf(path, sizeof(path), "%s\\%s", g_hookDirs.stage, DWM_HOOK_RESOLUTION_FILE_A);
+	FILE* f = NULL;
+	if (fopen_s(&f, path, "rb") != 0 || !f) return false;
+	// A full v1 manifest with every CP3 + CP4 line is ~0.9 KB; 4 KB leaves room for comments. A file that does not fit
+	// is refused, never parsed truncated (a cut "off res_ps 7" of "off res_ps 78" would be a wrong offset, not a gap).
+	char buf[4096] = {};
+	const size_t got = fread(buf, 1, sizeof(buf) - 1, f);
+	const bool truncated = (got == sizeof(buf) - 1) && (fgetc(f) != EOF);
+	fclose(f);
+	if (got == 0) return false;
+	if (truncated) {
+		log_to_file("resolution.dat larger than 4 KB — failing closed");
+		return false;
+	}
+	buf[got] = '\0';
+
+	DwmHookResolution parsed;
+	if (!DwmHookParseResolutionText(buf, parsed) || !parsed.valid || !parsed.hasGuid)
+		return false;
+	if (memcmp(parsed.pdbGuid, loadedGuid, 16) != 0 ||
+	    parsed.pdbAge != loadedAge ||
+	    parsed.sizeOfImage != (uint32_t)loadedImgSz ||
+	    parsed.sizeOfImage > (uint32_t)dwmcoreSize) {
+		log_to_file("resolution.dat GUID/Age/SizeOfImage mismatch against loaded dwmcore.dll — failing closed");
+		return false;
+	}
+	out = parsed;
+	return true;
+}
+
+static bool TryInstallSelectiveIFlipVtableHooks(const unsigned char* dwmcoreBase, size_t dwmcoreSize,
+                                              const DwmHookResolution& res)
+{
+	if (!res.valid || res.ddisplaySwapChainVtableRva == 0 || res.legacySwapChainVtableRva == 0 ||
+	    res.ddisplayCheckIFlipRva == 0 || res.legacyCheckIFlipRva == 0)
+		return false;
+	if ((size_t)res.ddisplaySwapChainVtableRva + 38u * 8u > dwmcoreSize ||
+	    (size_t)res.legacySwapChainVtableRva + 38u * 8u > dwmcoreSize ||
+	    (size_t)res.ddisplayCheckIFlipRva + 16u > dwmcoreSize ||
+	    (size_t)res.legacyCheckIFlipRva + 16u > dwmcoreSize)
+		return false;
+
+	void** ddVt = (void**)(dwmcoreBase + res.ddisplaySwapChainVtableRva);
+	void** legVt = (void**)(dwmcoreBase + res.legacySwapChainVtableRva);
+	const unsigned char* expectDd = dwmcoreBase + res.ddisplayCheckIFlipRva;
+	const unsigned char* expectLeg = dwmcoreBase + res.legacyCheckIFlipRva;
+
+	// Strict runtime verification of actual vtable slot contents & instruction shapes before touching .rdata.
+	__try {
+		if (ddVt[36] != (void*)expectDd || legVt[36] != (void*)expectLeg) {
+			log_to_file("Selective iFlip: vtable slot[36] pointer mismatch — failing closed to global composition");
+			return false;
+		}
+		if (!(expectDd[0] == 0xB0 && expectDd[1] == 0x01 && expectDd[2] == 0xC3)) {
+			log_to_file("Selective iFlip: CDDisplaySwapChain::vt[36] shape mismatch — failing closed");
+			return false;
+		}
+		if (!(expectLeg[0] == 0x48 && expectLeg[1] == 0x8B && expectLeg[2] == 0x41 &&
+		      expectLeg[4] == 0x81 && expectLeg[5] == 0xB8 &&
+		      expectLeg[10] == 0x14 && expectLeg[11] == 0x05 && expectLeg[12] == 0x00 && expectLeg[13] == 0x00 &&
+		      expectLeg[14] == 0x0F && expectLeg[15] == 0x9D)) {
+			log_to_file("Selective iFlip: CLegacySwapChain::vt[36] shape mismatch — failing closed");
+			return false;
+		}
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		log_to_file("Selective iFlip: SEH exception verifying vtables — failing closed");
+		return false;
+	}
+
+	// Publish the verified original targets with release semantics BEFORE swapping the vtable slots,
+	// so any DWM thread dispatching vt[36] immediately after InterlockedExchangePointer sees a valid orig.
+	g_ddCheckIFlipOrig.store((CheckIFlipSupport_t)expectDd, std::memory_order_release);
+	g_legCheckIFlipOrig.store((CheckIFlipSupport_t)expectLeg, std::memory_order_release);
+
+	void* origDd = NULL;
+	void* origLeg = NULL;
+	if (!SwapVtableSlot(&ddVt[36], (void*)&CheckIndependentFlipSupport_DDisplay_hook, &origDd))
+		return false;
+	g_vtableSwapRan = true;
+	if (origDd) g_ddCheckIFlipOrig.store((CheckIFlipSupport_t)origDd, std::memory_order_release);
+	if (!SwapVtableSlot(&legVt[36], (void*)&CheckIndependentFlipSupport_Legacy_hook, &origLeg)) {
+		if (!SwapVtableSlot(&ddVt[36], origDd ? origDd : (void*)expectDd, NULL)) {
+			// Remember the still-hooked slot so RestoreSelectiveIFlipVtableHooks can retry before unload.
+			g_ddCheckIFlipVtSlot = &ddVt[36];
+		}
+		return false;
+	}
+	if (origLeg) g_legCheckIFlipOrig.store((CheckIFlipSupport_t)origLeg, std::memory_order_release);
+	g_ddCheckIFlipVtSlot = &ddVt[36];
+	g_legCheckIFlipVtSlot = &legVt[36];
+	HookSetSelectiveIFlipActive(true);
+	log_to_file("Selective iFlip: swapped CDDisplaySwapChain::vt[36] + CLegacySwapChain::vt[36] (per-monitor VRR/iFlip active)");
+	return true;
+}
+
+static bool RestoreSelectiveIFlipVtableHooks()
+{
+	bool ok = true;
+	if (g_ddCheckIFlipVtSlot) {
+		CheckIFlipSupport_t orig = g_ddCheckIFlipOrig.load(std::memory_order_acquire);
+		if (orig && SwapVtableSlot(g_ddCheckIFlipVtSlot, (void*)orig, NULL)) {
+			g_ddCheckIFlipVtSlot = NULL;
+		} else {
+			log_to_file("WARNING: failed to restore CDDisplaySwapChain::vt[36] — slot still points into DwmHook.dll");
+			ok = false;
+		}
+	}
+	if (g_legCheckIFlipVtSlot) {
+		CheckIFlipSupport_t orig = g_legCheckIFlipOrig.load(std::memory_order_acquire);
+		if (orig && SwapVtableSlot(g_legCheckIFlipVtSlot, (void*)orig, NULL)) {
+			g_legCheckIFlipVtSlot = NULL;
+		} else {
+			log_to_file("WARNING: failed to restore CLegacySwapChain::vt[36] — slot still points into DwmHook.dll");
+			ok = false;
+		}
+	}
+	HookSetSelectiveIFlipActive(false);
+	g_selectiveMpoActive = false;
+	return ok;
+}
+
 // DWM's globals and the OverlaysEnabled bytes back as they were, then the hooks off (DisableHooksChecked: whoever
 // goes on to unload asks again and reads the answer). Serialized under g_revertLock so a concurrent caller
 // (HostMonitorThreadFunc vs UnloadNow vs DLL_PROCESS_DETACH) waits until restoration finishes rather than racing ahead.
-static void RestorePatchesAndDisableHooks()
+// Returns true iff every vtable slot and MinHook detour was cleanly disabled/restored.
+static bool RestorePatchesAndDisableHooks()
 {
+	g_hooksInstalled.store(false, std::memory_order_release);
+	const bool vtablesOk = RestoreSelectiveIFlipVtableHooks();
 	if (g_overlayTestModePatched && g_pOverlayTestMode != NULL) {
 		__try { *g_pOverlayTestMode = g_savedOverlayTestMode; }
 		__except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -474,17 +922,20 @@ static void RestorePatchesAndDisableHooks()
 			}
 		}
 	}
-	DisableHooksChecked();
+	const bool hooksOk = DisableHooksChecked();
+	return vtablesOk && hooksOk;
 }
 
-static void EnsurePatchesRestoredAndHooksDisabled()
+static bool EnsurePatchesRestoredAndHooksDisabled()
 {
 	AcquireSRWLockExclusive(&g_revertLock);
 	if (!g_hookRevertedDone) {
-		RestorePatchesAndDisableHooks();
-		g_hookRevertedDone = true;
+		if (RestorePatchesAndDisableHooks())
+			g_hookRevertedDone = true;
 	}
+	const bool ok = g_hookRevertedDone;
 	ReleaseSRWLockExclusive(&g_revertLock);
+	return ok;
 }
 
 // Waits until no thread of dwm.exe is inside this DLL (shared/dwm_hook_unload.h): the count of threads inside reads 0
@@ -492,8 +943,10 @@ static void EnsurePatchesRestoredAndHooksDisabled()
 // Only after the hooks are disabled. False = the budget ran out: the caller must not free what a detour uses.
 // `why` (may be NULL): what the last frozen look found, for the log line of a refusal.
 struct HookDrainOps {
-	DwmHookCodeRange ranges[1 + _countof(g_trampolines)];
+	DwmHookCodeRange ranges[2 + _countof(g_trampolines)];
 	int numRanges = 0;
+	uintptr_t indirectTargets[2] = {};
+	int numIndirectTargets = 0;
 	bool usable = false;
 	int looks = 0;
 	int lastResult = -1;
@@ -503,7 +956,8 @@ struct HookDrainOps {
 	{
 		if (!usable) return -1;
 		looks++;
-		lastResult = DwmHookThreadsOutside(ranges, numRanges, &g_hookCalls, &last);
+		lastResult = DwmHookThreadsOutside(ranges, numRanges, &g_hookCalls, &last,
+			numIndirectTargets > 0 ? indirectTargets : NULL, numIndirectTargets);
 		return lastResult;
 	}
 	unsigned long long NowMs() { return GetTickCount64(); }
@@ -521,6 +975,13 @@ static bool DrainHookThreads(unsigned budgetMs, char* why = NULL, size_t whyByte
 		// A trampoline and its relay jump share one MinHook slot (minhook/src/buffer.h MEMORY_SLOT_SIZE, 64 on x64).
 		for (int i = 0; i < g_numTrampolines; i++)
 			ops.ranges[ops.numRanges++] = { (uintptr_t)g_trampolines[i], (uintptr_t)g_trampolines[i] + 64 };
+		// IPA-safe executable thunk page (if Selective MPO was enabled).
+		if (g_selectiveMpoThunk && g_selectiveMpoThunkSize > 0)
+			ops.ranges[ops.numRanges++] = { (uintptr_t)g_selectiveMpoThunk, (uintptr_t)g_selectiveMpoThunk + g_selectiveMpoThunkSize };
+		// Vtable-replacement function entry points: scan GPRs (RAX..R15) too so a thread preempted between
+		// `mov rax, [vtable+0x120]` and `call __guard_dispatch_icall_fptr` finishes before unload.
+		ops.indirectTargets[ops.numIndirectTargets++] = (uintptr_t)&CheckIndependentFlipSupport_DDisplay_hook;
+		ops.indirectTargets[ops.numIndirectTargets++] = (uintptr_t)&CheckIndependentFlipSupport_Legacy_hook;
 		ops.usable = true;
 	}
 	const bool clear = DwmHookDrainHooks(ops, budgetMs);
@@ -532,7 +993,10 @@ static bool DrainHookThreads(unsigned budgetMs, char* why = NULL, size_t whyByte
 		else if (ops.looks == 0)
 			sprintf_s(why, whyBytes, "%ld thread(s) counted inside for the whole wait", ops.Inside());
 		else if (ops.lastResult == 0 && ops.last.insideTid != 0)
-			sprintf_s(why, whyBytes, "thread %lu stands at %p inside the hook's code (count %ld, %d looks)",
+			sprintf_s(why, whyBytes,
+				ops.last.insideViaGpr
+					? "thread %lu holds indirect hook target %p in a GPR (count %ld, %d looks)"
+					: "thread %lu stands at %p inside the hook's code (count %ld, %d looks)",
 				ops.last.insideTid, (void*)ops.last.insideIp, ops.last.count, ops.looks);
 		else if (ops.lastResult == 0)
 			sprintf_s(why, whyBytes, "%ld thread(s) counted inside at the last of %d looks", ops.last.count, ops.looks);
@@ -547,11 +1011,25 @@ static bool DrainHookThreads(unsigned budgetMs, char* why = NULL, size_t whyByte
 // plain FreeLibrary, when the image is about to be unmapped whatever this does).
 // `closeUnloadEvents`: false on the unload-thread path so g_unloadRequestEvent stays open until after
 // UninitializeStuff() and g_unloadPrepared = true, right before FreeLibraryAndExitThread.
-static void TeardownAfterDrain(bool closeUnloadEvents)
+static void TeardownAfterDrain(bool closeUnloadEvents, bool flushRouting = true)
 {
 	// MinHook's trampoline pages too (also when the monitor thread did the revert: it only disables, and a hook that
-	// cannot render is unloaded by a live host on every re-injection).
+	// cannot render is unloaded by a live host on every re-injection). HookUninitialize also clears the SDR gamma
+	// hook's CreatePixelShader target / original / armed state and its call gate (CP4).
+	g_flipDiagEnabled.store(false, std::memory_order_release);
+	SetOverlayCtxFlipDiagGlobals(NULL, NULL);
 	HookUninitialize();
+	if (g_selectiveMpoThunk) {
+#if defined(_M_X64)
+		if (g_selectiveMpoRtFn) {
+			RtlDeleteFunctionTable(g_selectiveMpoRtFn);
+			g_selectiveMpoRtFn = NULL;
+		}
+#endif
+		VirtualFree(g_selectiveMpoThunk, 0, MEM_RELEASE);
+		g_selectiveMpoThunk = NULL;
+		g_selectiveMpoThunkSize = 0;
+	}
 	if (g_attachWorkerThread) { CloseHandle(g_attachWorkerThread); g_attachWorkerThread = NULL; }
 	if (closeUnloadEvents) {
 		CloseHandleOnce(&g_attachDoneEvent);
@@ -559,6 +1037,9 @@ static void TeardownAfterDrain(bool closeUnloadEvents)
 	}
 	if (g_hostMonitorThread) { CloseHandle(g_hostMonitorThread); g_hostMonitorThread = NULL; }
 	if (g_hostMonitorStopEvent) { CloseHandle(g_hostMonitorStopEvent); g_hostMonitorStopEvent = NULL; }
+	SetRoutingSaveEvent(NULL);
+	if (flushRouting) FlushPendingRoutingSave();
+	CloseHandleOnce(&g_routingSaveEvent);
 	if (g_unloadThread) { CloseHandle(g_unloadThread); g_unloadThread = NULL; }
 	if (g_unloadThreadStopEvent) { CloseHandle(g_unloadThreadStopEvent); g_unloadThreadStopEvent = NULL; }
 	CloseHandleOnce(&g_hookFailedEvent);
@@ -586,6 +1067,7 @@ static void RevertHook(bool hostGone)
 	// live panel-delivery capability. Nothing else tells a host that a hook works.
 	CloseHandleOnce(&g_heartbeatEvent);
 	CloseHandleOnce(&g_faldPanelLiveEvent);
+	CloseHandleOnce(&g_lutLiveEvent);
 
 	log_to_file(hostGone ? "DWM hook reverted (host exit) — DLL remains loaded but inert"
 	                     : "DWM hook reverted (render init failed) — DLL remains loaded but inert");
@@ -605,6 +1087,7 @@ static inline void NoteRenderInitFailed()
 	} else {
 		CloseHandleOnce(&g_heartbeatEvent);
 		CloseHandleOnce(&g_faldPanelLiveEvent);
+		CloseHandleOnce(&g_lutLiveEvent);
 	}
 }
 
@@ -663,11 +1146,19 @@ static DWORD HostMonitorThreadBody()
 	if (hostMutex) log_to_file("Host monitor: waiting on the host's liveness mutex (no polling)");
 
 	for (;;) {
-		HANDLE waits[3] = { g_hostMonitorStopEvent, g_hookFailedEvent, hostMutex };
+		HANDLE waits[4] = { g_hostMonitorStopEvent, g_hookFailedEvent, NULL, NULL };
+		DWORD count = 2;
+		if (hostMutex) waits[count++] = hostMutex;
+		const DWORD saveIdx = count;
+		const bool hasSave = (g_routingSaveEvent != NULL);
+		if (hasSave) waits[count++] = g_routingSaveEvent;
+		const DWORD wr = WaitForMultipleObjects(count, waits, FALSE, DwmHookMonitorTimeoutMs(pollingHost));
+		if (hasSave && wr == WAIT_OBJECT_0 + saveIdx) {
+			FlushPendingRoutingSave();
+			continue;
+		}
 		bool owns = false;
-		const DwmHookMonitorWake wake = DwmHookClassifyMonitorWait(
-			WaitForMultipleObjects(hostMutex ? 3 : 2, waits, FALSE, DwmHookMonitorTimeoutMs(pollingHost)),
-			hostMutex != NULL, &owns);
+		const DwmHookMonitorWake wake = DwmHookClassifyMonitorWait(wr, hostMutex != NULL, &owns);
 		if (owns) ReleaseMutex(hostMutex);
 		const DwmHookMonitorAction action = DwmHookMonitorDecide(wake, hostMutex != NULL, pollingHost);
 		if (action == DwmHookMonitorAction::WaitAgain) continue;
@@ -739,27 +1230,29 @@ bool aob_match_inverse(const void* buf1, const void* mask, const int buf_len)
 }
 
 // The 24H2-build path choice (DllMain, OS build 26100..26199 only): does this dwmcore carry the 25H2 code? Both 25H2
-// anchors must resolve: COverlayContext::Present, and COverlayContext::OverlaysEnabled with its OverlayTestMode
-// operand (rip+7+disp32) inside the image. Stack only (loader lock). A COPY of Dwmcore25h2AnchorsResolve in
+// anchors must resolve uniquely: COverlayContext::Present (count == 1), and COverlayContext::OverlaysEnabled (count == 1)
+// with its OverlayTestMode operand (rip+7+disp32) inside the image. Stack only. A COPY of Dwmcore25h2AnchorsResolve in
 // src/dwmcore_scan.cpp (the host mirrors this choice for its pre-flight and notice): keep the two in step.
 static bool Dwmcore25h2AnchorsResolve(const unsigned char* base, size_t size)
 {
-	bool present = false, overlays = false;
-	for (size_t i = 0; i < size && !(present && overlays); i++)
+	int cPresent = 0, cOverlays = 0;
+	bool otmOk = false;
+	for (size_t i = 0; i < size; i++)
 	{
 		const unsigned char* a = base + i;
 		const size_t left = size - i;
-		if (!present && sizeof COverlayContext_Present_bytes_w11_25h2 <= left &&
+		if (sizeof COverlayContext_Present_bytes_w11_25h2 <= left &&
 			!aob_match_inverse(a, COverlayContext_Present_bytes_w11_25h2, sizeof COverlayContext_Present_bytes_w11_25h2))
-			present = true;
-		if (!overlays && sizeof COverlayContext_OverlaysEnabled_bytes_w11_25h2 <= left &&
+			cPresent++;
+		if (sizeof COverlayContext_OverlaysEnabled_bytes_w11_25h2 <= left &&
 			!aob_match_inverse(a, COverlayContext_OverlaysEnabled_bytes_w11_25h2, sizeof COverlayContext_OverlaysEnabled_bytes_w11_25h2))
 		{
+			cOverlays++;
 			const long long otm = (long long)i + 7 + *(const int*)(a + 2);
-			if (otm >= 0 && (unsigned long long)otm < size) overlays = true;
+			if (otm >= 0 && (unsigned long long)otm < size) otmOk = true;
 		}
 	}
-	return present && overlays;
+	return cPresent == 1 && cOverlays == 1 && otmOk;
 }
 
 
@@ -771,29 +1264,35 @@ static bool Dwmcore25h2AnchorsResolve(const unsigned char* base, size_t size)
 static int g_suspiciousChangeCount = 0;
 #define SUSPICIOUS_CHANGE_DEBOUNCE 3
 
-static void UpdateLocalTonemapFromShared() {
-	if (!g_sharedConfig) return;
+static bool UpdateLocalTonemapFromShared() {
+	if (!g_sharedConfig) return false;
 
 	const volatile uint32_t* verPtr = reinterpret_cast<const volatile uint32_t*>(&g_sharedConfig->version);
 	uint32_t v1 = *verPtr;
-	if (v1 == g_localConfigVersion) return;
-	if (v1 & 1) return;  // Odd version = writer in progress
+	if (v1 == g_localConfigVersion) return true;
+	if (v1 & 1) return false;  // Odd version = writer in progress
 
 	std::atomic_thread_fence(std::memory_order_acquire);
 
-	// Head and tail are copied inside the same seqlock window (the host writes both in one pass).
-	DwmHookSharedConfigEx localEx;          // 1.5 KB on the stack; not static (callers may race)
-	memset(&localEx, 0, sizeof(localEx));
-	memcpy(&localEx, (const void*)g_sharedConfig,
-	       g_sharedHasTail ? sizeof(DwmHookSharedConfigEx) : sizeof(DwmHookSharedConfig));
+	// Head, FALD tuning tail, and V2 ext are copied inside the same seqlock window.
+	DwmHookSharedConfigV2 localV2;          // ~2.3 KB on the stack; not static (callers may race)
+	memset(&localV2, 0, sizeof(localV2));
+	const size_t copyBytes = g_sharedHasV2 ? sizeof(DwmHookSharedConfigV2)
+	                       : (g_sharedHasTail ? sizeof(DwmHookSharedConfigEx) : sizeof(DwmHookSharedConfig));
+	memcpy(&localV2, (const void*)g_sharedConfig, copyBytes);
+	DwmHookSharedConfigEx& localEx = localV2.ex;
 	DwmHookSharedConfig& local = localEx.head;
 
 	std::atomic_thread_fence(std::memory_order_acq_rel);
 	uint32_t v2 = *verPtr;
-	if (v1 != v2) return;
+	if (v1 != v2) return false;
 	const bool tailValid = g_sharedHasTail && localEx.tail.magic == DWM_HOOK_TAIL_MAGIC &&
 	                       localEx.tail.layoutVersion == DWM_HOOK_TAIL_LAYOUT_VERSION &&
 	                       localEx.tail.tuningBytes == sizeof(DwmHookFaldTuning);
+	const bool v2Valid = g_sharedHasV2 && tailValid &&
+	                     localV2.ext.magic == DWM_HOOK_EXT_MAGIC &&
+	                     localV2.ext.version == DWM_HOOK_EXT_VERSION &&
+	                     localV2.ext.entryBytes == sizeof(DwmHookMonitorExt);
 
 	// A host-triggered FALD dump is only RECORDED under the lock below; it is armed by this object's destructor, which runs
 	// after unlockState's (declared after it), on every return path: nothing of the dump (its lock, any I/O, a log line)
@@ -805,7 +1304,7 @@ static void UpdateLocalTonemapFromShared() {
 	} deferredDump;
 	AcquireSRWLockExclusive(&g_hookStateLock);
 	struct UnlockHookState { ~UnlockHookState() { ReleaseSRWLockExclusive(&g_hookStateLock); } } unlockState;
-	if (v1 == g_localConfigVersion) return;
+	if (v1 == g_localConfigVersion) return true;
 	g_localConfigVersion = local.version;
 
 	// Clamp numMonitors to prevent OOB from shared memory
@@ -822,6 +1321,7 @@ static void UpdateLocalTonemapFromShared() {
 	g_hdrDitherOff = local.hdrDitherOff ? 1u : 0u;
 	g_mhcPreviewWantGen.store(local.mhcPreviewGen, std::memory_order_release);   // live edit preview: picked up by RenderLUT (MhcPreviewSync)
 	g_mhcStandingWantGen.store(local.mhcStandingGen, std::memory_order_release); // standing MHC stages: picked up by RenderLUT (MhcStandingSync)
+	if (v2Valid) g_sharedGlobalFlags.store(localV2.ext.globalFlags, std::memory_order_release);
 	// The HDR output dither is sized for a 10-bit PQ link (shared/hdr_dither.h): note any HDR monitor below that once.
 	static uint32_t s_loggedLowBpcMask = 0;
 	for (uint32_t i = 0; i < numMons && i < 32; i++) {
@@ -913,12 +1413,32 @@ static void UpdateLocalTonemapFromShared() {
 		for (uint32_t i = 0; i < numMons && g_numMonitorHdrStates < 16; i++) {
 			auto& mc = local.monitors[i];
 			auto& ms = g_monitorHdrStates[g_numMonitorHdrStates];
+			ms = MonitorHdrState{};
 			ms.left = mc.left;
 			ms.top = mc.top;
 			ms.width = mc.width;
 			ms.height = mc.height;
 			ms.bpc = mc.bpc;
 			ms.isHdr = (mc.isHdr != 0);
+			ms.hostPid = local.hostPid;
+			if (v2Valid) {
+				const DwmHookMonitorExt& ext = localV2.ext.mon[i];
+				ms.adapterLuidLow = ext.adapterLuidLow;
+				ms.adapterLuidHigh = ext.adapterLuidHigh;
+				ms.vidPnSourceId = ext.vidPnSourceId;
+				ms.vidPnTargetId = ext.vidPnTargetId;
+				ms.identityValid = (ext.identityValid != 0);
+				ms.linkBpc = ext.linkBpc ? ext.linkBpc : mc.bpc;
+				ms.lutGen[0] = ext.lutGen[0];
+				ms.lutGen[1] = ext.lutGen[1];
+				ms.policyFlags = ext.policyFlags;
+				ms.sdrWhiteNits = ext.sdrWhiteNits;
+				ms.debandStrength = ext.debandStrength;
+				memcpy(ms.warmthMatrix, ext.warmthMatrix, sizeof(ms.warmthMatrix));
+			} else {
+				ms.linkBpc = mc.bpc;
+				ms.sdrWhiteNits = 80.0f;
+			}
 			g_numMonitorHdrStates++;
 		}
 
@@ -930,6 +1450,35 @@ static void UpdateLocalTonemapFromShared() {
 			g_routingPinsValid = false;
 			g_numRoutingPins = 0;
 			g_routingConfirmed = false;
+		}
+	} else if (v2Valid) {
+		// Even while a suspicious monitor-count/HDR transition is debouncing, apply hot LUT generations,
+		// policy flags, and VidPn identity immediately for existing positions so live swaps never stall.
+		for (uint32_t i = 0; i < numMons; i++) {
+			const auto& mc = local.monitors[i];
+			const auto& ext = localV2.ext.mon[i];
+			for (int j = 0; j < g_numMonitorHdrStates; j++) {
+				if (g_monitorHdrStates[j].left == mc.left && g_monitorHdrStates[j].top == mc.top) {
+					g_monitorHdrStates[j].hostPid = local.hostPid;
+					g_monitorHdrStates[j].lutGen[0] = ext.lutGen[0];
+					g_monitorHdrStates[j].lutGen[1] = ext.lutGen[1];
+					g_monitorHdrStates[j].policyFlags = ext.policyFlags;
+					g_monitorHdrStates[j].linkBpc = ext.linkBpc ? ext.linkBpc : mc.bpc;
+					g_monitorHdrStates[j].sdrWhiteNits = ext.sdrWhiteNits;
+					g_monitorHdrStates[j].debandStrength = ext.debandStrength;
+					memcpy(g_monitorHdrStates[j].warmthMatrix, ext.warmthMatrix, sizeof(g_monitorHdrStates[j].warmthMatrix));
+					if (ext.identityValid) {
+						g_monitorHdrStates[j].adapterLuidLow = ext.adapterLuidLow;
+						g_monitorHdrStates[j].adapterLuidHigh = ext.adapterLuidHigh;
+						g_monitorHdrStates[j].vidPnSourceId = ext.vidPnSourceId;
+						g_monitorHdrStates[j].vidPnTargetId = ext.vidPnTargetId;
+						g_monitorHdrStates[j].identityValid = true;
+					} else {
+						g_monitorHdrStates[j].identityValid = false;
+					}
+					break;
+				}
+			}
 		}
 	}
 
@@ -995,6 +1544,7 @@ static void UpdateLocalTonemapFromShared() {
 	if (local.lutReloadFlag) {
 		log_to_file("Shared memory: lutReloadFlag set (not yet implemented)");
 	}
+	return true;
 }
 
 LocalTonemapParams* FindTonemapForMonitor(int left, int top) {
@@ -1094,15 +1644,6 @@ static __declspec(noinline) void LogOverlaySwapChainInfoOnce(void* overlaySwapCh
 	log_to_file(msg);
 }
 
-// MinHook executes dynamically allocated RWX trampolines; bypass CFG solely for the indirect
-// jump into those trampolines while keeping full Control Flow Guard on all other indirect calls.
-template <typename Fn, typename... Args>
-__declspec(noinline) __declspec(guard(nocf))
-static auto CallMinHookTrampoline(Fn fn, Args... args) -> decltype(fn(args...))
-{
-	return fn(args...);
-}
-
 // SEH-guarded rectVec reader (no C++ destructors): validates pointers and caps numRects <= 4096.
 static bool ReadRectVec(const rectVec* rv, struct tagRECT*& startOut, int& countOut)
 {
@@ -1124,17 +1665,37 @@ static bool ReadRectVec(const rectVec* rv, struct tagRECT*& startOut, int& count
 	}
 }
 
+// CP3 S1: the context's flip state, read only on the audited dwmcore build (g_flipDiagEnabled), logged only when it
+// changed (hook_render.cpp NoteOverlayCtxFlipState). A handful of SEH-guarded reads per present otherwise.
+static void NoteFlipDiagForPresent(void* ctx, void* overlaySwapChain)
+{
+	OverlayCtxFlipState st;
+	if (ReadOverlayCtxFlipState_25H2(ctx, overlaySwapChain, &g_flipDiagRes, &st))
+		NoteOverlayCtxFlipState(ctx, st);
+}
+
 long long COverlayContext_Present_hook_24h2(void* self, void* overlaySwapChain, unsigned int a3, rectVec* rectVec,
 	int a5, void* a6, bool a7)
 {
 	DwmHookCallScope inHook(g_hookCalls);   // first statement to return: shared/dwm_hook_unload.h
 	if (g_diagNoLutDraw) {
+		// 'n' keeps everything but the LUT draw: an armed SDR Gamma 2.2 still follows its switch (the shared read is
+		// skipped as before when it is not armed).
+		if (g_sdrGammaPresentSweep.load(std::memory_order_relaxed)) {
+			UpdateLocalTonemapFromShared();
+			SdrGammaPresentSweepIfNeeded();
+		}
 		MarkContextCopiesStale(self);
 		return CallMinHookTrampoline(COverlayContext_Present_orig_24h2, self, overlaySwapChain, a3, rectVec, a5, a6, a7);
 	}
 
 	// Check for shared memory updates (live tonemap param changes from host)
 	UpdateLocalTonemapFromShared();
+	// CP4: with g_sharedGlobalFlags fresh, before RenderLUT and the original Present. Inside the counted scope (the
+	// unload drain covers it); it walks dwmcore's resource list under its own guards and never touches the device
+	// context's pipeline state.
+	if (g_sdrGammaPresentSweep.load(std::memory_order_relaxed))
+		SdrGammaPresentSweepIfNeeded();
 
 	{
 		LOG_ONLY_ONCE("I am inside COverlayContext::Present hook inside the main if condition")
@@ -1157,28 +1718,45 @@ long long COverlayContext_Present_hook_24h2(void* self, void* overlaySwapChain, 
 		{
 			bool success = false;
 
-			ID3D11Texture2D* backBuffer = GetBackBuffer_25H2(overlaySwapChain);
-			if (backBuffer)
+			if (g_flipDiagEnabled.load(std::memory_order_acquire))
+				NoteFlipDiagForPresent(self, overlaySwapChain);
+
+			if (IsHardwareProtected_25H2(overlaySwapChain))
 			{
-				if (ApplyLUTDirect(self, backBuffer, rects, numRects))
-				{
-					SetLUTActive(self);
-					success = true;
-				}
-				backBuffer->Release();
+				LOG_ONLY_ONCE("25H2: Skipping hardware-protected overlaySwapChain (vt[7])")
+				MarkContextCopiesStale(self);
+				RecordContextBypassTelemetry(self, 0u, DWM_HOOK_BYPASS_PROTECTED);
+				UnsetLUTActive(self);
 			}
 			else
 			{
-				MarkContextCopiesStale(self);   // this present never reached the clean copies
+				ID3D11Texture2D* backBuffer = GetBackBuffer_25H2(overlaySwapChain);
+				if (backBuffer)
+				{
+					MonitorVidPnIdentity scId = {};
+					ReadSwapChainIdentity_25H2(overlaySwapChain, scId);
+					if (ApplyLUTDirect(self, backBuffer, rects, numRects, scId.valid ? &scId : NULL))
+					{
+						SetLUTActive(self);
+						success = true;
+					}
+					backBuffer->Release();
+				}
+				else
+				{
+					MarkContextCopiesStale(self);   // this present never reached the clean copies
+				}
+
+				if (!success)
+				{
+					UnsetLUTActive(self);
+				}
 			}
 
-			// No fallback probing — ApplyLUTDirect returning false means
-			// this monitor has no LUT configured, not a failure to try harder.
-
-			if (!success)
-			{
-				UnsetLUTActive(self);
-			}
+			// CP3 S2: whether THIS present was protected content (the vt[7] check above, or the back buffer's
+			// MiscFlags inside the apply: both report DWM_HOOK_BYPASS_PROTECTED) becomes the context's "last present".
+			if (HookSelectiveIFlipActive())
+				SelectiveCtxEndPresent(self);
 		}
 		else
 		{
@@ -1219,6 +1797,9 @@ long COverlayContext_Present_hook(void* self, void* overlaySwapChain, unsigned i
 {
 	DwmHookCallScope inHook(g_hookCalls);   // first statement to return: shared/dwm_hook_unload.h
 	UpdateLocalTonemapFromShared();
+	// CP4: same place as the 24H2/25H2 hook (fresh flags, before RenderLUT and the original Present).
+	if (g_sdrGammaPresentSweep.load(std::memory_order_relaxed))
+		SdrGammaPresentSweepIfNeeded();
 
 	if (_ReturnAddress() < (void*)COverlayContext_Present_real_orig)
 	{
@@ -1266,9 +1847,24 @@ CWindowContext_IsCandidateDirectFlipCompatbile_t* CWindowContext_IsCandidateDire
 
 // Check if any active processing (LUT, tonemap, FALD, or MHC stage) requires DWM composition
 static bool HasActiveHookProcessing() {
+	if (HookSelectiveIFlipActive()) {
+		AcquireSRWLockShared(&g_hookStateLock);
+		bool any = false;
+		for (int m = 0; m < g_numMonitorHdrStates; m++) {
+			const uint32_t pf = g_monitorHdrStates[m].policyFlags;
+			if ((pf & DWM_HOOK_POLICY_NEEDS_COMPOSITION) != 0 &&
+			    (pf & DWM_HOOK_POLICY_VRR_PASSTHROUGH) == 0) {
+				any = true;
+				break;
+			}
+		}
+		ReleaseSRWLockShared(&g_hookStateLock);
+		return any;
+	}
 	const uint32_t previewGen = g_mhcPreviewWantGen.load(std::memory_order_acquire);
 	const uint32_t standingGen = g_mhcStandingWantGen.load(std::memory_order_acquire);
-	if (DwmHookHasActiveWork(numLuts, false, false, previewGen, standingGen)) return true;
+	const int activeLuts = GetActiveLutCount();
+	if (DwmHookHasActiveWork(activeLuts, false, false, previewGen, standingGen)) return true;
 	AcquireSRWLockShared(&g_hookStateLock);
 	bool hasTonemap = false;
 	// The tonemapper only runs on a display in HDR (RenderLUT: colorMode 1). The host sends the
@@ -1291,8 +1887,14 @@ static bool HasActiveHookProcessing() {
 			if (DwmHookFaldEnabled(g_localFald[i].flags)) { hasFald = true; break; }
 		}
 	}
+	// CP5 in-DWM display modules need composition (host only sets DWM_HOOK_POLICY_DEBAND on FP16 HDR/ACM displays).
+	constexpr uint32_t kExtraModuleMask = DWM_HOOK_POLICY_DEBAND | DWM_HOOK_POLICY_WARMTH | DWM_HOOK_POLICY_ANALYSIS_MASK;
+	bool hasExtra = false;
+	for (int j = 0; j < g_numMonitorHdrStates; j++) {
+		if ((g_monitorHdrStates[j].policyFlags & kExtraModuleMask) != 0u) { hasExtra = true; break; }
+	}
 	ReleaseSRWLockShared(&g_hookStateLock);
-	return DwmHookHasActiveWork(numLuts, hasTonemap, hasFald, previewGen, standingGen);
+	return hasExtra || DwmHookHasActiveWork(activeLuts, hasTonemap, hasFald, previewGen, standingGen);
 }
 
 bool CWindowContext_IsCandidateDirectFlipCompatbile_hook(void* self, void* a2, bool a3)
@@ -1355,6 +1957,11 @@ bool COverlayContext_IsDirectFlipSupportedOnTarget_hook(void* self, void* a2, vo
 	{
 		return false;
 	}
+	// CP3 S2: Selective iFlip only (4ode: HookSelectiveIFlipActive() is false and nothing changes).
+	if (HookSelectiveIFlipActive() && SelectiveContextRefusesDirectFlip(self))
+	{
+		return false;
+	}
 	return CallMinHookTrampoline(COverlayContext_IsDirectFlipSupportedOnTarget_orig, self, a2, a3);
 }
 
@@ -1386,6 +1993,11 @@ bool COverlayContext_IsCandidateDirectFlipCompatbile_hook_24h2(void* self, void*
 	{
 		return false;
 	}
+	// CP3 S2: Selective iFlip only (4ode: HookSelectiveIFlipActive() is false and nothing changes).
+	if (HookSelectiveIFlipActive() && SelectiveContextRefusesDirectFlip(self))
+	{
+		return false;
+	}
 	return CallMinHookTrampoline(COverlayContext_IsCandidateDirectFlipCompatbile_orig_24h2, self, a2, a3, a4, a5, a6);
 }
 
@@ -1394,6 +2006,11 @@ bool COverlayContext_IsCandidateDirectFlipCompatbile_hook(void* self, void* a2, 
 {
 	DwmHookCallScope inHook(g_hookCalls);   // first statement to return: shared/dwm_hook_unload.h
 	if (IsLUTActive(self))
+	{
+		return false;
+	}
+	// CP3 S2: Selective iFlip only (25H2; never active on the builds this hook serves, kept for one rule everywhere).
+	if (HookSelectiveIFlipActive() && SelectiveContextRefusesDirectFlip(self))
 	{
 		return false;
 	}
@@ -1431,13 +2048,18 @@ static bool UnloadNow()
 	// The hooks first, and the answer read (whoever reverted earlier may have been told no): with a hook still live
 	// "nobody inside" would mean nothing the moment after it was seen. Refused here, nothing else has changed: the
 	// heartbeat stays open and the hook goes on working, which is what the host must go on believing.
+	g_detachRequested.store(true, std::memory_order_release);
 	if (!DisableHooksChecked()) {
 		log_to_file("Unload REFUSED: the hooks could not be disabled - staying loaded, still working");
 		return false;
 	}
 	CloseHandleOnce(&g_heartbeatEvent);
 	CloseHandleOnce(&g_faldPanelLiveEvent);
-	EnsurePatchesRestoredAndHooksDisabled();
+	CloseHandleOnce(&g_lutLiveEvent);
+	if (!EnsurePatchesRestoredAndHooksDisabled()) {
+		log_to_file("Unload REFUSED: vtable slots or hooks could not be restored - staying loaded, inert");
+		return false;
+	}
 
 	// The monitor thread: stopped and waited for until it has ENDED. Its count goes down as its last statement, but
 	// its exit then still runs this image's per-thread CRT cleanup; outside the loader lock a join is possible.
@@ -1484,6 +2106,38 @@ static DWORD WINAPI UnloadThreadFunc(LPVOID)
 	return 0;
 }
 
+// The unload thread for the request event made at the top of the attach (shared/dwm_hook_unload.h): after a good attach,
+// and for a DLL that has to stay loaded after a failed one, so that a later request can still take it out cleanly.
+static bool StartUnloadThread()
+{
+	if (!g_unloadRequestEvent) return false;
+	if (!g_unloadThreadStopEvent) g_unloadThreadStopEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+	if (!g_unloadThreadStopEvent) return false;
+	g_hookCalls.inside.fetch_add(1, std::memory_order_acq_rel);   // counted before it exists
+	g_unloadThread = CreateThread(NULL, 0, UnloadThreadFunc, NULL, 0, NULL);
+	if (!g_unloadThread) g_hookCalls.inside.fetch_sub(1, std::memory_order_acq_rel);
+	return g_unloadThread != NULL;
+}
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved);
+
+// No thread serves an unload request, and a thread of dwm.exe may be (or come) inside the hook: pinned, so that a
+// FreeLibrary from outside cannot unmap the code under it. Stays until dwm.exe ends. Never for a DLL whose unload
+// thread runs: that one leaves by its own FreeLibraryAndExitThread after the drain, and a pin would make that a no-op
+// and keep every later injection out of this dwm.exe.
+static void PinInDwm()
+{
+	HMODULE hPinned = NULL;
+	if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+	                       (LPCWSTR)&DllMain, &hPinned)) {
+		log_to_file("WARNING: no unload thread - the DLL is pinned and stays loaded until dwm.exe restarts");
+	} else {
+		char msg[128];
+		sprintf_s(msg, "WARNING: no unload thread, and the DLL could not be pinned (error %lu)", GetLastError());
+		log_to_file(msg);
+	}
+}
+
 // Heavy attach work — runs on a worker thread OUTSIDE LdrpLoaderLock so AOB scanning, file I/O,
 // MinHook thread freezes, and atomic OverlaysEnabled patching never deadlock under the loader lock.
 // Returns true if the DLL should stay resident (even in hookLevel=0 inert mode), false on failure.
@@ -1508,6 +2162,8 @@ static bool AttachWorkerBody(bool& keepLoaded)
 		log_to_file("ERROR: GetModuleInformation failed for dwmcore.dll");
 		return false;
 	}
+	g_dwmcoreBase = (uintptr_t)dwmcore;
+	g_dwmcoreEnd = g_dwmcoreBase + (uintptr_t)moduleInfo.SizeOfImage;
 
 	OSVERSIONINFOEX versionInfo;
 	ZeroMemory(&versionInfo, sizeof OSVERSIONINFOEX);
@@ -1562,19 +2218,39 @@ static bool AttachWorkerBody(bool& keepLoaded)
 		DwmHookStagePathA(DWM_HOOK_MONITORS_FILE_A, monitorsPath, sizeof(monitorsPath));
 		FILE* mf = NULL;
 		if (monitorsPath[0] && fopen_s(&mf, monitorsPath, "r") == 0 && mf) {
+			char line[256] = {};
 			int count = 0;
-			if (fscanf_s(mf, "%d", &count) == 1) {
-				for (int i = 0; i < count && g_numMonitorHdrStates < 16; i++) {
-					int left, top, w, h, bpc, hdr;
-					if (fscanf_s(mf, "%d %d %d %d %d %d", &left, &top, &w, &h, &bpc, &hdr) == 6) {
+			if (fgets(line, sizeof(line), mf) && sscanf_s(line, "%d", &count) == 1) {
+				for (int i = 0; i < count && g_numMonitorHdrStates < 16 && fgets(line, sizeof(line), mf); i++) {
+					int left = 0, top = 0, w = 0, h = 0, bpc = 0, hdr = 0;
+					unsigned int luidLo = 0, vidPnSrc = 0, vidPnTgt = 0;
+					int luidHi = 0;
+					int parsed = sscanf_s(line, "%d %d %d %d %d %d %u %d %u %u",
+						&left, &top, &w, &h, &bpc, &hdr, &luidLo, &luidHi, &vidPnSrc, &vidPnTgt);
+					if (parsed >= 6) {
 						auto& ms = g_monitorHdrStates[g_numMonitorHdrStates];
+						ms = MonitorHdrState{};
 						ms.left = left; ms.top = top;
 						ms.width = (UINT)w; ms.height = (UINT)h;
-						ms.bpc = (UINT)bpc; ms.isHdr = (hdr != 0);
+						ms.bpc = (UINT)bpc; ms.linkBpc = (UINT)bpc; ms.isHdr = (hdr != 0);
+						ms.sdrWhiteNits = 80.0f;
+						if (parsed == 10 && (luidLo != 0 || luidHi != 0)) {
+							ms.adapterLuidLow = luidLo;
+							ms.adapterLuidHigh = luidHi;
+							ms.vidPnSourceId = vidPnSrc;
+							ms.vidPnTargetId = vidPnTgt;
+							ms.identityValid = true;
+						}
 
 						char msg[256];
-						snprintf(msg, sizeof(msg), "monitors.dat: (%d,%d) %s bpc=%u %ux%u",
-							left, top, ms.isHdr ? "HDR" : "SDR", ms.bpc, ms.width, ms.height);
+						if (ms.identityValid) {
+							snprintf(msg, sizeof(msg), "monitors.dat: (%d,%d) %s bpc=%u %ux%u LUID=%08X:%08X src=%u tgt=%u",
+								left, top, ms.isHdr ? "HDR" : "SDR", ms.bpc, ms.width, ms.height,
+								(unsigned)ms.adapterLuidHigh, ms.adapterLuidLow, ms.vidPnSourceId, ms.vidPnTargetId);
+						} else {
+							snprintf(msg, sizeof(msg), "monitors.dat: (%d,%d) %s bpc=%u %ux%u",
+								left, top, ms.isHdr ? "HDR" : "SDR", ms.bpc, ms.width, ms.height);
+						}
 						log_to_file(msg);
 
 						g_numMonitorHdrStates++;
@@ -1597,19 +2273,29 @@ static bool AttachWorkerBody(bool& keepLoaded)
 			{
 				g_sharedMemHandle = OpenFileMappingW(FILE_MAP_READ, FALSE, DWM_HOOK_CONFIG_NAME);
 				if (g_sharedMemHandle) {
-					// Head + FALD tuning tail; an older host's mapping is the 464-byte head only, and
-					// then starfield runs on its defaults.
+					// V2 (head + FALD tuning tail + identity/hot-LUT/policy ext); falls back cleanly to Ex, then head.
 					g_sharedConfig = (const DwmHookSharedConfig*)MapViewOfFile(
-						g_sharedMemHandle, FILE_MAP_READ, 0, 0, sizeof(DwmHookSharedConfigEx));
-					g_sharedHasTail = (g_sharedConfig != NULL);
+						g_sharedMemHandle, FILE_MAP_READ, 0, 0, sizeof(DwmHookSharedConfigV2));
+					g_sharedHasV2 = (g_sharedConfig != NULL);
+					g_sharedHasTail = g_sharedHasV2;
+					if (!g_sharedConfig) {
+						g_sharedConfig = (const DwmHookSharedConfig*)MapViewOfFile(
+							g_sharedMemHandle, FILE_MAP_READ, 0, 0, sizeof(DwmHookSharedConfigEx));
+						g_sharedHasTail = (g_sharedConfig != NULL);
+					}
 					if (!g_sharedConfig)
 						g_sharedConfig = (const DwmHookSharedConfig*)MapViewOfFile(
 							g_sharedMemHandle, FILE_MAP_READ, 0, 0, sizeof(DwmHookSharedConfig));
 					if (g_sharedConfig) {
-						log_to_file(g_sharedHasTail ? "Shared memory opened OK (with FALD tuning tail)"
+						log_to_file(g_sharedHasV2 ? "Shared memory opened OK (V2: identity + hot LUTs + policies)"
+						          : g_sharedHasTail ? "Shared memory opened OK (with FALD tuning tail)"
 						                            : "Shared memory opened OK (head only: FALD tuning at defaults)");
-						// Initial read of tonemap params
-						UpdateLocalTonemapFromShared();
+						// Initial read of tonemap + V2 global flags: retry across a concurrent host write so a single
+						// torn seqlock read at attach cannot silently drop opt-in globalFlags for the whole injection.
+						for (int tries = 0; tries < 8; tries++) {
+							if (UpdateLocalTonemapFromShared()) break;
+							YieldProcessor();
+						}
 					} else {
 						log_to_file("WARNING: MapViewOfFile failed for shared memory");
 						CloseHandle(g_sharedMemHandle);
@@ -1620,220 +2306,186 @@ static bool AttachWorkerBody(bool& keepLoaded)
 				}
 			}
 
-			// The four branch scans below (and the 25H2 dedicated OverlaysEnabled pass) have COPIES in
-			// src/dwmcore_scan.cpp (the host's pre-flight and the offline pattern audit, which run them over a
-			// dwmcore.dll file read as data). Change a loop here, change it there; the patterns themselves have one
-			// source, shared/dwm_hook_patterns.h.
+			// The four branch scans below have COPIES in src/dwmcore_scan.cpp (the host's pre-flight and the
+			// offline pattern audit, which run them over a dwmcore.dll image). Change a loop here, change it there;
+			// the patterns themselves have one source, shared/dwm_hook_patterns.h.
+			// 25H2 and long Win11/24H2 patterns scan the full image and reject ambiguous (count > 1) matches;
+			// known-short legacy patterns (24H2 6-byte Present, pre-24H2 Win11 4-fixed-byte OverlaysEnabled, Win10)
+			// retain first-match semantics so older builds are never false-rejected.
 			if (isWindows11_25h2)
 			{
-				for (size_t i = 0; i <= moduleInfo.SizeOfImage - sizeof COverlayContext_OverlaysEnabled_bytes_w11_25h2; i++)
+				int cPresent = 0, cIcdfc = 0, cWinCtx = 0, cCompSc = 0, cCompVis = 0, cDfTarget = 0, cAdvDf = 0, cOvEn = 0;
+				unsigned char* pPresent = NULL;
+				unsigned char* pIcdfc = NULL;
+				unsigned char* pWinCtx = NULL;
+				unsigned char* pCompSc = NULL;
+				unsigned char* pCompVis = NULL;
+				unsigned char* pDfTarget = NULL;
+				unsigned char* pAdvDf = NULL;
+				unsigned char* pOvEn = NULL;
+
+				for (size_t i = 0; i < moduleInfo.SizeOfImage; i++)
 				{
 					unsigned char* address = (unsigned char*)dwmcore + i;
-					if (!COverlayContext_Present_orig_24h2 && sizeof COverlayContext_Present_bytes_w11_25h2 <= moduleInfo.
-						SizeOfImage - i && !aob_match_inverse(address, COverlayContext_Present_bytes_w11_25h2,
-							sizeof COverlayContext_Present_bytes_w11_25h2))
+					const size_t left = moduleInfo.SizeOfImage - i;
+					if (sizeof COverlayContext_Present_bytes_w11_25h2 <= left &&
+						!aob_match_inverse(address, COverlayContext_Present_bytes_w11_25h2, sizeof COverlayContext_Present_bytes_w11_25h2))
 					{
-						COverlayContext_Present_orig_24h2 = (COverlayContext_Present_24h2_t*)address;
-						COverlayContext_Present_real_orig_24h2 = COverlayContext_Present_orig_24h2;
+						if (++cPresent == 1) pPresent = address;
 					}
-					else if (!COverlayContext_IsCandidateDirectFlipCompatbile_orig_24h2 && sizeof
-						COverlayContext_IsCandidateDirectFlipCompatbile_bytes_w11_25h2 <= moduleInfo.SizeOfImage - i && !
-						aob_match_inverse(
-							address, COverlayContext_IsCandidateDirectFlipCompatbile_bytes_w11_25h2,
-							sizeof COverlayContext_IsCandidateDirectFlipCompatbile_bytes_w11_25h2))
+					// Note: COverlayContext_IsCandidateDirectFlipCompatible (27 B) is an exact prefix of
+					// CCompSwapChain_IsCandidateDirectFlipCompatible (30 B); match CCompSwapChain first so a
+					// CCompSwapChain hit does not make COverlayContext_IsCandidateDirectFlipCompatible ambiguous.
+					bool isCompSc = false;
+					if (sizeof CCompSwapChain_IsCandidateDirectFlipCompatible_bytes_w11_25h2 <= left &&
+						!aob_match_inverse(address, CCompSwapChain_IsCandidateDirectFlipCompatible_bytes_w11_25h2, sizeof CCompSwapChain_IsCandidateDirectFlipCompatible_bytes_w11_25h2))
 					{
-						COverlayContext_IsCandidateDirectFlipCompatbile_orig_24h2 = (
-							COverlayContext_IsCandidateDirectFlipCompatbile_24h2_t*)address;
+						isCompSc = true;
+						if (++cCompSc == 1) pCompSc = address;
 					}
-					else if (!CWindowContext_IsCandidateDirectFlipCompatbile_orig && sizeof CWindowContext_IsCandidateDirectFlipCompatible_bytes_w11_25h2
-						<= moduleInfo.SizeOfImage - i && !aob_match_inverse(
-							address, CWindowContext_IsCandidateDirectFlipCompatible_bytes_w11_25h2,
-							sizeof CWindowContext_IsCandidateDirectFlipCompatible_bytes_w11_25h2))
+					if (!isCompSc && sizeof COverlayContext_IsCandidateDirectFlipCompatbile_bytes_w11_25h2 <= left &&
+						!aob_match_inverse(address, COverlayContext_IsCandidateDirectFlipCompatbile_bytes_w11_25h2, sizeof COverlayContext_IsCandidateDirectFlipCompatbile_bytes_w11_25h2))
 					{
-						CWindowContext_IsCandidateDirectFlipCompatbile_orig = (CWindowContext_IsCandidateDirectFlipCompatbile_t*)address;
+						if (++cIcdfc == 1) pIcdfc = address;
 					}
-					else if (!CCompSwapChain_IsCandidateDirectFlipCompatbile_orig && sizeof CCompSwapChain_IsCandidateDirectFlipCompatible_bytes_w11_25h2
-						<= moduleInfo.SizeOfImage - i && !aob_match_inverse(
-							address, CCompSwapChain_IsCandidateDirectFlipCompatible_bytes_w11_25h2,
-							sizeof CCompSwapChain_IsCandidateDirectFlipCompatible_bytes_w11_25h2))
+					if (sizeof CWindowContext_IsCandidateDirectFlipCompatible_bytes_w11_25h2 <= left &&
+						!aob_match_inverse(address, CWindowContext_IsCandidateDirectFlipCompatible_bytes_w11_25h2, sizeof CWindowContext_IsCandidateDirectFlipCompatible_bytes_w11_25h2))
 					{
-						CCompSwapChain_IsCandidateDirectFlipCompatbile_orig = (CCompSwapChain_IsCandidateDirectFlipCompatbile_t*)address;
+						if (++cWinCtx == 1) pWinCtx = address;
 					}
-					else if (!CCompVisual_IsCandidateForPromotion_orig && sizeof CCompVisual_IsCandidateForPromotion_bytes_w11_25h2
-						<= moduleInfo.SizeOfImage - i && !aob_match_inverse(
-							address, CCompVisual_IsCandidateForPromotion_bytes_w11_25h2,
-							sizeof CCompVisual_IsCandidateForPromotion_bytes_w11_25h2))
+					if (sizeof CCompVisual_IsCandidateForPromotion_bytes_w11_25h2 <= left &&
+						!aob_match_inverse(address, CCompVisual_IsCandidateForPromotion_bytes_w11_25h2, sizeof CCompVisual_IsCandidateForPromotion_bytes_w11_25h2))
 					{
-						CCompVisual_IsCandidateForPromotion_orig = (CCompVisual_IsCandidateForPromotion_t*)address;
+						if (++cCompVis == 1) pCompVis = address;
 					}
-					else if (!COverlayContext_IsDirectFlipSupportedOnTarget_orig && sizeof COverlayContext_IsDirectFlipSupportedOnTarget_bytes_w11_25h2
-						<= moduleInfo.SizeOfImage - i && !aob_match_inverse(
-							address, COverlayContext_IsDirectFlipSupportedOnTarget_bytes_w11_25h2,
-							sizeof COverlayContext_IsDirectFlipSupportedOnTarget_bytes_w11_25h2))
+					if (sizeof COverlayContext_IsDirectFlipSupportedOnTarget_bytes_w11_25h2 <= left &&
+						!aob_match_inverse(address, COverlayContext_IsDirectFlipSupportedOnTarget_bytes_w11_25h2, sizeof COverlayContext_IsDirectFlipSupportedOnTarget_bytes_w11_25h2))
 					{
-						COverlayContext_IsDirectFlipSupportedOnTarget_orig = (COverlayContext_IsDirectFlipSupportedOnTarget_t*)address;
+						if (++cDfTarget == 1) pDfTarget = address;
 					}
-					else if (!CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_orig && sizeof CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_bytes_w11_25h2
-						<= moduleInfo.SizeOfImage - i && !aob_match_inverse(
-							address, CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_bytes_w11_25h2,
-							sizeof CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_bytes_w11_25h2))
+					if (sizeof CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_bytes_w11_25h2 <= left &&
+						!aob_match_inverse(address, CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_bytes_w11_25h2, sizeof CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_bytes_w11_25h2))
 					{
-						CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_orig = (CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_t*)address;
+						if (++cAdvDf == 1) pAdvDf = address;
 					}
-					else if (!COverlayContext_OverlaysEnabled_orig && sizeof COverlayContext_OverlaysEnabled_bytes_w11_25h2
-						<= moduleInfo.SizeOfImage - i && !aob_match_inverse(
-							address, COverlayContext_OverlaysEnabled_bytes_w11_25h2,
-							sizeof COverlayContext_OverlaysEnabled_bytes_w11_25h2))
+					if (sizeof COverlayContext_OverlaysEnabled_bytes_w11_25h2 <= left &&
+						!aob_match_inverse(address, COverlayContext_OverlaysEnabled_bytes_w11_25h2, sizeof COverlayContext_OverlaysEnabled_bytes_w11_25h2))
 					{
-						COverlayContext_OverlaysEnabled_orig = (COverlayContext_OverlaysEnabled_t*)address;
-
-
-
-
-						int rip_offset = *(int*)(address + 2);
-						int* candidatePtr = (int*)(address + 7 + rip_offset);
-						// Validate computed address is within dwmcore.dll image range
-						if ((unsigned char*)candidatePtr >= (unsigned char*)dwmcore &&
-							(unsigned char*)candidatePtr < (unsigned char*)dwmcore + moduleInfo.SizeOfImage)
-						{
-							g_pOverlayTestMode = candidatePtr;
-
-							ResolveDisableIndependentFlip((const unsigned char*)dwmcore,
-								moduleInfo.SizeOfImage, candidatePtr);
-						}
-						else
-						{
-							g_pOverlayTestMode = NULL;
-							LOG_ONLY_ONCE("WARNING: g_pOverlayTestMode address outside dwmcore.dll range — skipped");
-						}
-
-
-
-						// CCompSwapChain_IsCandidateIndependentFlipCompatible: not scanned on
-						// 25H2 — DisableIndependentFlip=1 handles independent flip suppression.
-					}
-					if (COverlayContext_Present_orig_24h2 && COverlayContext_IsCandidateDirectFlipCompatbile_orig_24h2 &&
-						COverlayContext_OverlaysEnabled_orig)
-					{
-						break;
+						if (++cOvEn == 1) pOvEn = address;
 					}
 				}
-			{
-					// PDB-derived fallback: if AOB scan missed OverlaysEnabled,
-					// OverlayTestMode, or DisableIndependentFlip, resolve them from
-					// known RVAs (dwmcore.dll 10.0.26100.8115, KB5089549).
-					// Fallback: if the main else-if chain missed OverlaysEnabled
-					// (can happen when chain order prevents match), do a dedicated pass.
-					if (!COverlayContext_OverlaysEnabled_orig && moduleInfo.SizeOfImage >= 17) {
-						for (size_t j = 0; j < moduleInfo.SizeOfImage - 17; j++) {
-							unsigned char* c = (unsigned char*)dwmcore + j;
-							if (c[0] == 0x83 && c[1] == 0x3D &&
-							    c[6] == 0x05 && c[7] == 0x74 && c[8] == 0x09 &&
-							    c[9] == 0x83 && c[10] == 0x79 && c[11] == 0x28 &&
-							    c[12] == 0x01 && c[13] == 0x0F && c[14] == 0x97 &&
-							    c[15] == 0xC0 && c[16] == 0xC3)
-							{
-								COverlayContext_OverlaysEnabled_orig = (COverlayContext_OverlaysEnabled_t*)c;
-								log_to_file("OverlaysEnabled found via dedicated scan");
 
-								int rip_offset = *(int*)(c + 2);
-								int* otmCandidate = (int*)(c + 7 + rip_offset);
-								if ((unsigned char*)otmCandidate >= (unsigned char*)dwmcore &&
-								    (unsigned char*)otmCandidate < (unsigned char*)dwmcore + moduleInfo.SizeOfImage)
-								{
-									g_pOverlayTestMode = otmCandidate;
-									ResolveDisableIndependentFlip((const unsigned char*)dwmcore,
-										moduleInfo.SizeOfImage, otmCandidate);
-								}
-								break;
-							}
-						}
-						if (!COverlayContext_OverlaysEnabled_orig)
-							log_to_file("WARNING: OverlaysEnabled not found");
+				if (cPresent == 1) {
+					COverlayContext_Present_orig_24h2 = (COverlayContext_Present_24h2_t*)pPresent;
+					COverlayContext_Present_real_orig_24h2 = COverlayContext_Present_orig_24h2;
+				} else if (cPresent > 1) {
+					log_to_file("ERROR: COverlayContext::Present pattern ambiguous (>1 match) — failing closed");
+				}
+				if (cIcdfc == 1) COverlayContext_IsCandidateDirectFlipCompatbile_orig_24h2 = (COverlayContext_IsCandidateDirectFlipCompatbile_24h2_t*)pIcdfc;
+				else if (cIcdfc > 1) log_to_file("WARNING: IsCandidateDirectFlipCompatible pattern ambiguous — skipped");
+				if (cWinCtx == 1) CWindowContext_IsCandidateDirectFlipCompatbile_orig = (CWindowContext_IsCandidateDirectFlipCompatbile_t*)pWinCtx;
+				if (cCompSc == 1) CCompSwapChain_IsCandidateDirectFlipCompatbile_orig = (CCompSwapChain_IsCandidateDirectFlipCompatbile_t*)pCompSc;
+				if (cCompVis == 1) CCompVisual_IsCandidateForPromotion_orig = (CCompVisual_IsCandidateForPromotion_t*)pCompVis;
+				if (cDfTarget == 1) COverlayContext_IsDirectFlipSupportedOnTarget_orig = (COverlayContext_IsDirectFlipSupportedOnTarget_t*)pDfTarget;
+				if (cAdvDf == 1) CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_orig = (CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_t*)pAdvDf;
+
+				if (cOvEn == 1 && pOvEn) {
+					COverlayContext_OverlaysEnabled_orig = (COverlayContext_OverlaysEnabled_t*)pOvEn;
+					int rip_offset = *(int*)(pOvEn + 2);
+					int* candidatePtr = (int*)(pOvEn + 7 + rip_offset);
+					if ((unsigned char*)candidatePtr >= (unsigned char*)dwmcore &&
+						(unsigned char*)candidatePtr < (unsigned char*)dwmcore + moduleInfo.SizeOfImage)
+					{
+						g_pOverlayTestMode = candidatePtr;
+						ResolveDisableIndependentFlip((const unsigned char*)dwmcore,
+							moduleInfo.SizeOfImage, candidatePtr);
 					}
+					else
+					{
+						g_pOverlayTestMode = NULL;
+						LOG_ONLY_ONCE("WARNING: g_pOverlayTestMode address outside dwmcore.dll range — skipped");
+					}
+				} else if (cOvEn > 1) {
+					log_to_file("ERROR: OverlaysEnabled pattern ambiguous (>1 match) — failing closed");
+				} else {
+					log_to_file("WARNING: OverlaysEnabled not found");
 				}
 			}
 			else if (isWindows11_24h2)
 			{
-				for (size_t i = 0; i <= moduleInfo.SizeOfImage - sizeof COverlayContext_OverlaysEnabled_bytes_relative_w11_24h2; i++)
+				int cIcdfc = 0;
+				unsigned char* pPresent = NULL;
+				unsigned char* pIcdfc = NULL;
+				unsigned char* pOvEn = NULL;
+				bool ovEnAmbiguous = false;
+				for (size_t i = 0; i < moduleInfo.SizeOfImage; i++)
 				{
 					unsigned char* address = (unsigned char*)dwmcore + i;
-					if (!COverlayContext_Present_orig_24h2 && sizeof COverlayContext_Present_bytes_w11_24h2 <= moduleInfo.
-						SizeOfImage - i && !aob_match_inverse(address, COverlayContext_Present_bytes_w11_24h2,
-							sizeof COverlayContext_Present_bytes_w11_24h2))
+					const size_t left = moduleInfo.SizeOfImage - i;
+					// 24H2 Present is a 6-byte prologue: preserve first-match semantics.
+					if (!pPresent && sizeof COverlayContext_Present_bytes_w11_24h2 <= left &&
+						!aob_match_inverse(address, COverlayContext_Present_bytes_w11_24h2, sizeof COverlayContext_Present_bytes_w11_24h2))
 					{
-						COverlayContext_Present_orig_24h2 = (COverlayContext_Present_24h2_t*)address;
-						COverlayContext_Present_real_orig_24h2 = COverlayContext_Present_orig_24h2;
+						pPresent = address;
 					}
-					else if (!COverlayContext_IsCandidateDirectFlipCompatbile_orig_24h2 && sizeof
-						COverlayContext_IsCandidateDirectFlipCompatbile_bytes_w11_24h2 <= moduleInfo.SizeOfImage - i && !
-						aob_match_inverse(
-							address, COverlayContext_IsCandidateDirectFlipCompatbile_bytes_w11_24h2,
-							sizeof COverlayContext_IsCandidateDirectFlipCompatbile_bytes_w11_24h2))
+					if (sizeof COverlayContext_IsCandidateDirectFlipCompatbile_bytes_w11_24h2 <= left &&
+						!aob_match_inverse(address, COverlayContext_IsCandidateDirectFlipCompatbile_bytes_w11_24h2, sizeof COverlayContext_IsCandidateDirectFlipCompatbile_bytes_w11_24h2))
 					{
-						COverlayContext_IsCandidateDirectFlipCompatbile_orig_24h2 = (
-							COverlayContext_IsCandidateDirectFlipCompatbile_24h2_t*)address;
+						if (++cIcdfc == 1) pIcdfc = address;
 					}
-					else if (!COverlayContext_OverlaysEnabled_orig && sizeof COverlayContext_OverlaysEnabled_bytes_relative_w11_24h2
-						<= moduleInfo.SizeOfImage - i && !aob_match_inverse(
-							address, COverlayContext_OverlaysEnabled_bytes_relative_w11_24h2,
-							sizeof COverlayContext_OverlaysEnabled_bytes_relative_w11_24h2))
+					// Deduplicate relative CALL sites by resolved target address (multiple callers of the same
+					// OverlaysEnabled target are unambiguous; distinct targets fail closed).
+					if (sizeof COverlayContext_OverlaysEnabled_bytes_relative_w11_24h2 <= left &&
+						!aob_match_inverse(address, COverlayContext_OverlaysEnabled_bytes_relative_w11_24h2, sizeof COverlayContext_OverlaysEnabled_bytes_relative_w11_24h2))
 					{
-
-
-						COverlayContext_OverlaysEnabled_orig = (COverlayContext_OverlaysEnabled_t*)get_relative_address(address, 1, 5);
-					}
-					if (COverlayContext_Present_orig_24h2 && COverlayContext_IsCandidateDirectFlipCompatbile_orig_24h2 &&
-						COverlayContext_OverlaysEnabled_orig)
-					{
-						break;
+						unsigned char* tgt = (unsigned char*)get_relative_address(address, 1, 5);
+						if (tgt >= (unsigned char*)dwmcore && tgt < (unsigned char*)dwmcore + moduleInfo.SizeOfImage) {
+							if (!pOvEn) pOvEn = tgt;
+							else if (pOvEn != tgt) ovEnAmbiguous = true;
+						}
 					}
 				}
+				if (pPresent) {
+					COverlayContext_Present_orig_24h2 = (COverlayContext_Present_24h2_t*)pPresent;
+					COverlayContext_Present_real_orig_24h2 = COverlayContext_Present_orig_24h2;
+				}
+				if (cIcdfc == 1) COverlayContext_IsCandidateDirectFlipCompatbile_orig_24h2 = (COverlayContext_IsCandidateDirectFlipCompatbile_24h2_t*)pIcdfc;
+				if (pOvEn && !ovEnAmbiguous)
+					COverlayContext_OverlaysEnabled_orig = (COverlayContext_OverlaysEnabled_t*)pOvEn;
 			}
 			else if (isWindows11)
 			{
-				for (size_t i = 0; i <= moduleInfo.SizeOfImage - sizeof COverlayContext_OverlaysEnabled_bytes_w11; i++)
+				int cPresent = 0, cIcdfc = 0;
+				unsigned char* pPresent = NULL;
+				unsigned char* pIcdfc = NULL;
+				unsigned char* pOvEn = NULL;
+				for (size_t i = 0; i < moduleInfo.SizeOfImage; i++)
 				{
 					unsigned char* address = (unsigned char*)dwmcore + i;
-					if (!COverlayContext_Present_orig && sizeof COverlayContext_Present_bytes_w11 <= moduleInfo.
-						SizeOfImage - i && !aob_match_inverse(address, COverlayContext_Present_bytes_w11,
-						                                      sizeof COverlayContext_Present_bytes_w11))
+					const size_t left = moduleInfo.SizeOfImage - i;
+					if (sizeof COverlayContext_Present_bytes_w11 <= left &&
+						!aob_match_inverse(address, COverlayContext_Present_bytes_w11, sizeof COverlayContext_Present_bytes_w11))
 					{
-						COverlayContext_Present_orig = (COverlayContext_Present_t*)address;
-						COverlayContext_Present_real_orig = COverlayContext_Present_orig;
+						if (++cPresent == 1) pPresent = address;
 					}
-					else if (!COverlayContext_IsCandidateDirectFlipCompatbile_orig && sizeof
-						COverlayContext_IsCandidateDirectFlipCompatbile_bytes_w11 <= moduleInfo.SizeOfImage - i && !
-						aob_match_inverse(
-							address, COverlayContext_IsCandidateDirectFlipCompatbile_bytes_w11,
-							sizeof COverlayContext_IsCandidateDirectFlipCompatbile_bytes_w11))
+					if (sizeof COverlayContext_IsCandidateDirectFlipCompatbile_bytes_w11 <= left &&
+						!aob_match_inverse(address, COverlayContext_IsCandidateDirectFlipCompatbile_bytes_w11, sizeof COverlayContext_IsCandidateDirectFlipCompatbile_bytes_w11))
 					{
-						COverlayContext_IsCandidateDirectFlipCompatbile_orig = (
-							COverlayContext_IsCandidateDirectFlipCompatbile_t*)address;
+						if (++cIcdfc == 1) pIcdfc = address;
 					}
-					else if (!COverlayContext_OverlaysEnabled_orig && sizeof COverlayContext_OverlaysEnabled_bytes_w11
-						<= moduleInfo.SizeOfImage - i && !aob_match_inverse(
-							address, COverlayContext_OverlaysEnabled_bytes_w11,
-							sizeof COverlayContext_OverlaysEnabled_bytes_w11))
+					// Pre-24H2 Win11 OverlaysEnabled has only 4 fixed bytes: preserve first-match semantics.
+					if (!pOvEn && sizeof COverlayContext_OverlaysEnabled_bytes_w11 <= left &&
+						!aob_match_inverse(address, COverlayContext_OverlaysEnabled_bytes_w11, sizeof COverlayContext_OverlaysEnabled_bytes_w11))
 					{
-						COverlayContext_OverlaysEnabled_orig = (COverlayContext_OverlaysEnabled_t*)address;
-					}
-					if (COverlayContext_Present_orig && COverlayContext_IsCandidateDirectFlipCompatbile_orig &&
-						COverlayContext_OverlaysEnabled_orig)
-					{
-						break;
+						pOvEn = address;
 					}
 				}
-
-				DWORD rev;
-				DWORD revSize = sizeof(rev);
-				RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "UBR", RRF_RT_DWORD,
-				             NULL, &rev, &revSize);
-
-				if (rev >= 706)
-				{
-
+				if (cPresent == 1) {
+					COverlayContext_Present_orig = (COverlayContext_Present_t*)pPresent;
+					COverlayContext_Present_real_orig = COverlayContext_Present_orig;
 				}
+				if (cIcdfc == 1) COverlayContext_IsCandidateDirectFlipCompatbile_orig = (COverlayContext_IsCandidateDirectFlipCompatbile_t*)pIcdfc;
+				if (pOvEn) COverlayContext_OverlaysEnabled_orig = (COverlayContext_OverlaysEnabled_t*)pOvEn;
 			}
 			else
 			{
@@ -1896,12 +2548,31 @@ static bool AttachWorkerBody(bool& keepLoaded)
 			for (int ti = 0; ti < g_numLocalTonemap; ti++) {
 				if (g_localTonemap[ti].enabled) { hasTonemapViaShared = true; break; }
 			}
-			// FALD panel files and standing/preview MHC stages are work too: a FALD-only or standing-MHC-only
-			// setup (no .cube, tonemap off) must still install the hooks.
-			bool hasActiveWork = DwmHookHasActiveWork(
+			// FALD panel files, standing/preview MHC stages, and CP5 in-DWM modules are work too: a standalone
+			// setup (no .cube, tonemap off) must still install the hooks (host gates DEBAND to FP16 displays).
+			constexpr uint32_t kExtraModuleMask = DWM_HOOK_POLICY_DEBAND | DWM_HOOK_POLICY_WARMTH | DWM_HOOK_POLICY_ANALYSIS_MASK;
+			bool hasExtraModuleViaShared = false;
+			for (int mi = 0; mi < g_numMonitorHdrStates; mi++) {
+				if ((g_monitorHdrStates[mi].policyFlags & kExtraModuleMask) != 0u) { hasExtraModuleViaShared = true; break; }
+			}
+			const bool hasRenderWork = hasExtraModuleViaShared || DwmHookHasActiveWork(
 				numLuts, hasTonemapViaShared, FaldHasAnyPanelFile(),
 				g_mhcPreviewWantGen.load(std::memory_order_acquire),
 				g_mhcStandingWantGen.load(std::memory_order_acquire));
+			// H1/H3: Opt-in SDR Gamma 2.2 (or an already-spliced dwm.exe waiting to observe live-revert on
+			// Win+Ctrl+Shift+B) is valid attach work even with no LUT/tonemap/FALD. When it is the ONLY work
+			// (!hasRenderWork), skip composition-forcing DirectFlip/OverlayTestMode patches so VRR/iFlip stays native.
+			// Both inputs are read ONCE here (IsSdrGammaEventSignaledLocal opens a kernel event) and reused below.
+			// ARM_ONLY (the switch is on, but a calibration / a pause / the hand-over holds it back) arms the detour and the
+			// live eviction like the switch itself. Splicing stays with DWM_HOOK_GLOBAL_SDR_GAMMA22_HOOK alone
+			// (hook_sdr_gamma.cpp: the sweep's `want` and the detour).
+			const uint32_t sdrGammaFlags = g_sharedGlobalFlags.load(std::memory_order_acquire);
+			const bool sdrGammaSwitchOn = (sdrGammaFlags & DWM_HOOK_GLOBAL_SDR_GAMMA22_HOOK) != 0u;
+			const bool sdrGammaOptIn =
+				(sdrGammaFlags & (DWM_HOOK_GLOBAL_SDR_GAMMA22_HOOK | DWM_HOOK_GLOBAL_SDR_GAMMA22_ARM_ONLY)) != 0u;
+			const bool sdrGammaSpliced = IsSdrGammaEventSignaledLocal();
+			const bool hasSdrGammaWork = sdrGammaOptIn || sdrGammaSpliced;
+			const bool hasActiveWork = hasRenderWork || hasSdrGammaWork;
 
 			if (hasActiveWork && (COverlayContext_Present_orig || COverlayContext_Present_orig_24h2))
 
@@ -1953,6 +2624,123 @@ static bool AttachWorkerBody(bool& keepLoaded)
 					log_to_file(msg);
 				}
 
+				if (g_detachRequested.load(std::memory_order_acquire)) {
+					HookUninitialize();
+					return false;
+				}
+
+				// CP3: Evaluate per-monitor / per-window Selective iFlip BEFORE installing global Level-3 DirectFlip hooks.
+				// Requires opt-in DWM_HOOK_GLOBAL_SELECTIVE_IFLIP + GUID-verified resolution.dat + exact vtable slot shapes;
+				// any mismatch fails closed to the existing global composition path below.
+				const uint32_t globalFlags = g_sharedGlobalFlags.load(std::memory_order_acquire);
+				const bool wantSelectiveIFlip = hasRenderWork && isWindows11_25h2 && g_hookLevel >= 4 && g_l4DisableIFlip &&
+				                                ((globalFlags & DWM_HOOK_GLOBAL_SELECTIVE_IFLIP) != 0);
+				const bool wantSelectiveMpo = wantSelectiveIFlip &&
+				                              ((globalFlags & DWM_HOOK_GLOBAL_SELECTIVE_MPO) != 0) &&
+				                              (COverlayContext_OverlaysEnabled_orig != NULL);
+				bool selectiveIFlipInstalled = false;
+				bool selectiveMpoInstalled = false;
+				bool directFlipHooked = false;   // any DirectFlip / Independent Flip hook created (DWM_HOOK_CAP_COMPOSITION_PATCHES)
+				// CP4: SDR Gamma 2.2 is wanted on this injection when the user opted in OR this dwm.exe still holds spliced
+				// shaders from an earlier injection (the per-PID splice event): the second case needs the detour + live
+				// eviction to REVERT them (switch off / host exit). Neither = CreatePixelShader is never hooked (zero
+				// footprint for users who never opt in), whatever resolution.dat could offer.
+				const bool wantSdrGamma = g_hookLevel >= 4 && hasSdrGammaWork;
+				// resolution.dat (GUID-verified against the LOADED dwmcore) is read once for every consumer.
+				DwmHookResolution res;
+				bool resLoaded = false;
+				if (wantSelectiveIFlip || wantSdrGamma)
+					resLoaded = LoadVerifiedResolution((const unsigned char*)dwmcore, moduleInfo.SizeOfImage, res);
+				if (wantSelectiveIFlip) {
+					if (resLoaded) {
+						selectiveIFlipInstalled = TryInstallSelectiveIFlipVtableHooks(
+							(const unsigned char*)dwmcore, moduleInfo.SizeOfImage, res);
+					}
+					if (!selectiveIFlipInstalled) {
+						log_to_file("Selective iFlip requested but unavailable on this dwmcore build — falling back to global composition");
+					}
+				}
+				// CP3 S5: Selective MPO stays EXPERIMENTAL and OFF by default: only the explicit opt-in
+				// (DWM_HOOK_GLOBAL_SELECTIVE_MPO) together with an installed Selective iFlip installs it (below).
+				if ((globalFlags & DWM_HOOK_GLOBAL_SELECTIVE_MPO) != 0) {
+					if (!wantSelectiveIFlip)
+						log_to_file("Selective MPO (EXPERIMENTAL opt-in) requested without Selective iFlip — not installed");
+					else if (!selectiveIFlipInstalled)
+						log_to_file("Selective MPO (EXPERIMENTAL opt-in) requested, but Selective iFlip is not installed — not installed");
+					else if (COverlayContext_OverlaysEnabled_orig == NULL)
+						log_to_file("Selective MPO (EXPERIMENTAL opt-in) requested, but OverlaysEnabled was not found — not installed");
+					else
+						log_to_file("Selective MPO (EXPERIMENTAL opt-in, off by default) requested — installing with Selective iFlip");
+				} else if (selectiveIFlipInstalled) {
+					log_to_file("Selective MPO: off (experimental, opt-in only: DWM_HOOK_GLOBAL_SELECTIVE_MPO)");
+				}
+
+				// CP3 S1: the flip diagnostics read audited COverlayContext offsets ONLY on dwmcore 10.0.26100.9168,
+				// decided here once from the LOADED module's own RSDS identity (not resolution.dat, not a version string).
+				g_flipDiagRes = DwmHookResolution{};
+				g_flipDiagSupported = false;
+				if (isWindows11_25h2) {
+					size_t loadedImgSz = 0;
+					if (ReadLoadedModuleIdentitySeh((const unsigned char*)dwmcore, moduleInfo.SizeOfImage, &loadedImgSz,
+					                                g_flipDiagRes.pdbGuid, &g_flipDiagRes.pdbAge)) {
+						g_flipDiagRes.hasGuid = true;
+						g_flipDiagRes.sizeOfImage = (uint32_t)loadedImgSz;
+					}
+					g_flipDiagSupported = OverlayCtxFlipDiagSupported(&g_flipDiagRes);
+					log_to_file(g_flipDiagSupported
+						? "FLIP diag: on (audited dwmcore 10.0.26100.9168; one line per context state change)"
+						: "FLIP diag: off (the loaded dwmcore is not the audited 10.0.26100.9168 build)");
+				}
+
+				// CP4: Per-surface SDR 2.2 gamma in HDR (opt-in DWM_HOOK_GLOBAL_SDR_GAMMA22_HOOK, hookLevel >= 4).
+				// Hooks d3d11.dll's ID3D11Device::CreatePixelShader implementation (hook_sdr_gamma.cpp
+				// ResolveD3D11CreatePixelShader: no new import; probes a hardware BGRA device first and only falls
+				// back to WARP if hardware creation fails): shaders DWM creates on a fresh device (including
+				// Win+Ctrl+Shift+B) are spliced, while already-rendering stock devices stay untampered (M1).
+				// InitializeStuff hands DWM's render device to SyncSdrGammaStateForDevice for state sync & live-revert.
+				// CP4 live eviction (resolution.dat with every CP4 RVA / offset, RSDS-verified): configured BEFORE the
+				// detour exists so the first present after MH_EnableHook already sees a complete state; the Present hooks
+				// then run SdrGammaPresentSweepIfNeeded (live activation AND live revert without Win+Ctrl+Shift+B). Without
+				// it the detour runs passive (fresh devices only) and the sweep only follows the latch.
+				if (wantSdrGamma) {
+					const bool liveEvictCap = resLoaded && DwmHookResolutionHasCp4LiveEvict(res);
+					PFN_ID3D11Device_CreatePixelShader targetCreatePs = ResolveD3D11CreatePixelShader();
+					if (targetCreatePs) {
+						ConfigureSdrGammaHook(&g_hookCalls, &g_hooksInstalled);
+						if (liveEvictCap)
+							ConfigureSdrGammaLiveEvict((const unsigned char*)dwmcore, moduleInfo.SizeOfImage, res);
+						PFN_ID3D11Device_CreatePixelShader origCreatePs = NULL;
+						const MH_STATUS sdrMh = HookCreateTracked((PVOID)targetCreatePs,
+						                                          (PVOID)&ID3D11Device_CreatePixelShader_Detour,
+						                                          (PVOID*)&origCreatePs);
+						if (sdrMh == MH_OK && origCreatePs) {
+							SetCreatePixelShaderTarget(targetCreatePs);
+							SetCreatePixelShaderOriginal(origCreatePs);
+							SetSdrGammaHookArmed(true);
+							g_sdrGammaPresentSweep.store(true, std::memory_order_release);
+							char sdrMsg[288];
+							snprintf(sdrMsg, sizeof(sdrMsg),
+								"SDR Gamma 2.2: ID3D11Device::CreatePixelShader hook armed (%s%s; %s)",
+								sdrGammaSwitchOn ? "switch on" : (sdrGammaOptIn ? "armed only, not applied yet" : "switch off"),
+								sdrGammaSpliced ? ", this dwm.exe holds spliced shaders" : "",
+								liveEvictCap ? "live eviction ready: applies and reverts on the next present"
+								             : (resLoaded ? "resolution.dat lacks the CP4 entries: passive, fresh devices / Win+Ctrl+Shift+B only"
+								                          : "no verified resolution.dat: passive, fresh devices / Win+Ctrl+Shift+B only"));
+							log_to_file(sdrMsg);
+						} else {
+							// No detour = no live eviction either: evicting while latched ON would only recreate stock shaders.
+							if (sdrMh == MH_OK) (MH_RemoveHook)((PVOID)targetCreatePs);
+							if (liveEvictCap) ResetSdrGammaLiveEvictState();
+							ConfigureSdrGammaHook(NULL, NULL);
+							log_to_file("SDR Gamma 2.2: MH_CreateHook failed on CreatePixelShader — skipped");
+						}
+					} else {
+						log_to_file("SDR Gamma 2.2: could not resolve d3d11.dll!CDevice::CreatePixelShader — skipped");
+					}
+				} else if (hasSdrGammaWork) {
+					LOG_ONLY_ONCE("SDR Gamma 2.2: requested, but hookLevel < 4 — CreatePixelShader not hooked")
+				}
+
 				if (g_hookLevel >= 1) {
 					if (!isWindows11_24h2 && !isWindows11_25h2)
 						mhStatus = HookCreateTracked((PVOID)COverlayContext_Present_orig, (PVOID)COverlayContext_Present_hook,
@@ -1962,13 +2750,15 @@ static bool AttachWorkerBody(bool& keepLoaded)
 							(PVOID*)&COverlayContext_Present_orig_24h2);
 					if (mhStatus != MH_OK) {
 						log_to_file("ERROR: MH_CreateHook failed for COverlayContext::Present");
-						HookUninitialize();
+						// (MinHook and the hooks' state stay until AttachWorkerThreadFunc's teardown: a Selective iFlip
+						// slot swapped above was live, so a drain comes first)
+						if (!EnsurePatchesRestoredAndHooksDisabled()) keepLoaded = true;
 						return false;
 					}
 					LOG_ONLY_ONCE("Hook L1: Present")
 				}
 
-				if (g_hookLevel >= 2) {
+				if (hasRenderWork && g_hookLevel >= 2) {
 					if (!isWindows11_24h2 && !isWindows11_25h2)
 						mhStatus = HookCreateTracked((PVOID)COverlayContext_IsCandidateDirectFlipCompatbile_orig,
 									  (PVOID)COverlayContext_IsCandidateDirectFlipCompatbile_hook,
@@ -1979,17 +2769,23 @@ static bool AttachWorkerBody(bool& keepLoaded)
 							(PVOID*)&COverlayContext_IsCandidateDirectFlipCompatbile_orig_24h2);
 					if (mhStatus != MH_OK) {
 						log_to_file("ERROR: MH_CreateHook failed for IsCandidateDirectFlipCompatible");
+					} else {
+						directFlipHooked = true;
 					}
 					LOG_ONLY_ONCE("Hook L2: IsCandidateDirectFlipCompatible")
 				}
 
-				if (g_hookLevel >= 3) {
+				// Global (non-per-monitor) DirectFlip hooks: skipped when Selective iFlip is active so uncalibrated
+				// and VRR-passthrough monitors keep native hardware DirectFlip/iFlip while calibrated monitors remain
+				// composed via vt[36] + per-context IsCandidateDirectFlipCompatible + IsDirectFlipSupportedOnTarget.
+				if (hasRenderWork && g_hookLevel >= 3 && !selectiveIFlipInstalled) {
 				if (CWindowContext_IsCandidateDirectFlipCompatbile_orig)
 				{
 					mhStatus = HookCreateTracked((PVOID)CWindowContext_IsCandidateDirectFlipCompatbile_orig,
 						(PVOID)CWindowContext_IsCandidateDirectFlipCompatbile_hook,
 						(PVOID*)&CWindowContext_IsCandidateDirectFlipCompatbile_orig);
 					if (mhStatus == MH_OK) {
+						directFlipHooked = true;
 						LOG_ONLY_ONCE("Hooked CWindowContext::IsCandidateDirectFlipCompatible")
 					} else {
 						LOG_ONLY_ONCE("FAILED to hook CWindowContext::IsCandidateDirectFlipCompatible")
@@ -2005,6 +2801,7 @@ static bool AttachWorkerBody(bool& keepLoaded)
 						(PVOID)CCompSwapChain_IsCandidateIndependentFlipCompatible_hook,
 						(PVOID*)&CCompSwapChain_IsCandidateIndependentFlipCompatible_orig);
 					if (mhStatus == MH_OK) {
+						directFlipHooked = true;
 						LOG_ONLY_ONCE("Hooked CCompSwapChain::IsCandidateIndependentFlipCompatible")
 					} else {
 						LOG_ONLY_ONCE("FAILED to hook CCompSwapChain::IsCandidateIndependentFlipCompatible")
@@ -2020,6 +2817,7 @@ static bool AttachWorkerBody(bool& keepLoaded)
 						(PVOID)CCompSwapChain_IsCandidateDirectFlipCompatbile_hook,
 						(PVOID*)&CCompSwapChain_IsCandidateDirectFlipCompatbile_orig);
 					if (mhStatus == MH_OK) {
+						directFlipHooked = true;
 						LOG_ONLY_ONCE("Hooked CCompSwapChain::IsCandidateDirectFlipCompatible")
 					} else {
 						LOG_ONLY_ONCE("FAILED to hook CCompSwapChain::IsCandidateDirectFlipCompatible")
@@ -2035,6 +2833,7 @@ static bool AttachWorkerBody(bool& keepLoaded)
 						(PVOID)CCompVisual_IsCandidateForPromotion_hook,
 						(PVOID*)&CCompVisual_IsCandidateForPromotion_orig);
 					if (mhStatus == MH_OK) {
+						directFlipHooked = true;
 						LOG_ONLY_ONCE("Hooked CCompVisual::IsCandidateForPromotion")
 					} else {
 						LOG_ONLY_ONCE("FAILED to hook CCompVisual::IsCandidateForPromotion")
@@ -2043,9 +2842,15 @@ static bool AttachWorkerBody(bool& keepLoaded)
 				else {
 					LOG_ONLY_ONCE("FAILED to find CCompVisual::IsCandidateForPromotion")
 				}
-				} // g_hookLevel >= 3
+				} // g_hookLevel >= 3 && !selectiveIFlipInstalled
 
-				if (g_hookLevel < 3)
+				if (!hasRenderWork)
+				{
+					// Only composed surfaces pass through BoostSDRLuminance: an SDR window in Independent Flip, DirectFlip or
+					// on an MPO plane keeps Windows' own SDR curve in this mode (forcing composition would break VRR).
+					LOG_ONLY_ONCE("Standalone SDR Gamma 2.2 mode: skipping DirectFlip/OverlayTestMode/OverlaysEnabled patches (VRR/iFlip untouched; SDR windows that flip or use an MPO plane keep Windows' curve)")
+				}
+				else if (g_hookLevel < 3)
 				{
 					LOG_ONLY_ONCE("Hook L3: fallback DirectFlip hooks SKIPPED (hookLevel < 3)")
 				}
@@ -2057,6 +2862,7 @@ static bool AttachWorkerBody(bool& keepLoaded)
 							(PVOID)COverlayContext_IsDirectFlipSupportedOnTarget_hook,
 							(PVOID*)&COverlayContext_IsDirectFlipSupportedOnTarget_orig);
 						if (mhStatus == MH_OK) {
+							directFlipHooked = true;
 							LOG_ONLY_ONCE("Hooked COverlayContext::IsDirectFlipSupportedOnTarget")
 						} else {
 							LOG_ONLY_ONCE("FAILED to hook COverlayContext::IsDirectFlipSupportedOnTarget")
@@ -2066,35 +2872,73 @@ static bool AttachWorkerBody(bool& keepLoaded)
 						LOG_ONLY_ONCE("FAILED to find COverlayContext::IsDirectFlipSupportedOnTarget")
 					}
 
-					if (CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_orig)
-					{
-						mhStatus = HookCreateTracked((PVOID)CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_orig,
-							(PVOID)CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_hook,
-							(PVOID*)&CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_orig);
-						if (mhStatus == MH_OK) {
-							LOG_ONLY_ONCE("Hooked CGlobalCompositionSurfaceInfo::IsAdvancedDirectFlipCompatible")
-						} else {
-							LOG_ONLY_ONCE("FAILED to hook CGlobalCompositionSurfaceInfo::IsAdvancedDirectFlipCompatible")
+					if (!selectiveIFlipInstalled) {
+						if (CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_orig)
+						{
+							mhStatus = HookCreateTracked((PVOID)CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_orig,
+								(PVOID)CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_hook,
+								(PVOID*)&CGlobalCompositionSurfaceInfo_IsAdvancedDirectFlipCompatible_orig);
+							if (mhStatus == MH_OK) {
+								directFlipHooked = true;
+								LOG_ONLY_ONCE("Hooked CGlobalCompositionSurfaceInfo::IsAdvancedDirectFlipCompatible")
+							} else {
+								LOG_ONLY_ONCE("FAILED to hook CGlobalCompositionSurfaceInfo::IsAdvancedDirectFlipCompatible")
+							}
 						}
-					}
-					else {
-						LOG_ONLY_ONCE("FAILED to find CGlobalCompositionSurfaceInfo::IsAdvancedDirectFlipCompatible")
+						else {
+							LOG_ONLY_ONCE("FAILED to find CGlobalCompositionSurfaceInfo::IsAdvancedDirectFlipCompatible")
+						}
 					}
 				}
 
-				if (g_pOverlayTestMode != NULL && g_hookLevel >= 4 && g_l4OverlayTestMode)
+				if (selectiveIFlipInstalled && wantSelectiveMpo) {
+#if defined(_M_X64)
+					uint8_t* thunk = (uint8_t*)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+					if (thunk) {
+						const size_t thunkLen = EmitRegisterPreservingBoolThunk(
+							thunk, 4096, (const void*)&SelectiveOverlaysEnabled_Helper);
+						PRUNTIME_FUNCTION rtFn = (PRUNTIME_FUNCTION)DwmHookWriteBoolThunkUnwindTable(thunk, 4096, thunkLen);
+						DWORD oldProt = 0;
+						if (thunkLen > 0 && VirtualProtect(thunk, 4096, PAGE_EXECUTE_READ, &oldProt)) {
+							FlushInstructionCache(GetCurrentProcess(), thunk, thunkLen);
+							if (rtFn) {
+								if (!RtlAddFunctionTable(rtFn, 1, (DWORD64)thunk)) rtFn = NULL;
+							}
+							CheckIFlipSupport_t origMpo = NULL;
+							if (HookCreateTracked((PVOID)COverlayContext_OverlaysEnabled_orig, (PVOID)thunk,
+							                      (PVOID*)&origMpo) == MH_OK) {
+								g_selectiveMpoOrig.store(origMpo, std::memory_order_release);
+								g_selectiveMpoThunk = thunk;
+								g_selectiveMpoThunkSize = thunkLen;
+								g_selectiveMpoRtFn = rtFn;
+								g_selectiveMpoActive = true;
+								selectiveMpoInstalled = true;
+								log_to_file("Selective MPO (EXPERIMENTAL opt-in, off by default): installed IPA-safe OverlaysEnabled thunk (note: OverlayTestMode untouched)");
+							} else {
+								if (rtFn) RtlDeleteFunctionTable(rtFn);
+								VirtualFree(thunk, 0, MEM_RELEASE);
+								log_to_file("Selective MPO: MH_CreateHook failed — falling back to OverlayTestMode=5");
+							}
+						} else {
+							VirtualFree(thunk, 0, MEM_RELEASE);
+						}
+					}
+#endif
+				}
+
+				if (hasRenderWork && !selectiveMpoInstalled && g_pOverlayTestMode != NULL && g_hookLevel >= 4 && g_l4OverlayTestMode)
 				{
 					__try { g_savedOverlayTestMode = *g_pOverlayTestMode; *g_pOverlayTestMode = 5; g_overlayTestModePatched = true; }
 					__except (EXCEPTION_EXECUTE_HANDLER) { g_pOverlayTestMode = NULL; }
 					LOG_ONLY_ONCE("Forced OverlayTestMode to 5")
 				}
-				else if (g_pOverlayTestMode == NULL) {
+				else if (hasRenderWork && !selectiveMpoInstalled && g_pOverlayTestMode == NULL) {
 					LOG_ONLY_ONCE("WARNING: g_pOverlayTestMode not found")
 				}
 
 				// DisableIndependentFlip: 25H2-only (replaces 4 removed DirectFlip functions).
-				// Validate page is writable before patching.
-				if (g_pDisableIndependentFlip != NULL && isWindows11_25h2 && g_hookLevel >= 4 && g_l4DisableIFlip)
+				// Skipped when Selective iFlip vtable swap is active so uncalibrated / VRR-passthrough displays keep native iFlip.
+				if (hasRenderWork && !selectiveIFlipInstalled && g_pDisableIndependentFlip != NULL && isWindows11_25h2 && g_hookLevel >= 4 && g_l4DisableIFlip)
 				{
 					MEMORY_BASIC_INFORMATION mbi = {};
 					if (VirtualQuery(g_pDisableIndependentFlip, &mbi, sizeof(mbi)) &&
@@ -2110,8 +2954,16 @@ static bool AttachWorkerBody(bool& keepLoaded)
 				}
 
 				// OverlaysEnabled hook: on 25H2+ use inline-patch (MinHook trampoline
-				// crashes on dwmcore.dll >= 26200.8457). On older builds, use MinHook.
-				if (g_hookLevel >= 5) {
+				// crashes on dwmcore.dll >= 26200.8457 unless wrapped in our IPA-safe thunk). On older builds, use MinHook.
+				// IMPORTANT: Never force OverlaysEnabled=TRUE while OverlayTestMode==5 AND Selective iFlip allows live
+				// Independent Flip — that combination triggers DWM's OverlayTestMode=5 debug overlay tint.
+				if (!hasRenderWork || selectiveMpoInstalled) {
+					// Standalone SDR Gamma 2.2 needs no OverlaysEnabled patch; Selective MPO uses the IPA-safe thunk above.
+				}
+				else if (selectiveIFlipInstalled) {
+					LOG_ONLY_ONCE("Selective iFlip: OverlayTestMode=5 with OverlaysEnabled left original (avoids debug tint while vt[36] gates iFlip per monitor)")
+				}
+				else if (g_hookLevel >= 5) {
 					// Level 5: force MinHook (diagnostic — known to crash on 25H2+)
 					if (COverlayContext_OverlaysEnabled_orig) {
 						HookCreateTracked((PVOID)COverlayContext_OverlaysEnabled_orig, (PVOID)COverlayContext_OverlaysEnabled_hook,
@@ -2131,18 +2983,17 @@ static bool AttachWorkerBody(bool& keepLoaded)
 				{
 					// 25H2 production: inline-patch OverlaysEnabled atomically with threads frozen outside [func, func+17)
 					// and without writing 0xCC to bytes 3..16. MinHook trampoline crashes on KB5089549+.
-					// If DisableIndependentFlip was patched: return TRUE (iFlip suppressed globally;
-					// full-monitor windows stay composed so the LUT covers them).
-					// If not: return FALSE (fail-safe: force composition, same effect as the
-					// pre-25H2 MinHook hook).
+					// If DisableIndependentFlip is patched: return TRUE (so maximized windows stay composed).
+					// If not: return FALSE (fail-safe: force composition).
 					unsigned char* func = (unsigned char*)COverlayContext_OverlaysEnabled_orig;
 					if (func[0] == 0x83 && func[1] == 0x3D && func[6] == 0x05 &&
 					    func[7] == 0x74 && func[8] == 0x09)
 					{
-						const unsigned char patch[3] = { 0xB0, (unsigned char)(g_disableIndependentFlipPatched ? 0x01 : 0x00), 0xC3 };
+						const bool returnTrue = g_disableIndependentFlipPatched;
+						const unsigned char patch[3] = { 0xB0, (unsigned char)(returnTrue ? 0x01 : 0x00), 0xC3 };
 						if (PatchOverlaysEnabledSafely(func, patch, true)) {
 							g_overlaysEnabledPatchAddr = func;
-							LOG_ONLY_ONCE(g_disableIndependentFlipPatched
+							LOG_ONLY_ONCE(returnTrue
 								? "OverlaysEnabled inline-patched atomically (mov al,1; ret)"
 								: "OverlaysEnabled inline-patched atomically (mov al,0; ret) — DisableIndependentFlip unavailable")
 						} else {
@@ -2152,15 +3003,24 @@ static bool AttachWorkerBody(bool& keepLoaded)
 				}
 				else if (!isWindows11_25h2 && g_hookLevel >= 4 && COverlayContext_OverlaysEnabled_orig != NULL)
 				{
-					// Pre-25H2: MinHook works fine on older OverlaysEnabled functions
 					HookCreateTracked((PVOID)COverlayContext_OverlaysEnabled_orig, (PVOID)COverlayContext_OverlaysEnabled_hook,
 					              (PVOID*)&COverlayContext_OverlaysEnabled_orig);
 					LOG_ONLY_ONCE("Hooked OverlaysEnabled (MinHook)")
 				}
 
+				// What this injection really put in, for the host (DwmHookSdrGammaStatus::hookCaps). Set before a hook can run:
+				// whichever comes first, a present or the publish after MH_EnableHook below, carries it.
+				const bool compositionPatchesInstalled = directFlipHooked || g_overlayTestModePatched ||
+					g_disableIndependentFlipPatched || g_overlaysEnabledPatchAddr != NULL;
+				SetDwmHookAttachCaps(DWM_HOOK_CAP_KNOWN |
+					(compositionPatchesInstalled ? DWM_HOOK_CAP_COMPOSITION_PATCHES : 0u) |
+					(selectiveIFlipInstalled ? DWM_HOOK_CAP_SELECTIVE_IFLIP : 0u) |
+					(selectiveMpoInstalled ? DWM_HOOK_CAP_SELECTIVE_MPO : 0u));
+
 				if (g_hookLevel == 0) {
 					LOG_ONLY_ONCE("DIAG: hookLevel=0 — no hooks activated, memory patches only")
 					HookUninitialize();
+					PublishHookAttachStatus();
 					// No hooks, no unload thread: nobody would serve a request. The host's FreeLibrary is safe here.
 					CloseHandleOnce(&g_unloadRequestEvent);
 					return true;  // Inert mode: stay loaded, skip heartbeat + host monitor
@@ -2169,27 +3029,38 @@ static bool AttachWorkerBody(bool& keepLoaded)
 				// initialisation (NoteRenderInitFailed) before the thread below is created.
 				g_hostMonitorStopEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
 				g_hookFailedEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+				g_routingSaveEvent = CreateEvent(NULL, FALSE, FALSE, NULL);   // auto-reset: serviced by HostMonitorThreadBody
+				SetRoutingSaveEvent(g_routingSaveEvent);
+				if (g_detachRequested.load(std::memory_order_acquire)) {
+					if (!EnsurePatchesRestoredAndHooksDisabled()) keepLoaded = true;
+					return false;
+				}
+				// CP3 S1: the live DWM globals the flip diagnostics read (read only; whatever the patches above did).
+				SetOverlayCtxFlipDiagGlobals(g_pOverlayTestMode, g_pDisableIndependentFlip);
+				g_flipDiagEnabled.store(g_flipDiagSupported, std::memory_order_release);
 				g_hooksInstalled.store(true, std::memory_order_release);
 				if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
 					log_to_file("ERROR: MH_EnableHook failed");
-					// Some hooks may be live already and a thread inside one: off again, and that thread out, before
-					// the trampolines go and this DLL is unmapped. Temporarily release our own worker inside-count so
-					// DrainHookThreads can actually observe 0 active hook threads and verify thread RIPs.
-					EnsurePatchesRestoredAndHooksDisabled();
+					const bool revertedOk = EnsurePatchesRestoredAndHooksDisabled();
 					g_hookCalls.inside.fetch_sub(1, std::memory_order_acq_rel);
-					const bool drained = DrainHookThreads(kDwmHookDetachDrainMs);
+					const bool drained = revertedOk && DrainHookThreads(kDwmHookDetachDrainMs);
 					g_hookCalls.inside.fetch_add(1, std::memory_order_acq_rel);
-					CloseHandleOnce(&g_hookFailedEvent);
-					CloseHandleOnce(&g_hostMonitorStopEvent);
+					SetRoutingSaveEvent(NULL);
 					if (!drained) {
-						log_to_file("WARNING: a thread of dwm.exe is still inside a hook that could not be enabled — staying loaded and inert");
+						// Leave event handles open if a Present thread did not drain or a vtable could not be restored.
+						log_to_file("WARNING: a thread of dwm.exe is still inside a hook (or vtable restore failed) — staying loaded and inert");
 						keepLoaded = true;
 						return false;
 					}
+					CloseHandleOnce(&g_routingSaveEvent);
+					CloseHandleOnce(&g_hookFailedEvent);
+					CloseHandleOnce(&g_hostMonitorStopEvent);
 					HookUninitialize();
 					return false;
 				}
 				LOG_ONLY_ONCE("DWM HOOK DLL INITIALIZATION. START LOGGING")
+				// The status (capability, hookCaps) is there before the heartbeat says "active", with or without SDR gamma.
+				PublishHookAttachStatus();
 
 				// Create heartbeat event so host can detect hook is active. Its descriptor (shared/dwm_hook_security.h,
 				// built on the stack): SYSTEM + the Window Manager group full (another session's dwm.exe creates the
@@ -2209,6 +3080,10 @@ static bool AttachWorkerBody(bool& keepLoaded)
 					g_faldPanelLiveEvent = DwmHookOwnedEvent(sd.Attributes(), DWM_HOOK_FALD_PANEL_LIVE_EVENT);
 					if (!g_faldPanelLiveEvent)
 						log_to_file("WARNING: FALD panel live-delivery event not created - panel file changes re-inject");
+					// Live hot 3D LUT deliveries (DwmHookLutBlob): swap 3D LUTs without DLL re-injection.
+					g_lutLiveEvent = DwmHookOwnedEvent(sd.Attributes(), DWM_HOOK_LUT_LIVE_EVENT);
+					if (!g_lutLiveEvent)
+						log_to_file("WARNING: Hot 3D LUT live-delivery event not created - LUT changes re-inject");
 				}
 
 				// Start the monitor thread: the host gone (an orphaned injection) and this hook unable to render both
@@ -2230,32 +3105,27 @@ static bool AttachWorkerBody(bool& keepLoaded)
 						log_to_file(buf);
 					} else {
 						log_to_file("WARNING: Failed to create the hook monitor thread");
-						// Nobody would serve the hook-failed event: the present path then closes the heartbeat itself.
+						// Nobody would serve async routing saves or the hook-failed event: fall back to synchronous saves
+						// and close the heartbeat on failure from the present path.
+						SetRoutingSaveEvent(NULL);
+						FlushPendingRoutingSave();
+						CloseHandleOnce(&g_routingSaveEvent);
 						CloseHandleOnce(&g_hookFailedEvent);
 						if (HookRenderInitFailed()) {   // (reported in the instant before: do it here)
 							CloseHandleOnce(&g_heartbeatEvent);
 							CloseHandleOnce(&g_faldPanelLiveEvent);
+							CloseHandleOnce(&g_lutLiveEvent);
 						}
 					}
 				}
 
 				// The unload thread, which serves the request event created at the top of the attach
-				// (shared/dwm_hook_unload.h). Without the thread the event is closed: a host that cannot open it falls
-				// back to FreeLibrary, and DLL_PROCESS_DETACH then does what it can.
-				{
-					g_unloadThreadStopEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
-					if (g_unloadThreadStopEvent && g_unloadRequestEvent) {
-						g_hookCalls.inside.fetch_add(1, std::memory_order_acq_rel);   // counted before it exists
-						g_unloadThread = CreateThread(NULL, 0, UnloadThreadFunc, NULL, 0, NULL);
-						if (!g_unloadThread) g_hookCalls.inside.fetch_sub(1, std::memory_order_acq_rel);
-					}
-					if (g_unloadThread) {
-						log_to_file("Unload thread started (the host asks by event; no FreeLibrary from outside)");
-					} else {
-						log_to_file("WARNING: no unload thread - the host falls back to FreeLibrary");
-						CloseHandleOnce(&g_unloadRequestEvent);
-					}
-				}
+				// (shared/dwm_hook_unload.h). Without the thread the event stays open all the same (a host that cannot open
+				// it falls back to FreeLibrary) and the DLL is pinned: the hooks are live.
+				if (StartUnloadThread())
+					log_to_file("Unload thread started (the host asks by event; no FreeLibrary from outside)");
+				else
+					PinInDwm();
 
 				return true;
 			}
@@ -2273,18 +3143,38 @@ static DWORD WINAPI AttachWorkerThreadFunc(LPVOID)
 		g_hookCalls.inside.fetch_sub(1, std::memory_order_acq_rel);
 		return 0;
 	}
+	if (!keepLoaded && !EnsurePatchesRestoredAndHooksDisabled()) {
+		keepLoaded = true;
+	}
+	if (!keepLoaded && g_vtableSwapRan) {
+		// The slots point at dwmcore again, but a thread of dwm.exe may have read one while it pointed here and be
+		// inside, or on its way in: out first (this worker's own count aside), then the teardown.
+		char why[224] = "";
+		g_hookCalls.inside.fetch_sub(1, std::memory_order_acq_rel);
+		const bool drained = DrainHookThreads(kDwmHookUnloadDrainMs, why, sizeof(why));
+		g_hookCalls.inside.fetch_add(1, std::memory_order_acq_rel);
+		if (!drained) {
+			char msg[352];
+			sprintf_s(msg, "Attach failed, and after %u ms: %s", kDwmHookUnloadDrainMs, why);
+			log_to_file(msg);
+			keepLoaded = true;
+		}
+	}
 	if (keepLoaded) {
-		// Unsafe to unmap (a dwm.exe thread did not drain out of a partially enabled hook):
-		// leave hooks disabled, keep DLL mapped & inert, and report failure (AttachOk stays unsignaled).
-		CloseHandleOnce(&g_unloadRequestEvent);
-		CloseHandleOnce(&g_unloadBusyEvent);
+		// Unsafe to unmap (a dwm.exe thread did not drain out of a partially enabled hook, or a vtable slot
+		// could not be restored): leave hooks disabled, keep DLL mapped & inert, and report failure. The request and
+		// busy events stay open, so that no host takes this for an older DLL and FreeLibrarys it: the unload thread
+		// answers the next request with the full drain, or refuses again. No such thread: pinned.
+		if (StartUnloadThread())
+			log_to_file("Attach failed: staying loaded and inert, the unload thread waits for the host's request");
+		else
+			PinInDwm();
 		if (g_attachDoneEvent) SetEvent(g_attachDoneEvent);
 		g_hookCalls.inside.fetch_sub(1, std::memory_order_acq_rel);
 		return 0;
 	}
 	// Failed to attach and safe to unload: tear down everything outside the loader lock BEFORE signaling
 	// g_attachDoneEvent (with g_attachOkEvent left unsignaled) and self-unload cleanly.
-	EnsurePatchesRestoredAndHooksDisabled();
 	TeardownAfterDrain(false);
 	g_unloadPrepared.store(true, std::memory_order_release);
 	CloseHandleOnce(&g_unloadRequestEvent);
@@ -2405,8 +3295,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 		// Close heartbeat event (host will see hook as gone)
 		CloseHandleOnce(&g_heartbeatEvent);
 		CloseHandleOnce(&g_faldPanelLiveEvent);
+		CloseHandleOnce(&g_lutLiveEvent);
 
 		// Wait for any concurrent revert to complete, or do it now.
+		g_detachRequested.store(true, std::memory_order_release);
 		EnsurePatchesRestoredAndHooksDisabled();
 
 		if (g_hooksInstalled.load(std::memory_order_acquire) || g_hookCalls.inside.load(std::memory_order_acquire) != 0) {
@@ -2417,7 +3309,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 				log_to_file(msg);
 			}
 		}
-		TeardownAfterDrain(true);
+		// Avoid file I/O under LdrpLoaderLock on the legacy FreeLibrary detach path (HostMonitorThreadBody
+		// already flushes pending routing saves before clean self-unload).
+		TeardownAfterDrain(true, false);
 		log_to_file("DLL_PROCESS_DETACH: cleanup complete");
 		break;
 	default:

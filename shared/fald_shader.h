@@ -23,6 +23,9 @@
 //                       per-zone statistics of the SOURCE frame -> tapered protection field + zone weights -> the
 //                       fields the pixels read. From here on every pass reads the BALANCED frame Balance(source)
 //                       (statistic rounds, boost flags, Correct, output); off = none of it
+//                       FUSED (starFuse != 0): S0F = S0 + the round-0 statistic of the UNBALANCED frame in one sweep, then
+//                       S1, S2, S3 (per zone: can Balance change a pixel in it?), then the round-0 statistic over S3's
+//                       zone list alone — the zones Balance can change (rules above g_faldStarFuseSource)
 //   CS panel clock (opt., temporal mode 3; rules in fald.h above FALD_TEMPORAL_PANEL): once per frame, from PAST frames
 //                       only — both parity clocks' LED states advance toward the previous frame's drives, the two maps
 //                       the kernels see in BOTH rounds are written
@@ -121,14 +124,18 @@ cbuffer FaldCB : register(b0) {
                                                                     // runMode (shared/fald_change.h, the partial path): bits
                                                                     // 0-7 = 0 full sweep (a zone per group id) / 1 partial
                                                                     // (the zones of t38, the touched-zone list, and a change
-                                                                    // flag per moved value), bits 8-14 = the conv pass's
+                                                                    // flag per moved value) / 2 full sweep + the flags / 3 a
+                                                                    // zone list without them, bits 8-14 = the conv pass's
                                                                     // sub-offsets per thread, bit 15 = the conv pass skips
                                                                     // t5 / t6 (FALD_RUN_SKIP_BFIELDS), bits 16-31 = the
                                                                     // list's length
     uint statKind; float ctxM0; float ctxGLit; float ctxFloor;      // the zone statistic (FLD5 words 42-46; fald_panel.h
-    float ctxEps; uint _pad85; uint _pad86; uint _pad87;            // FALD_STAT_*): 0 = the area law (FLD1-FLD4; the ctx
-                                                                    // words are then never read), 1 = P10 ctxpow (FaldCtxDrive);
-                                                                    // 85-87 = 0 always
+    float ctxEps; uint _pad85; uint _pad86; uint _pad87;            // FALD_STAT_*): 0 = the area law (FLD1-FLD4; ctxM0/
+                                                                    // ctxGLit/ctxFloor unread, ctxEps also used by S0/S0F
+                                                                    // blended bg), 1 = P10 ctxpow (FaldCtxDrive);
+                                                                    // 85 / 86 = the fused star graph's words (starFuse,
+                                                                    // starRunSeq below), 87 = starSpan, the star passes'
+                                                                    // length scale in px; all 0 with the starfield off
 };
 Texture2D<float4> frameTex : register(t0);   // processed frame, scRGB linear BT.709, 1.0 = 80 nits
 Texture2D<float>  curveTex : register(t1);   // drive vs ln(nits), curveN x 1, linear in ln(nits)
@@ -151,14 +158,17 @@ Texture2D<float>  boostTex    : register(t14); // 2 x 1: [0] = the frame's LED b
 // Starfield balancing, all cols x rows RGBA32F, texel centres = zone centres (rules: the star-pass header below)
 Texture2D<float4> starPlanTex  : register(t15); // S2 out: (w0_field, ln target, 0, ln peak) — Balance samples it bilinearly
                                                 // (statistic rounds + pixel pass; view 9 loads it)
-Texture2D<float4> starStatTex  : register(t16); // S0 out: (peak, speck-zone flag, sparse, solid) — read by S1 and S2
+Texture2D<float4> starStatTex  : register(t16); // S0 out: (peak, gate G, sparse, solid) — read by S1 and S2
 Texture2D<float4> starWTex     : register(t17); // S1 out: (wt = the zone's weight in the target average, wt * ln peak, flank
-                                                // flag, speck-zone flag) — read by S2
-Texture2D<float4> starPlan2Tex : register(t18); // S1 out: (ln background, near, speck-zone flag, w) — Balance samples .xy
+                                                // flag, gate G) — read by S2
+Texture2D<float4> starPlan2Tex : register(t18); // S1 out: (ln background, near, gate G, w) — Balance samples .xy
                                                 // bilinearly and loads .z of the pixel's OWN zone (nearest)
 Texture2D<float4> starBgTex    : register(t19); // S0 out: (ln background, the brightest pixel's index ly * zw + lx inside
                                                 // the zone (zw = the zone's own width), lit sum, a_eff) — read by S1
-// (t20..t23 were the flank fade's views, removed 2026-11-12: free)
+Buffer<uint>      starGateTex  : register(t20); // the fused star graph's zone gate (S3 out; read only when starFuse != 0):
+                                                // [z] = asuint of the zone's threshold — Balance is the identity on its
+                                                // pixels at or below it (FLT_MAX: on all) — and [cols * rows] = 0 when no
+                                                // zone holds a pixel above its own. (t21 / t22: S0F's combine; t23 free)
 Buffer<uint>      zoneList     : register(t38); // the partial path (runMode bits 0-7 = 1): the zones (row * cols + col) a
                                                 // present's rects touched, one per group of the statistic / S0 sweeps
 Texture2D<float4> fieldsTex    : register(t39); // the round's fields PACKED, (B_true, flat B_true, B_est, flat B_est) per fine
@@ -166,11 +176,14 @@ Texture2D<float4> fieldsTex    : register(t39); // the round's fields PACKED, (B
                                                 // with ONE sample / load (bit-identical: the filter runs per channel on the
                                                 // same texels with the same weights; t5..t8 stay for the dumps and the tests)
 SamplerState linearClamp : register(s0);
-uint RunModePartial() { return runMode & 0xFFu; }
-// The zone of a sweep's group: its id in a full sweep, the list's entry on the partial path (the group's x)
+// Does this pass compare with the previous run (0 = no, 1 / 2 = yes)? Mode 3 = a zone list of a FULL run: no compare
+uint RunModePartial() { uint m = runMode & 0xFFu; return m == 3u ? 0u : m; }
+// The zone of a sweep's group: its id in a full sweep, the list's entry in modes 1 and 3 (the group's x)
 uint2 SweepZone(uint3 gid) {
-    if (RunModePartial() == 1u) { uint z = zoneList[gid.x]; return uint2(z % cols, z / cols); }
-    return gid.xy;
+    const uint m = runMode & 0xFFu;
+    uint2 zone = gid.xy;
+    if (m == 1u || m == 3u) { const uint z = zoneList[gid.x]; zone = uint2(z % cols, z / cols); }
+    return zone;                                                  // (one exit: fxc's X4000 saw an uninitialised path in two)
 }
 )" /* MSVC caps ONE string literal at 16380 bytes (C2026); adjacent literals concatenate (limit 65535), so the common
       source is split here. Tools that read this header as text (DLC tests, the fxc checkers) drop the seam. */ R"(
@@ -298,11 +311,16 @@ static const float FALD_STAR_SPECK_LO = 0.25f;
 static const float FALD_STAR_GATE_LO = 1.0f;
 static const float FALD_STAR_GATE_HI = 2.0f;
 // Flank zones (S1): a zone whose brightest pixel lies within FLANK_PX of the edge / corner it shares with a neighbour of
-// LARGER peak whose own brightest pixel lies within FLANK_NEAR_PX of that edge is the spill of that neighbour's star, not
-// an independent dim star: it carries no weight in the target average (starfield.FLANK_PX / FLANK_NEAR_PX).
+// LARGER peak whose own brightest pixel lies within starSpan px of that edge is the spill of that neighbour's star, not
+// an independent dim star: it carries no weight in the target average (starfield.FLANK_PX; starSpan = CB word 87, 12 px at
+// areaHi 160).
 static const int FALD_STAR_FLANK_PX = 2;
-static const int FALD_STAR_FLANK_NEAR_PX = 12;
-// A zone whose peak is not more than max(ABS, REL * peak) above its darkest pixel is flat — no speck to speak of: not
+// S0's cross-run probe: a run that climbs to PROBE_F0 .. PROBE_F1 times the zone's own peak is the flank of a brighter
+// feature across the border (no length of this zone's); and the gate G = saturate(GATE_INV * sparse).
+static const float FALD_STAR_PROBE_F0 = 1.25f;
+static const float FALD_STAR_PROBE_F1 = 2.0f;
+static const float FALD_STAR_GATE_INV = 10.0f;
+// A zone whose peak is not more than max(ABS, REL * peak) above its background is flat — no speck to speak of: not
 // star-like, and the area quotient is never formed (starfield.FLAT_ABS / FLAT_REL).
 static const float FALD_STAR_FLAT_ABS = 1e-6f;
 static const float FALD_STAR_FLAT_REL = 0.02f;
@@ -315,9 +333,9 @@ static const float FALD_STAR_PULL_EPS = 1e-5f;
 // (px - origin + 0.5) / pitch - 0.5) IS starfield._bilinear_zones: interpolation between zone CENTRES, the border
 // zones' values held outside the outermost centres (t18's ln background and near likewise). The protection (near) is
 // interpolated on its own and applied per pixel, so a star drifting away from solid content gains weight continuously.
-// OWN-ZONE GATE: a pixel is acted on only when the zone it lies in is a speck zone (nearest-zone Load of the flag) — a
-// non-star shape in a zone that merely CARRIES its neighbours' weight is never touched. ONE scale for the three
-// channels; a pixel nothing acts on is returned untouched (bit-identical), not as exp(log(x)). A pull stops at the
+// OWN-ZONE GATE: a pixel is acted on only as far as the zone it lies in is a star zone (nearest-zone Load of its gate G,
+// 0..1, a factor on the weight) — a non-star shape in a zone that merely CARRIES its neighbours' weight (G = 0) is never
+// touched, and a feature growing out of the star range lets go continuously. ONE scale for the three channels; a pixel nothing acts on is returned untouched (bit-identical), not as exp(log(x)). A pull stops at the
 // (interpolated) zone background — a target below the sky must not dig a hole into it — and never ends above the pixel
 // itself (a neighbour zone's brighter background, interpolated in, must not brighten it). px lies inside the lattice
 // (the statistic pass sweeps lattice cells, the pixel pass returns the source outside it).
@@ -325,11 +343,12 @@ float3 Balance(float3 img, int2 px) {
     float m = max(img.r, max(img.g, img.b));
     if (!(m > 0.0f)) return img;                                          // the cheap tests first: black pixels ...
     uint2 zone = ZoneOfPixel(px);                                         // integer math, as view 9
-    if (!(starPlan2Tex.Load(int3((int2)zone, 0)).z > 0.5f)) return img;   // ... and the own-zone gate, before the two taps
+    float gate = starPlan2Tex.Load(int3((int2)zone, 0)).z;                // ... and the own-zone gate, before the two taps
+    if (!(gate > 0.0f)) return img;
     float2 uv = FineUV(float2(px));
     float4 plan = starPlanTex.SampleLevel(linearClamp, uv, 0);           // w0, ln target, (unused, 0), ln peak
     float2 p2 = starPlan2Tex.SampleLevel(linearClamp, uv, 0).xy;         // ln background, near
-    float wPx = plan.x * (1.0f - StarSmooth(starNbLo, starNbHi, p2.y));
+    float wPx = gate * plan.x * (1.0f - StarSmooth(starNbLo, starNbHi, p2.y));
     if (!(wPx > 0.0f)) return img;
     float safe = max(m, 1e-12f);
     float tPx = exp(plan.y);
@@ -506,13 +525,33 @@ static const uint ARGS_STAR_S1 = 0, ARGS_STAR_S2 = 16, ARGS_STAT0_FULL = 32, ARG
                   ARGS_STAT1_PART = 160, ARGS_STAT1_PART_COMBINE = 176, ARGS_CONV1 = 192, ARGS_GAIN1 = 208, ARGS_PIXEL = 224,
                   ARGS_STAR_S0_FULL = 240, ARGS_STAR_S0_FULL_COMBINE = 256,
                   ARGS_CORE_LATTICE = 272, ARGS_CORE_FINE0 = 288, ARGS_CORE_FINE1 = 304,   // the always-on core (fald_core2.h)
-                  ARGS_PIXEL_RECTS = 320, ARGS_STAR_S0_PART = 336, ARGS_STAR_S0_PART_COMBINE = 352;   // the complements (fald_change.h)
+                  ARGS_PIXEL_RECTS = 320, ARGS_STAR_S0_PART = 336, ARGS_STAR_S0_PART_COMBINE = 352,   // the complements (fald_change.h)
+                  ARGS_STAT0_STAR = 368, ARGS_STAT0_STAR_COMBINE = 384, ARGS_STAR_S3 = 400;   // the fused star graph
 // a statistic sweep over the WHOLE lattice instead of the touched zones (FULL / FULLC / PART / PARTC = its slots)
 #define FALD_ORDER_SWEEP_FULL(buf, FULL, FULLC, PART, PARTC) { \
     buf.Store3(FULL, uint3(cols, rows, ZoneSlices())); buf.Store3(FULLC, uint3(cols, rows, 1u)); \
     buf.Store3(PART, uint3(0u, 0u, 0u)); buf.Store3(PARTC, uint3(0u, 0u, 0u)); }
 // the pixel pass over the WHOLE frame instead of the present's rects
 #define FALD_ORDER_PIXEL_FULL(buf) { buf.Store4(ARGS_PIXEL, uint4(3u, 1u, 0u, 0u)); buf.Store4(ARGS_PIXEL_RECTS, uint4(3u, 0u, 0u, 0u)); }
+
+// The fused star graph (the rules above g_faldStarFuseSource; C++ FaldCBParams starFuse / starRunSeq, 0 with the starfield
+// off): starFuse 0 = S0 + round 0's whole sweep, 1 = fused, 2 = fused and this run HELD the plan (new pixels, standing gate).
+#define starFuse _pad85
+#define starRunSeq _pad86
+// The star passes' length scale in px (C++ FaldStarSpan(areaHi) = floor(sqrt(areaHi)), 4..31; 0 with the starfield off): S0's
+// probe walks 2 * starSpan px each way and calls a run of starSpan .. 2 * starSpan px a line; S1's flank test.
+#define starSpan _pad87
+// zone z's threshold as-if-white nits: Balance leaves every pixel of the zone at or below it untouched (0 unfused: Balance
+// itself decides, black pixels aside)
+float StarZoneThr(uint z) {
+    float thr = 0.0f;
+    [branch] if (starFuse != 0u) thr = asfloat(starGateTex[z]);
+    return thr;
+}
+// A zone's stamp in changeFlags[4 + z] (fald_change.h): (starRunSeq << 3) | bits; another run's counts as none.
+#define FALD_STAR_STAMPED(s) (((s) & ~7u) == (starRunSeq << 3))
+#define FALD_STAR_STAMP(flags, z, bit) { const uint st_ = flags[4u + (z)]; \
+    flags[4u + (z)] = (FALD_STAR_STAMPED(st_) ? st_ : (starRunSeq << 3)) | (bit); }
 )";
 
 // Pass 1: per-cell area statistic -> drive. One thread group per cell, 256 threads sweep the block.
@@ -531,6 +570,9 @@ static const uint ARGS_STAR_S1 = 0, ARGS_STAR_S2 = 16, ARGS_STAT0_FULL = 32, ARG
 // The partial path (shared/fald_change.h; runMode): the group's zone comes from the touched-zone list, and a drive or a
 // flag that differs from the texture's previous value sets changeFlags[round] — a zone the rects did not touch has the
 // same pixels, so its values stand unchanged.
+// With the fused star graph round 0 runs this pass over S3's zone list alone (t38 = the star list; runMode 1 on the partial
+// path, 3 on the full one), and both rounds call Balance only for pixels above the zone's threshold (StarZoneThr: at or
+// below it Balance returns the pixel itself; unfused the threshold is 0 = Balance's own first test).
 inline const char* g_faldStatSource = R"(
 RWTexture2D<float> driveOut : register(u0);
 RWTexture2D<float> activeOut : register(u1);
@@ -594,12 +636,15 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
     // thread t sweeps k = t, t + 256, ... of its slice (the same pixels in the same order as ever); k = ly * zw + lx is
     // stepped with a carry (256 = sq * zw + sr) instead of a division and a modulo per pixel
     uint kS = gid.z * FALD_ZONE_SLICE_PX + tid.x, lx = kS % zw, ly = kS / zw, sq = 256u / zw, sr = 256u % zw;
+    const float starThr = StarZoneThr(cy * cols + cx);            // nothing at / below it is balanced
     for (uint k = kS; k < kEnd; k += 256, ly += sq + ((lx + sr >= zw) ? 1u : 0u), lx = (lx + sr >= zw) ? lx + sr - zw : lx + sr) {
         uint px = originX + x0 + lx;
         uint py = originY + y0 + ly;
         if (px >= frameW || py >= frameH) continue;
         float3 img = PanelNits(frameTex.Load(int3(px, py, 0)).rgb);
-        if (starOn != 0u) img = Balance(img, int2((int)px, (int)py));   // the frame the layer works on (S1)
+        [branch] if (max(img.r, max(img.g, img.b)) > starThr) {
+            if (starOn != 0u) img = Balance(img, int2((int)px, (int)py));   // the frame the layer works on (S1)
+        }
         if (roundIdx == 1) {
             float bT, bE; SampleFields(float2((float)px, (float)py), bT, bE);
             float2 g = gainTex.SampleLevel(linearClamp, FineUV(float2((float)px, (float)py)), 0);
@@ -706,43 +751,55 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
 )";
 
 // =====================================================================================================================
-// STARFIELD BALANCING — THE RULES (final, 2026-09-19; experimental, default off). Reference: DLC dlc/fald/starfield.py
+// STARFIELD BALANCING — THE RULES (2026-09-19; step 2, the blended background, the probe and the continuous gate, 2026-12-16;
+// experimental, default off). Reference: DLC dlc/fald/starfield.py
 // (module docstring = this text), GPU-order twin dlc/fald/gpuemu.py; tests DLC tests/test_fald_starfield*.py.
 // s = a pixel's brightest channel (as-if-white nits) clipped to white; ss = StarSmooth; all zone textures cols x rows
 // RGBA32F with texel centres = zone centres.
 //
 // Per zone                                                                                          pass  texture.channel
 //   peak, total   floored statistic (pixels above driveFloor), has = peak > 0, drive = DriveOf(min(peak, total / A0))  S0
-//   peakAll, b, sumAll, n   over ALL in-frame pixels (no floor): b = min = the zone's BACKGROUND            S0
+//   peakAll, sumAll, n   over ALL in-frame pixels (no floor)                                                 S0
+//   b       = max(min, 0.75 max(GM - 4 eps, 0)), GM = exp(sum ln max(s, eps) / n), eps = max(ctxEps, 1e-6): the zone's
+//             BACKGROUND over the same pixels: its darkest one, or most of their geometric mean (one dead pixel in a lit sky
+//             must not turn the sky into the star's area)                                                    S0
 //   arg     = ly * zw + lx of the brightest pixel (zw x zh = the zone's own size; ties: nearest a zone border, key
 //             max(|2lx - (zw-1)| zh, |2ly - (zh-1)| zw), then the first in row-major order)                 S0   bg.y
 //   speck   = peakAll - b > max(FLAT_ABS 1e-6, FLAT_REL 0.02 * peakAll)                                     S0
-//   a_eff   = (sumAll - b n) / (peakAll - b)   px^2 at the peak level above the background (0 if !speck)    S0   bg.w
-//   sparse  = 1 - ss(areaLo, areaHi, a_eff) [x 1 - ss(peakHi, 2 peakHi, peak) if peakHi > 0], 0 unless has && speck   stat.z
+//   a_eff   = (sumAll - b n) / (peakAll - b)   px^2 at the peak level above the background (0 if !speck)    S0
+//   the PROBE, only where has && speck && a_eff < areaHi: from arg along +x, -x, +y, -y, at most 2 span px each way and ACROSS
+//             zone borders (the lattice's in-frame pixels), a run lasts while s >= b + (peakAll - b) / 2; span = floor(sqrt(
+//             areaHi)) in 4..31; h, v = the horizontal / vertical run through arg, px; mx = the largest s on the four runs
+//     own   = 1 - ss(PROBE_F0 1.25, PROBE_F1 2, mx / peakAll)   0 = the runs climb into a brighter feature: a flank, its length
+//             is not this zone's
+//     line  = own * ss(span, 2 span, max(h, v))                 1 = a line (a UI rule, a window border, text underlining)
+//     area  = max(a_eff, own * pi / 4 * h * v)                  the true size of a feature cut by a zone border; no probe: a_eff,
+//             line 0                                                                                        S0   bg.w = area
+//   sparse  = (1 - ss(areaLo, areaHi, area)) (1 - line) [x 1 - ss(peakHi, 2 peakHi, peak) if peakHi > 0], 0 unless has && speck   stat.z
 //   solid   = (1 - sparse) * drive * has                                                                    S0   stat.w
-//   spk     = has && speck && a_eff < areaHi          the SPECK-ZONE flag                                   S0   stat.y
+//   G       = saturate(GATE_INV 10 * sparse)          the GATE: 0 = no star zone, 1 = fully one (sparse >= 0.1)   S0   stat.y
 //   near    = max over chebyshev d <= reach + 1 of solid * clamp((reach + 1 - d) / 2, 0, 1)   (tapered)     S1   plan2.y
 //   w       = sparse * strength * (1 - ss(nbLo, nbHi, near))   the zone's protected weight                  S1   plan2.w
 //   flank   = the zone's brightest pixel hugs (FLANK_PX 2) the edge / corner shared with a neighbour of LARGER peak whose
-//             brightest pixel lies just behind it (FLANK_NEAR_PX 12): the spill of that star; n = neighbours with that
+//             brightest pixel lies just behind it (span px): the spill of that star; n = neighbours with that
 //             geometry and an EQUAL peak (a flat-topped straddler: one vote, shared);
 //             wt = flank ? 0 : w / (1 + n) = the weight in the target average (a flank zone keeps w / w0_field: its
 //             pixels are still acted on, with the shared target)                                          S1   w.x = wt, w.y = wt ln peak, w.z = flank
 //   target  = max(exp(mean + targetSigma * std) * targetGain, keepNits), min capNits if > 0, min white; mean / std of ln peak with
 //             weights wt * (E + 1 - d) / (E + 1) over box(evenReach) (tapered; the variance is summed ABOUT the mean in a
 //             second sweep); own peak if no weight within reach                                             S2
-//   w0_field= spk ? sparse * strength : mean(sparse * strength over the 3x3 speck zones) * (1 - ss(nbLo, nbHi, solid))   plan.x
-//   ln_t = ln target (ln white if 0);  ln_pk = spk ? ln peak : ln_t;  plan.z = 0 (was the lift, retired 2026-10-26)
+//   w0_field= lerp(carry, sparse * strength, G), carry = strength * sum sparse / max(sum G, 1) over the 3x3 zones * (1 - ss(nbLo, nbHi, solid))   plan.x
+//   ln_t = ln target (ln white if 0);  ln_pk = lerp(ln_t, ln peak, G);  plan.z = 0 (was the lift, retired 2026-10-26)
 //                                                                                                           S2   plan.yzw
 //   ln_b = ln max(b, 1e-12)                                                                                 S0   bg.x -> S1 plan2.x
-// Textures: stat (S0 u0) = peak, spk, sparse, solid | bg (S0 u1) = ln b, arg, total, a_eff | w (S1 u0) = wt, wt ln peak,
-//   flank, spk | plan2 (S1 u1) = ln b, near, spk, w | plan (S2 u0) = w0_field, ln_t, 0, ln_pk.
+// Textures: stat (S0 u0) = peak, G, sparse, solid | bg (S0 u1) = ln b, arg, total, area | w (S1 u0) = wt, wt ln peak,
+//   flank, G | plan2 (S1 u1) = ln b, near, G, w | plan (S2 u0) = w0_field, ln_t, 0, ln_pk.
 // Bindings: S0 reads t0 frame + t1 curve; S1 reads t16 stat + t19 bg; S2 reads t16 stat + t17 w; the statistic rounds and
 //   the pixel pass (Balance) read t15 plan + t18 plan2. Order per frame: S0, S1, S2, then the unchanged layer.
 //
 // Per pixel (Balance; m = its brightest channel): plan and plan2.xy sampled BILINEARLY at FineUV (= between zone centres,
 //   border zones held), plan2.z loaded for the pixel's OWN zone (nearest).
-//   w_px = w0_px * (1 - ss(nbLo, nbHi, near_px));   untouched unless w_px > 0, m > 0 and the own zone is a speck zone
+//   w_px = G * w0_px * (1 - ss(nbLo, nbHi, near_px)), G the own zone's;   untouched unless w_px > 0 and m > 0
 //   pull threshold T' = exp(lerp(ln max(t_px, b_px + 0.25 max(pk_px - b_px, 0)), ln t_px, ss(GATE_LO 1, GATE_HI 2, t_px / b_px)))
 //   m >  T'  : mc = min(m, white) (the level the panel SHOWS); out = max(exp(ln mc + w_px * even * (ln T' - ln mc)),
 //              min(b_px, m))   MONOTONE in m (out(T') = T', slope 1 - w_px even >= 0, flat above white);
@@ -753,25 +810,33 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
 //   stops at the bottom of its speck band b + 0.25 (pk - b), so capNits below that is not reached.
 // Settings (CB words 35, 52-65; defaults): on 0 | even 0.8, (word 53 unused, 0), targetGain 1, capNits 0 | strength 1, areaLo 40, areaHi 160,
 //   peakHi 0 | nbLo 0.15, nbHi 0.30, reach 2 (0..4), evenReach 8 (0..12) | targetSigma 0 (0..4), keepNits 100 (0..10000).
+//   areaLo / areaHi / reach / evenReach / keepNits can follow the panel file (AUTO: shared/fald_starfield.h
+//   FaldStarfieldResolve; the PA32UCXR's files give the defaults). Word 87 = span, always derived from areaHi.
 // =====================================================================================================================
 
 // Starfield pass S0 (starOn only): the star statistic of the SOURCE frame (starfield.zone_stats / zone_levels /
 // zone_plan). Two statistics per zone over every in-frame pixel, s = brightest channel clipped to white:
 //   floored (exactly the statistic pass's): peak = max, sum over pixels above driveFloor -> has = peak > 0 and the
 //     zone's drive DriveOf(min(peak, sum / A0));
-//   un-gated (NO drive floor — real content never sits on code 0, a lit sky would count into sum / peak): peakAll = max,
-//     b = min (the zone's BACKGROUND), sumAll, n = pixel count.
+//   un-gated (NO drive floor — real content never sits on code 0, a lit sky would count into sum / peak): peakAll = max, min,
+//     sumAll, the sum of ln max(s, eps) (the geometric mean; every file, not only FLD5), n = pixel count; b (the zone's
+//     BACKGROUND) = max(min, 0.75 max(GM - 4 eps, 0)).
 //   a_eff = (sumAll - b n) / (peakAll - b): px^2 at the peak level ABOVE the background; a flat / near-flat zone
 //     (peakAll - b <= max(FLAT_ABS, FLAT_REL peakAll)) is not star-like and the quotient is never formed;
-//   sparse = 1 - smoothstep(areaLo, areaHi, a_eff) [x the peakHi term] where the peak is LIT (has), else 0;
+//   the probe (a zone the area rule calls star-like only): the half-peak runs through the brightest pixel along the two axes,
+//     2 * starSpan px each way, ACROSS zone borders -> `area` (a feature cut by a border gets its true size) and `lineFactor`
+//     (a line is no star, however small its area inside one zone). It reads the FRAME (t0) in the combine variant too, and
+//     it makes a zone's values depend on pixels up to 2 * starSpan outside it: the partial path grows the rects by that
+//     much (fald_change.h FaldTouchedZones inflatePx). It reuses gMaxAll / gArg / gMin, read by every thread before;
+//   sparse = (1 - smoothstep(areaLo, areaHi, area)) * lineFactor [x the peakHi term] where the peak is LIT (has), else 0;
 //   solid = (1 - sparse) * drive * has — a star-free zone of a lit sky is "solid" at its dim drive (below nbLo for a
 //     dark sky, so the sky does not protect the stars sitting on it);
-//   spk = has && speck && a_eff < areaHi: the SPECK-ZONE flag (a lit peak that rises above the zone's own background
-//     with a STAR-SIZED area above it — a grainy sky passes the flat rule but reads about half the zone) — the carry,
-//     the peak field of the plan pass and the own-zone gate of Balance key on it;
+//   gate = saturate(GATE_INV * sparse): 1 = a star zone (a lit peak that rises above the zone's own background with a
+//     STAR-SIZED area above it — a grainy sky passes the flat rule but reads about half the zone), 0 = none, continuous
+//     between — the carry, the peak field of the plan pass and the own-zone gate of Balance key on it;
 //   arg = the brightest pixel's position inside the zone, ly * zw + lx (un-gated maximum; ties: the pixel nearest a
 //     zone border — mirror-symmetric — then the first in row-major order; StarEdgeKey / StarBetter) — S1's flank test.
-// u0 = (peak, spk, sparse, solid); u1 = (ln b, arg, lit sum, a_eff) — S1 copies ln b into the texture the pixels sample.
+// u0 = (peak, gate, sparse, solid); u1 = (ln b, arg, lit sum, area) — S1 copies ln b into the texture the pixels sample.
 // Zones of more than FALD_ZONE_SLICE_PX pixels are swept in slices (the rules above ZoneSlices in the common source); the
 // brightest pixel's position merges across slices by the same total order (StarBetter), so it is the same pixel.
 inline const char* g_faldStarStatSource = R"(
@@ -786,7 +851,7 @@ groupshared float gMin[256];
 groupshared float gSumAll[256];
 groupshared uint gCount[256];
 groupshared uint gArg[256];
-groupshared float gLnS[256];                                     // statKind 1: sum of ln max(s, ctxEps) (FaldCtxDrive)
+groupshared float gLnS[256];                                     // sum of ln max(s, bgEps): the background; FaldCtxDrive
 
 // Position of the zone's brightest pixel: k = ly * zw + lx (zw x zh = the zone's own size). Ties: the pixel nearest the
 // zone border (largest key), then the first in row-major order — a total order, so the parallel reduction gives the same
@@ -813,6 +878,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
     float m = 0.0f, sum = 0.0f, mAll = -1.0f, mn = 3.0e38f, sumAll = 0.0f;
     uint count = 0, kAll = 0;
     const bool ctxStat = statKind == 1u;                          // P10 (FLD5): the zone's drive of `solid`
+    const float bgEps = max(ctxEps, 1e-6f);                       // (= ctxEps on every FLD5 file: the loader wants >= 1e-4)
     float lnS = 0.0f;
 #ifdef FALD_ZONE_COMBINE
     for (uint s = tid.x; s < ZoneSlices(); s += 256) {            // the zone's slice partials, in order
@@ -820,7 +886,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
         m = max(m, q.f.x); sum += q.f.y;
         if (StarBetter(mAll, kAll, q.f.z, q.u.x, zw, zh)) { mAll = q.f.z; kAll = q.u.x; }
         mn = min(mn, q.f.w); sumAll += asfloat(q.u.z); count += q.u.y;
-        [branch] if (ctxStat) lnS += asfloat(q.u.w);
+        lnS += asfloat(q.u.w);
     }
 #else
     uint kEnd = min(n, (gid.z + 1u) * FALD_ZONE_SLICE_PX);
@@ -834,12 +900,12 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
         if (s > driveFloor) { m = max(m, s); sum += s; }
         if (StarBetter(mAll, kAll, s, k, zw, zh)) { mAll = s; kAll = k; }
         mn = min(mn, s); sumAll += s; count++;
-        [branch] if (ctxStat) lnS += log(max(s, ctxEps));
+        lnS += log(max(s, bgEps));
     }
 #endif
     gMax[tid.x] = m; gSum[tid.x] = sum;
     gMaxAll[tid.x] = mAll; gArg[tid.x] = kAll; gMin[tid.x] = mn; gSumAll[tid.x] = sumAll; gCount[tid.x] = count;
-    [branch] if (ctxStat) gLnS[tid.x] = lnS;
+    gLnS[tid.x] = lnS;
     GroupMemoryBarrierWithGroupSync();
     for (uint stride = 128; stride > 0; stride >>= 1) {
         if (tid.x < stride) {
@@ -851,36 +917,82 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
             gMin[tid.x] = min(gMin[tid.x], gMin[tid.x + stride]);
             gSumAll[tid.x] += gSumAll[tid.x + stride];
             gCount[tid.x] += gCount[tid.x + stride];
-            [branch] if (ctxStat) gLnS[tid.x] += gLnS[tid.x + stride];
+            gLnS[tid.x] += gLnS[tid.x + stride];
         }
         GroupMemoryBarrierWithGroupSync();
     }
-    if (tid.x == 0) {
 #ifndef FALD_ZONE_COMBINE
-        if (ZoneSlices() > 1u) {                                  // one slice of a larger zone: its partial, finished later
+    if (ZoneSlices() > 1u) {                                      // one slice of a larger zone: its partial, finished later
+        if (tid.x == 0) {
             ZonePart q;
             q.f = float4(gMax[0], gSum[0], gMaxAll[0], gMin[0]);
-            q.u = uint4(gArg[0], gCount[0], asuint(gSumAll[0]), 0u);
-            if (ctxStat) q.u.w = asuint(gLnS[0]);                // statKind 1: the slice's ln sum (FaldCtxDrive)
+            q.u = uint4(gArg[0], gCount[0], asuint(gSumAll[0]), asuint(gLnS[0]));
             zonePart[ZonePartIndex(cx, cy, gid.z)] = q;
-            return;
         }
+        return;                                                   // the whole group (a CB word decides): barriers follow
+    }
 #endif
-        float peak = gMax[0], total = gSum[0];
-        float peakAll = max(gMaxAll[0], 0.0f), sumAll0 = gSumAll[0];   // (-1 = a thread / zone without an in-frame pixel)
-        float cnt = (float)gCount[0];
-        float b = (gCount[0] != 0u) ? gMin[0] : 0.0f;        // a zone without an in-frame pixel: background 0, nothing below acts
-        bool has = peak > 0.0f;                              // the brightest pixel is LIT (above the drive floor)
-        float span = peakAll - b;
-        bool speck = span > max(FALD_STAR_FLAT_ABS, FALD_STAR_FLAT_REL * peakAll);
-        float aEff = speck ? (sumAll0 - b * cnt) / max(span, 1e-12f) : 0.0f;
-        float sparse = (has && speck) ? 1.0f - StarSmooth(starAreaLo, starAreaHi, aEff) : 0.0f;
-        if (starPeakHi > 0.0f) sparse *= 1.0f - StarSmooth(starPeakHi, 2.0f * starPeakHi, peak);
+    // The zone's star rule (every thread: the probe is the group's work, and its result is everyone's). S0 and S0F hold this
+    // block word for word the same.
+    const float peak = gMax[0], total = gSum[0];
+    const float peakAll = max(gMaxAll[0], 0.0f), sumAll0 = gSumAll[0];   // (-1 = a thread / zone without an in-frame pixel)
+    const uint cntU = gCount[0], arg0 = gArg[0];
+    const float cnt = (float)cntU;
+    const float gm = (cntU != 0u) ? exp(gLnS[0] / cnt) : 0.0f;
+    const float b = (cntU != 0u) ? max(gMin[0], 0.75f * max(gm - 4.0f * bgEps, 0.0f)) : 0.0f;   // no in-frame pixel: 0, nothing acts
+    const bool has = peak > 0.0f;                                 // the brightest pixel is LIT (above the drive floor)
+    const float dSpan = peakAll - b;
+    const bool speck = dSpan > max(FALD_STAR_FLAT_ABS, FALD_STAR_FLAT_REL * peakAll);
+    const float aEff = speck ? (sumAll0 - b * cnt) / max(dSpan, 1e-12f) : 0.0f;
+    const bool needProbe = has && speck && aEff < starAreaHi && starSpan > 0u;
+    float area = aEff, lineFactor = 1.0f;
+    [branch] if (needProbe) {                                     // (the same for the whole group: formed from its [0]s)
+        GroupMemoryBarrierWithGroupSync();                        // everyone has read [0] of the arrays the probe reuses
+        const uint pN = min(2u * starSpan, 64u);                  // px each way: +x, -x, +y, -y = four runs of pN in gMaxAll
+        const int ax = (int)(originX + x0 + arg0 % zw);
+        const int ay = (int)(originY + y0 + arg0 / zw);
+        if (tid.x < 4u * pN) {
+            const uint dir = tid.x / pN, stp = (tid.x % pN) + 1u;
+            const int qx = ax + ((dir == 0u) ? (int)stp : ((dir == 1u) ? -(int)stp : 0));
+            const int qy = ay + ((dir == 2u) ? (int)stp : ((dir == 3u) ? -(int)stp : 0));
+            float ps = -1.0f;                                     // outside the lattice or the frame: ends the run
+            if (qx >= (int)originX && qx < (int)(originX + latW) && qy >= (int)originY && qy < (int)(originY + latH) &&
+                qx < (int)frameW && qy < (int)frameH) {
+                const float3 pn = PanelNits(frameTex.Load(int3(qx, qy, 0)).rgb);
+                ps = min(max(pn.r, max(pn.g, pn.b)), white);
+            }
+            gMaxAll[tid.x] = ps;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (tid.x < 4u) {                                         // one thread per run: its length and its largest pixel
+            const float thr = b + 0.5f * dSpan;
+            uint rLen = 0u;
+            float rMax = 0.0f;
+            for (uint k2 = 0u; k2 < pN; k2++) {
+                const float ps2 = gMaxAll[tid.x * pN + k2];
+                if (ps2 < thr) break;
+                rLen++; rMax = max(rMax, ps2);
+            }
+            gArg[tid.x] = rLen; gMin[tid.x] = rMax;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        const float h = 1.0f + (float)(gArg[0] + gArg[1]);
+        const float v = 1.0f + (float)(gArg[2] + gArg[3]);
+        const float mxRun = max(max(gMin[0], gMin[1]), max(gMin[2], gMin[3]));
+        const float own = 1.0f - StarSmooth(FALD_STAR_PROBE_F0, FALD_STAR_PROBE_F1, mxRun / max(peakAll, 1e-12f));
+        const float lineF = own * StarSmooth((float)starSpan, (float)(2u * starSpan), max(h, v));
+        area = max(aEff, own * 0.78539816f * h * v);
+        lineFactor = 1.0f - lineF;
+    }
+    float sparse = (has && speck) ? (1.0f - StarSmooth(starAreaLo, starAreaHi, area)) * lineFactor : 0.0f;
+    if (starPeakHi > 0.0f) sparse *= 1.0f - StarSmooth(starPeakHi, 2.0f * starPeakHi, peak);
+    const float gate = saturate(FALD_STAR_GATE_INV * sparse);
+    if (tid.x == 0) {
         float solid;
         if (ctxStat) solid = has ? (1.0f - sparse) * FaldCtxDrive(peak, total, gLnS[0], n) : 0.0f;   // P10 (FLD5)
         else solid = has ? (1.0f - sparse) * DriveOf(min(peak, total / area0)) : 0.0f;
-        float4 statV = float4(peak, (has && speck && aEff < starAreaHi) ? 1.0f : 0.0f, sparse, solid);
-        float4 bgV = float4(log(max(b, 1e-12f)), (gCount[0] != 0u) ? (float)gArg[0] : 0.0f, total, aEff);
+        const float4 statV = float4(peak, gate, sparse, solid);
+        const float4 bgV = float4(log(max(b, 1e-12f)), (cntU != 0u) ? (float)arg0 : 0.0f, total, area);
         // the partial path: a zone whose star statistic moved flags the starfield (its plan is then re-formed everywhere)
         if (RunModePartial() != 0u && (any(starStatOut[uint2(cx, cy)] != statV) || any(starBgOut[uint2(cx, cy)] != bgV)))
             InterlockedOr(changeFlags[2], 1u);
@@ -890,17 +1002,372 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
 }
 )";
 
+// ---------------------------------------------------------------------------------------------------------------------
+// THE FUSED STAR GRAPH (starFuse != 0): S0F -> S1 -> S2 -> S3 -> round 0's statistic over S3's list -> the unchanged rest.
+// Unfused, S0 and round 0 read the whole frame one after the other although Balance changes almost none of it on a desktop.
+// The skip condition. For zone z with the 3 x 3 neighbourhood N inside the lattice and d = 1 / 1024:
+//   L = min_N plan.y (ln target), W = max_N plan.x (w0_field), Q = min_N plan2.y (near)
+//   can = G(z) > 0 && W > 0 && !(Q >= nbHi + d),   thr = can ? exp(L - d) : FLT_MAX,   act = can && plan(z).w (ln_pk) >= L - d
+// Balance returns a pixel of z unchanged when its brightest channel is <= thr, and every pixel of z when !act:
+//   its samples are convex combinations of N's texels (a pixel centre of zone c reads texels c - 1 .. c + 1); W = 0 gives the
+//   weight 0, Q >= nbHi a StarSmooth of exactly 1 and the weight 0; the pull threshold T' is never below exp(plan.y) >=
+//   exp(L) (d is ~100 x the float32 rounding of that chain); targets are <= white, so min(m, white) <= the zone's peak decides.
+//   (0 < G < 1: plan(z).w lies between ln peak and the zone's own ln target >= L, so it is >= L - d whenever ln peak is: act can
+//   only err towards listing a zone whose balanced values equal its unbalanced ones.)
+// So a zone with act = 0 has the SAME round-0 statistic balanced and unbalanced, and S0F's sweep is exact for it. (Tests that
+// do NOT hold: own peak <= own target or <= keepNits — a neighbour without weight in reach uses its own low peak as target —
+// and starEven == 0: Balance still brings pixels above white down to white.)
+// S0F writes every zone's star statistic and: whole-lattice runs (runMode 0 / 2) its unbalanced round-0 values (S3 lists the
+// act zones, whose sweep overwrites them); on the touched-zone list (runMode 1) those of zones with G = 0 only — a star
+// zone's (G > 0) previous values stand (what its own balanced sweep compares with; unbalanced ones would raise a false "moved") and
+// the zone is stamped PENDING, which makes S3 list it. The boost count follows every write (+ new - old), so two writes of a
+// zone in one run telescope.
+// S1 / S2 on the partial path stamp the zones whose fields moved instead of ordering round 0 in full; S3 lists a star zone
+// when it is pending or when a field in N moved and the zone acts now or acted before, and raises "the plan moved" only for
+// the latter: elsewhere the old and the new Balance are both the identity.
+// The hosts fall back to starFuse 0 when a pass or a buffer of the graph could not be created or the lattice has more than
+// FALD_STAR_FUSE_ZONES_MAX zones; the graph is part of the settings key, so a switch starts with a full run.
+//
+// Pass S0F: S0 and the statistic pass's round 0 in one sweep: both passes' per-pixel expressions, thread order, reduction
+// tree and finish, operation for operation (Balance and Correct absent), so every value is theirs bit for bit — with one
+// PanelNits per pixel. The brightest pixel's edge key is carried instead of recomputed per comparison (integers: exact).
+// S0's probe runs in the variants that finish a zone — the COMBINE one included, so that one reads the frame (t0) too — on
+// S0's arrays alone (gMaxAll, gArg, gMin): every round-0 sum and gLnS stand for the finish after it.
+// The union of the outputs is 10 UAVs (D3D11: 8), hence three variants:
+//   (none)                   lattices of ONE slice per zone: sweep + finish           FALD_SH_STAR_FUSE
+//   FALD_STAR_FUSE_SLICE     one slice of a larger zone -> its partials (u2, u7)      FALD_SH_STAR_FUSE_SLICE
+//   FALD_STAR_FUSE_COMBINE   one group per zone: the partials (t21, t22) -> finish    FALD_SH_STAR_FUSE_COMBINE
+// Partials: FaldStarPartRecords, two ZonePart per slice: [2 i] = S0's record, [2 i + 1] = the statistic pass's other sums.
+// The core's b3 must hold THIS run's constants before S0F (round 0's core statistics are written here).
+inline const char* g_faldStarFuseSliceDefine = "#define FALD_STAR_FUSE_SLICE 1\n";
+inline const char* g_faldStarFuseCombineDefine = "#define FALD_STAR_FUSE_COMBINE 1\n";
+inline const char* g_faldStarFuseSource = R"(
+#ifdef FALD_STAR_FUSE_SLICE
+RWStructuredBuffer<ZonePart> starPartOut : register(u2);
+RWStructuredBuffer<uint> coreNodePart : register(u7);    // the statistic pass's node partials, its layout
+#else
+RWTexture2D<float4> starStatOut : register(u0);          // S0's two textures
+RWTexture2D<float4> starBgOut : register(u1);
+RWTexture2D<float> driveOut : register(u2);              // round 0's outputs of the statistic pass
+RWStructuredBuffer<uint> boostCount : register(u3);
+RWTexture2D<float4> coreStatOut : register(u4);
+RWStructuredBuffer<uint> changeFlags : register(u5);     // [0], [2] and the zones' stamps [4 + z] (fald_change.h)
+RWTexture2D<uint> coreNodePeakOut : register(u6);
+RWTexture2D<float> activeOut : register(u7);
+#endif
+#ifdef FALD_STAR_FUSE_COMBINE
+StructuredBuffer<ZonePart> starPartIn : register(t21);
+StructuredBuffer<uint> coreNodePartIn : register(t22);
+#endif
+groupshared uint gNodeMax[256];                          // the statistic pass's ...
+groupshared float gMax[256];                             // (gMax, gSum, gLnS: one value for both passes)
+groupshared float gSum[256];
+groupshared uint gLit[256];
+groupshared uint gDim[256];
+groupshared float gPow[256];
+groupshared float gCMax[256];
+groupshared float gCSum[256];
+groupshared float gCLn[256];
+groupshared float gLnS[256];
+groupshared float gMaxAll[256];                          // ... and S0's
+groupshared float gMin[256];
+groupshared float gSumAll[256];
+groupshared uint gCount[256];
+groupshared uint gArg[256];
+
+// S0's order of the brightest pixel (larger value, then larger edge key, then first in row-major order)
+uint StarEdgeKeyAt(int lx, int ly, uint zw, uint zh) {
+    return (uint)max(abs(2 * lx - ((int)zw - 1)) * (int)zh, abs(2 * ly - ((int)zh - 1)) * (int)zw);
+}
+uint StarEdgeKey(uint k, uint zw, uint zh) { return StarEdgeKeyAt((int)(k % zw), (int)(k / zw), zw, zh); }
+bool StarBetter(float va, uint ka, float vb, uint kb, uint zw, uint zh) {   // is (vb, kb) preferred over (va, ka)?
+    if (vb != va) return vb > va;
+    uint ea = StarEdgeKey(ka, zw, zh), eb = StarEdgeKey(kb, zw, zh);
+    if (eb != ea) return eb > ea;
+    return kb < ka;
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
+    uint2 zone = SweepZone(gid);                                  // the group's zone (full sweep) or the list's (partial)
+    uint cx = zone.x, cy = zone.y;
+    uint x0 = ZoneEdgeX(cx), y0 = ZoneEdgeY(cy);                  // the zone's own pixels (lattice-local)
+    uint zw = ZoneEdgeX(cx + 1u) - x0, zh = ZoneEdgeY(cy + 1u) - y0;
+    uint n = zw * zh;
+    float m = 0.0f, sum = 0.0f, mAll = -1.0f, mn = 3.0e38f, sumAll = 0.0f, powSum = 0.0f, lnS = 0.0f;
+    uint count = 0, kAll = 0, lit = 0, dim = 0;
+    const bool ctxStat = statKind == 1u;                          // P10 (FLD5): the zone's drive
+    const float bgEps = max(ctxEps, 1e-6f);                       // (= ctxEps on every FLD5 file: the loader wants >= 1e-4)
+    const bool coreOn = (coreFlags & 3u) != 0u;                   // the core's zone statistics of round 0
+    const bool coreNodes = coreOn && (coreFlags & 8u) != 0u && sub <= 16u;
+    float cMax = 0.0f, cSum = 0.0f, cLn = 0.0f;
+    if (coreNodes) { gNodeMax[tid.x] = 0u; }
+    GroupMemoryBarrierWithGroupSync();
+#ifdef FALD_STAR_FUSE_COMBINE
+    for (uint s = tid.x; s < ZoneSlices(); s += 256) {            // the zone's slice partials, in order
+        const uint at = 2u * ZonePartIndex(cx, cy, s);
+        ZonePart q = starPartIn[at], r = starPartIn[at + 1u];
+        m = max(m, q.f.x); sum += q.f.y;
+        if (StarBetter(mAll, kAll, q.f.z, q.u.x, zw, zh)) { mAll = q.f.z; kAll = q.u.x; }
+        mn = min(mn, q.f.w); sumAll += asfloat(q.u.z); count += q.u.y;
+        lnS += asfloat(q.u.w);
+        powSum += r.f.x; lit += r.u.x; dim += r.u.y;
+        if (coreOn) { cMax = max(cMax, r.f.y); cSum += r.f.z; cLn += r.f.w; }
+    }
+    if (coreNodes && tid.x < sub * sub) {                         // the zone's node peaks: the max over its slices' partials
+        uint v = 0u;
+        for (uint s2 = 0; s2 < ZoneSlices(); s2++) v = max(v, coreNodePartIn[ZonePartIndex(cx, cy, s2) * sub * sub + tid.x]);
+        gNodeMax[tid.x] = v;
+    }
+#else
+    uint kEnd = min(n, (gid.z + 1u) * FALD_ZONE_SLICE_PX);
+    uint kS = gid.z * FALD_ZONE_SLICE_PX + tid.x, lx = kS % zw, ly = kS / zw, sq = 256u / zw, sr = 256u % zw;   // as the statistic pass
+    uint eAll = 0u;                                               // the kept pixel's edge key
+    for (uint k = kS; k < kEnd; k += 256, ly += sq + ((lx + sr >= zw) ? 1u : 0u), lx = (lx + sr >= zw) ? lx + sr - zw : lx + sr) {
+        uint px = originX + x0 + lx;
+        uint py = originY + y0 + ly;
+        if (px >= frameW || py >= frameH) continue;          // only in-frame pixels count (n, min and sums alike)
+        float3 img = PanelNits(frameTex.Load(int3(px, py, 0)).rgb);
+        float mc = max(img.r, max(img.g, img.b));
+        float s = min(mc, white);
+        if (s > driveFloor) { m = max(m, s); sum += s; }
+        // StarBetter(mAll, kAll, s, k): the first pixel always wins (mAll = -1 < s); k only grows, so an equal key keeps kAll
+        [branch] if (s >= mAll) {
+            const uint e = StarEdgeKeyAt((int)lx, (int)ly, zw, zh);
+            if (s > mAll || e > eAll) { mAll = s; kAll = k; eAll = e; }
+        }
+        mn = min(mn, s); sumAll += s; count++;
+        lnS += log(max(s, bgEps));
+        if (coreOn) { cMax = max(cMax, s); cSum += mc; cLn += log(max(mc, 0.05f)); }
+        if (coreNodes) {                                          // the pixel's NEAREST fine node, inside this zone
+            const float tx = ((float)(px - originX) + 0.5f) * (float)(cols * sub) / (float)latW - 0.5f;
+            const float ty = ((float)(py - originY) + 0.5f) * (float)(rows * sub) / (float)latH - 0.5f;
+            const int nx = clamp((int)floor(tx + 0.5f) - (int)(cx * sub), 0, (int)sub - 1);
+            const int ny = clamp((int)floor(ty + 0.5f) - (int)(cy * sub), 0, (int)sub - 1);
+            InterlockedMax(gNodeMax[ny * (int)sub + nx], asuint(s));
+        }
+        if (boostN != 0u) {
+            if (mc > boostLitNits) lit++;
+            if (mc > boostDimNits) dim++;
+            if (boostRule == 1u && mc > 0.0f) powSum += exp(boostMeanGamma * log(mc));
+        }
+    }
+#endif
+)" /* this pass's one seam (the 16380-byte cap): above the sweep, below the reduction and the finish */ R"(
+    const bool boostSums = boostN != 0u;                          // (all zero without a boost LUT, as the statistic pass)
+    gMax[tid.x] = m; gSum[tid.x] = sum;
+    gLit[tid.x] = lit; gDim[tid.x] = dim;
+    gPow[tid.x] = powSum;
+    gMaxAll[tid.x] = mAll; gArg[tid.x] = kAll; gMin[tid.x] = mn; gSumAll[tid.x] = sumAll; gCount[tid.x] = count;
+    if (coreOn) { gCMax[tid.x] = cMax; gCSum[tid.x] = cSum; gCLn[tid.x] = cLn; }
+    gLnS[tid.x] = lnS;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = 128; stride > 0; stride >>= 1) {
+        if (tid.x < stride) {
+            gMax[tid.x] = max(gMax[tid.x], gMax[tid.x + stride]);
+            gSum[tid.x] += gSum[tid.x + stride];
+            if (StarBetter(gMaxAll[tid.x], gArg[tid.x], gMaxAll[tid.x + stride], gArg[tid.x + stride], zw, zh)) {
+                gMaxAll[tid.x] = gMaxAll[tid.x + stride]; gArg[tid.x] = gArg[tid.x + stride];
+            }
+            gMin[tid.x] = min(gMin[tid.x], gMin[tid.x + stride]);
+            gSumAll[tid.x] += gSumAll[tid.x + stride];
+            gCount[tid.x] += gCount[tid.x + stride];
+            gLnS[tid.x] += gLnS[tid.x + stride];
+            if (boostSums) {
+                gLit[tid.x] += gLit[tid.x + stride];
+                gDim[tid.x] += gDim[tid.x + stride];
+                gPow[tid.x] += gPow[tid.x + stride];
+            }
+            if (coreOn) {
+                gCMax[tid.x] = max(gCMax[tid.x], gCMax[tid.x + stride]);
+                gCSum[tid.x] += gCSum[tid.x + stride];
+                gCLn[tid.x] += gCLn[tid.x + stride];
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+#ifdef FALD_STAR_FUSE_SLICE
+    if (coreNodes && tid.x < sub * sub) coreNodePart[ZonePartIndex(cx, cy, gid.z) * sub * sub + tid.x] = gNodeMax[tid.x];
+    if (tid.x == 0) {
+        const uint at = 2u * ZonePartIndex(cx, cy, gid.z);
+        ZonePart q;
+        q.f = float4(gMax[0], gSum[0], gMaxAll[0], gMin[0]);
+        q.u = uint4(gArg[0], gCount[0], asuint(gSumAll[0]), asuint(gLnS[0]));
+        starPartOut[at] = q;
+        q.f = float4(gPow[0], coreOn ? gCMax[0] : 0.0f, coreOn ? gCSum[0] : 0.0f, coreOn ? gCLn[0] : 0.0f);
+        q.u = uint4(gLit[0], gDim[0], 0u, 0u);
+        starPartOut[at + 1u] = q;
+    }
+#else
+    // The zone's star rule (every thread: the probe is the group's work, and its result is everyone's). S0 and S0F hold this
+    // block word for word the same.
+    const float peak = gMax[0], total = gSum[0];
+    const float peakAll = max(gMaxAll[0], 0.0f), sumAll0 = gSumAll[0];   // (-1 = a thread / zone without an in-frame pixel)
+    const uint cntU = gCount[0], arg0 = gArg[0];
+    const float cnt = (float)cntU;
+    const float gm = (cntU != 0u) ? exp(gLnS[0] / cnt) : 0.0f;
+    const float b = (cntU != 0u) ? max(gMin[0], 0.75f * max(gm - 4.0f * bgEps, 0.0f)) : 0.0f;   // no in-frame pixel: 0, nothing acts
+    const bool has = peak > 0.0f;                                 // the brightest pixel is LIT (above the drive floor)
+    const float dSpan = peakAll - b;
+    const bool speck = dSpan > max(FALD_STAR_FLAT_ABS, FALD_STAR_FLAT_REL * peakAll);
+    const float aEff = speck ? (sumAll0 - b * cnt) / max(dSpan, 1e-12f) : 0.0f;
+    const bool needProbe = has && speck && aEff < starAreaHi && starSpan > 0u;
+    float area = aEff, lineFactor = 1.0f;
+    [branch] if (needProbe) {                                     // (the same for the whole group: formed from its [0]s)
+        GroupMemoryBarrierWithGroupSync();                        // everyone has read [0] of the arrays the probe reuses
+        const uint pN = min(2u * starSpan, 64u);                  // px each way: +x, -x, +y, -y = four runs of pN in gMaxAll
+        const int ax = (int)(originX + x0 + arg0 % zw);
+        const int ay = (int)(originY + y0 + arg0 / zw);
+        if (tid.x < 4u * pN) {
+            const uint dir = tid.x / pN, stp = (tid.x % pN) + 1u;
+            const int qx = ax + ((dir == 0u) ? (int)stp : ((dir == 1u) ? -(int)stp : 0));
+            const int qy = ay + ((dir == 2u) ? (int)stp : ((dir == 3u) ? -(int)stp : 0));
+            float ps = -1.0f;                                     // outside the lattice or the frame: ends the run
+            if (qx >= (int)originX && qx < (int)(originX + latW) && qy >= (int)originY && qy < (int)(originY + latH) &&
+                qx < (int)frameW && qy < (int)frameH) {
+                const float3 pn = PanelNits(frameTex.Load(int3(qx, qy, 0)).rgb);
+                ps = min(max(pn.r, max(pn.g, pn.b)), white);
+            }
+            gMaxAll[tid.x] = ps;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (tid.x < 4u) {                                         // one thread per run: its length and its largest pixel
+            const float thr = b + 0.5f * dSpan;
+            uint rLen = 0u;
+            float rMax = 0.0f;
+            for (uint k2 = 0u; k2 < pN; k2++) {
+                const float ps2 = gMaxAll[tid.x * pN + k2];
+                if (ps2 < thr) break;
+                rLen++; rMax = max(rMax, ps2);
+            }
+            gArg[tid.x] = rLen; gMin[tid.x] = rMax;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        const float h = 1.0f + (float)(gArg[0] + gArg[1]);
+        const float v = 1.0f + (float)(gArg[2] + gArg[3]);
+        const float mxRun = max(max(gMin[0], gMin[1]), max(gMin[2], gMin[3]));
+        const float own = 1.0f - StarSmooth(FALD_STAR_PROBE_F0, FALD_STAR_PROBE_F1, mxRun / max(peakAll, 1e-12f));
+        const float lineF = own * StarSmooth((float)starSpan, (float)(2u * starSpan), max(h, v));
+        area = max(aEff, own * 0.78539816f * h * v);
+        lineFactor = 1.0f - lineF;
+    }
+    float sparse = (has && speck) ? (1.0f - StarSmooth(starAreaLo, starAreaHi, area)) * lineFactor : 0.0f;
+    if (starPeakHi > 0.0f) sparse *= 1.0f - StarSmooth(starPeakHi, 2.0f * starPeakHi, peak);
+    const float gate = saturate(FALD_STAR_GATE_INV * sparse);
+    // on the touched-zone list a star zone's round-0 values are left to its balanced sweep (the rules above)
+    const bool pending = (gate > 0.0f) && (RunModePartial() == 1u);
+    if (!pending && coreNodes && tid.x < sub * sub) {             // the finished zone's node peaks (as the statistic pass)
+        const uint2 node = uint2(cx * sub + tid.x % sub, cy * sub + tid.x / sub);
+        if (RunModePartial() != 0u && coreNodePeakOut[node] != gNodeMax[tid.x]) InterlockedOr(changeFlags[0], 4u);
+        coreNodePeakOut[node] = gNodeMax[tid.x];
+    }
+    if (tid.x == 0) {
+        float drive;                                              // the UNBALANCED zone's: `solid`, and round 0's drive
+        if (ctxStat) drive = FaldCtxDrive(peak, total, gLnS[0], n);   // P10 (FLD5)
+        else drive = DriveOf(min(peak, total / area0));
+        const float solid = has ? (1.0f - sparse) * drive : 0.0f;
+        const float4 statV = float4(peak, gate, sparse, solid);
+        const float4 bgV = float4(log(max(b, 1e-12f)), (cntU != 0u) ? (float)arg0 : 0.0f, total, area);
+        if (RunModePartial() != 0u && (any(starStatOut[uint2(cx, cy)] != statV) || any(starBgOut[uint2(cx, cy)] != bgV)))
+            InterlockedOr(changeFlags[2], 1u);
+        starStatOut[uint2(cx, cy)] = statV;
+        starBgOut[uint2(cx, cy)] = bgV;
+        if (pending) {
+            changeFlags[4u + cy * cols + cx] = (starRunSeq << 3) | 1u;   // (the run's first stamp of the zone)
+            InterlockedOr(changeFlags[2], 4u);
+        } else {                                                  // the statistic pass's finish of round 0
+            if (RunModePartial() != 0u && driveOut[uint2(cx, cy)] != drive) InterlockedOr(changeFlags[0], 1u);
+            driveOut[uint2(cx, cy)] = drive;
+            if (coreOn) {
+                const float M = gCSum[0] / (float)n;
+                const float4 cs = float4(gCMax[0], M, gCLn[0] / (float)n, 0.0f);
+                if (RunModePartial() != 0u && any(coreStatOut[uint2(cx, cy)].xyz != cs.xyz)) InterlockedOr(changeFlags[0], 2u);
+                coreStatOut[uint2(cx, cy)] = cs;
+            }
+            if (boostSums) {
+                float litF = (float)gLit[0] / (float)n;
+                float dimF = (float)gDim[0] / (float)n;
+                bool second = (boostRule == 1u) ? (gPow[0] / (float)n >= boostMeanThresh) : (dimF > boostDimFrac);
+                bool active = litF > boostLitFrac || second;
+                uint newA = active ? 1u : 0u, oldA = (activeOut[uint2(cx, cy)] > 0.5f) ? 1u : 0u;
+                if (newA != oldA) {
+                    InterlockedAdd(boostCount[0], newA - oldA);
+                    if (RunModePartial() != 0u) InterlockedOr(changeFlags[0], 1u);
+                }
+                activeOut[uint2(cx, cy)] = active ? 1.0f : 0.0f;
+            }
+        }
+    }
+#endif
+}
+)";
+
+// Pass S3 of the fused star graph (the rules above g_faldStarFuseSource): per zone the gate's threshold and act flag, the
+// word "some zone acts", and the list round 0's balanced sweep runs over — its indirect arguments count up here (zero
+// groups before: S2 resets them on a full run, the decide pass after S0F on a partial one). starGate, FaldStarGateWords
+// uints: [z] = the threshold's bits, [zones] = the word, [zones + 1 + z] = act (the previous run's value is read here).
+// View 9 draws the plan itself, so there any moved plan repaints.
+inline const char* g_faldStarListSource = R"(
+RWBuffer<uint> starGateOut : register(u0);
+RWBuffer<uint> starListOut : register(u1);              // the zones (row * cols + col), bound over t38 for the sweep
+RWStructuredBuffer<uint> changeFlags : register(u5);    // the stamps [4 + z] read; [2] |= 2u = the plan moved where it matters
+RWByteAddressBuffer lateArgs : register(u6);
+static const float STAR_GATE_EPS = 1.0f / 1024.0f;      // the rules' d (ln target, and near against nbHi)
+
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= cols || id.y >= rows) return;
+    const uint Z = cols * rows, z = id.y * cols + id.x;
+    const bool part = RunModePartial() == 1u;
+    float L = 3.0e38f, W = 0.0f, Q = 3.0e38f;
+    uint moved = 0u, own = 0u;
+    for (int dy = -1; dy <= 1; dy++) {
+        int y = (int)id.y + dy; if (y < 0 || y >= (int)rows) continue;
+        for (int dx = -1; dx <= 1; dx++) {
+            int x = (int)id.x + dx; if (x < 0 || x >= (int)cols) continue;
+            float4 p = starPlanTex.Load(int3(x, y, 0));
+            L = min(L, p.y); W = max(W, p.x);
+            Q = min(Q, starPlan2Tex.Load(int3(x, y, 0)).y);
+            [branch] if (part) {
+                uint s = changeFlags[4u + (uint)y * cols + (uint)x];
+                if (FALD_STAR_STAMPED(s)) { moved |= s & 6u; if (dx == 0 && dy == 0) own = s & 1u; }
+            }
+        }
+    }
+    const bool hasGate = starPlan2Tex.Load(int3(id.xy, 0)).z > 0.0f;   // any gate at all: Balance acts from G > 0 on
+    const bool can = hasGate && W > 0.0f && !(Q >= starNbHi + STAR_GATE_EPS);
+    const uint act = (can && starPlanTex.Load(int3(id.xy, 0)).w >= L - STAR_GATE_EPS) ? 1u : 0u;
+    const uint prev = starGateOut[Z + 1u + z];
+    starGateOut[z] = can ? asuint(exp(L - STAR_GATE_EPS)) : 0x7F7FFFFFu;
+    starGateOut[Z + 1u + z] = act;
+    if (act != 0u) InterlockedOr(starGateOut[Z], 1u);
+
+    bool list = act != 0u;                               // a full run, or the frame changed everywhere: S0F wrote every zone
+    [branch] if (part) {
+        const bool changed = moved != 0u && (act | prev) != 0u;
+        if (changed || (moved != 0u && debugMode == 9u)) InterlockedOr(changeFlags[2], 2u);
+        if (changeFlags[3] == 0u) list = hasGate && (own != 0u || changed);
+    }
+    if (list) {
+        uint slot, dummy;
+        lateArgs.InterlockedAdd(ARGS_STAT0_STAR, 1u, slot);
+        lateArgs.InterlockedAdd(ARGS_STAT0_STAR_COMBINE, 1u, dummy);
+        starListOut[slot] = z;
+    }
+}
+)";
+
 // Starfield pass S1: the tapered protection field, the flank test and the zone weight of the target average.
 //   near = max over zones at chebyshev distance d <= starReach + 1 of solid * k(d), k(d) = clamp((starReach + 1 - d) / 2,
 //          0, 1) (reach 2: d <= 1 -> 1, d = 2 -> 0.5, d = 3 -> 0; reach 0: the zone itself at 0.5); zero outside the lattice
 //   w    = sparse * strength * (1 - smoothstep(nbLo, nbHi, near))
 //   flank: the zone's brightest pixel lies within FLANK_PX of the edge / corner shared with a neighbour of LARGER peak
-//          whose own brightest pixel lies within FLANK_NEAR_PX behind that edge (and, along a shared edge, within
-//          FLANK_NEAR_PX of this one): the spill of that star, no independent dim star. The same geometry with an EQUAL
+//          whose own brightest pixel lies within starSpan px behind that edge (and, along a shared edge, within
+//          starSpan px of this one): the spill of that star, no independent dim star. The same geometry with an EQUAL
 //          peak = a flat-topped feature straddling the border: a partner, the zones share one vote.
 //   wt   = flank ? 0 : w / (1 + partners)   — the weight in S2's target sums (w itself still drives the zone's pixels)
-// u0 = (wt, wt * ln peak, flank, spk) for the sums of S2; u1 = the second field texture the pixels read:
-// (ln background [copied from S0's t19], near, spk, w).
+// u0 = (wt, wt * ln peak, flank, G) for the sums of S2; u1 = the second field texture the pixels read:
+// (ln background [copied from S0's t19], near, G, w).
 inline const char* g_faldStarWeightSource = R"(
 RWTexture2D<float4> starWOut : register(u0);
 RWTexture2D<float4> starPlan2Out : register(u1);
@@ -938,12 +1405,12 @@ void main(uint3 id : SV_DispatchThreadID) {
             uint k1 = (uint)(starBgTex.Load(int3(x, y, 0)).y + 0.5f);
             int zw1 = (int)(ZoneEdgeX((uint)x + 1u) - ZoneEdgeX((uint)x)), zh1 = (int)(ZoneEdgeY((uint)y + 1u) - ZoneEdgeY((uint)y));
             int nx = (int)(k1 % (uint)zw1), ny = (int)(k1 / (uint)zw1);   // the neighbour's index in ITS own size
-            bool okx = (fx == 1) ? (lx >= zw0 - FALD_STAR_FLANK_PX && nx < FALD_STAR_FLANK_NEAR_PX)
-                     : (fx == -1) ? (lx < FALD_STAR_FLANK_PX && nx >= zw1 - FALD_STAR_FLANK_NEAR_PX)
-                     : (abs(lx - nx) <= FALD_STAR_FLANK_NEAR_PX);
-            bool oky = (fy == 1) ? (ly >= zh0 - FALD_STAR_FLANK_PX && ny < FALD_STAR_FLANK_NEAR_PX)
-                     : (fy == -1) ? (ly < FALD_STAR_FLANK_PX && ny >= zh1 - FALD_STAR_FLANK_NEAR_PX)
-                     : (abs(ly - ny) <= FALD_STAR_FLANK_NEAR_PX);
+            bool okx = (fx == 1) ? (lx >= zw0 - FALD_STAR_FLANK_PX && nx < (int)starSpan)
+                     : (fx == -1) ? (lx < FALD_STAR_FLANK_PX && nx >= zw1 - (int)starSpan)
+                     : (abs(lx - nx) <= (int)starSpan);
+            bool oky = (fy == 1) ? (ly >= zh0 - FALD_STAR_FLANK_PX && ny < (int)starSpan)
+                     : (fy == -1) ? (ly < FALD_STAR_FLANK_PX && ny >= zh1 - (int)starSpan)
+                     : (abs(ly - ny) <= (int)starSpan);
             if (okx && oky) { if (np_ > st.r) flank = true; else partners += 1.0f; }
         }
     }
@@ -952,8 +1419,12 @@ void main(uint3 id : SV_DispatchThreadID) {
     // The partial path: what Balance reads of this pass compared with the previous run's; moved = the flag (every later
     // decide counts it) and round 0's sweep over the whole lattice. Real branches (HLSL's && evaluates both operands): the
     // loads are for the partial path alone, and not even there once the sweep is ordered in full anyway.
+    // Fused: the zone's stamp instead (S3 decides what a moved field orders); w is not compared, Balance never reads it.
     [branch] if (RunModePartial() == 1u) {
-        [branch] if (lateArgs.Load(ARGS_STAT0_FULL) == 0u) {
+        [branch] if (starFuse != 0u) {
+            if (any(starPlan2Out[id.xy].xyz != float3(starBgTex.Load(int3(id.xy, 0)).x, near, st.g)))
+                FALD_STAR_STAMP(changeFlags, id.y * cols + id.x, 2u)
+        } else [branch] if (lateArgs.Load(ARGS_STAT0_FULL) == 0u) {
             if (any(starPlan2Out[id.xy] != float4(starBgTex.Load(int3(id.xy, 0)).x, near, st.g, w))) {
                 InterlockedOr(changeFlags[2], 2u);
                 FALD_ORDER_SWEEP_FULL(lateArgs, ARGS_STAT0_FULL, ARGS_STAT0_FULL_COMBINE, ARGS_STAT0_PART, ARGS_STAT0_PART_COMBINE)
@@ -969,13 +1440,15 @@ void main(uint3 id : SV_DispatchThreadID) {
 //             mean / std of ln peak with the weights wt * (E + 1 - d) / (E + 1) over the zones at chebyshev distance
 //             d <= E = starEvenReach (a tapered window: a star entering it does not swing the target); the zone's own
 //             peak where no weight lies within reach
-//   w0_field = a SPECK zone's own w0 = sparse * strength (WITHOUT the protection: that is the near field, applied per
-//             pixel); a zone WITHOUT a speck (empty, star-free (grainy) sky, a non-star shape) carries the mean w0 of
-//             the speck zones in its 3x3 neighbourhood x its own non-protection 1 - smoothstep(nbLo, nbHi, own solid
-//             drive): a window / UI zone carries 0, a dark sky zone the full mean. The carry only serves the border
-//             pixels of the neighbouring speck zones (own-zone gate in Balance)
-//   ln_t    = ln(target) (ln(white) where the target is 0), ln_pk = ln(peak) of a speck zone (ln_t for a zone without a
-//             speck: its sky is no "peak"); plan.z is written 0 (it held the lift, retired 2026-10-26)
+//   w0_field = a STAR zone's (gate G = 1) own w0 = sparse * strength (WITHOUT the protection: that is the near field, applied
+//             per pixel); a zone with G = 0 (empty, star-free (grainy) sky, a non-star shape) carries the mean w0 of
+//             the star zones in its 3x3 neighbourhood (sum sparse / max(sum G, 1)) x its own non-protection 1 -
+//             smoothstep(nbLo, nbHi, own solid drive): a window / UI zone carries 0, a dark sky zone the full mean. The
+//             carry only serves the border pixels of the neighbouring star zones (own-zone gate in Balance). 0 < G < 1:
+//             lerp(carry, own, G)
+//   ln_t    = ln(target) (ln(white) where the target is 0), ln_pk = lerp(ln_t, ln(peak), G) (a zone with G = 0: its sky is
+//             no "peak"); plan.z is written 0 (it held the lift, retired 2026-10-26). G >= 1 takes the own values
+//             themselves: a lerp at 1 is not bit-exact
 // (2026-10-22, work guide core-speed) The window of starWTex a 16 x 16 group of zones reads — the tile + an apron of E
 // each side, E <= FALD_STAR_EVEN_REACH_MAX 12: 40 x 40 texels — is staged in groupshared memory by the whole group (a few
 // loads per thread) instead of ~300 serial texture loads per thread: the pass was a latency floor of ~38 us at every
@@ -983,6 +1456,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 // barrier comes before any thread returns.
 inline const char* g_faldStarPlanSource = R"(
 RWTexture2D<float4> starPlanOut : register(u0);
+RWBuffer<uint> starGateOut : register(u1);              // the fused graph on a full run: the word "some zone acts", reset
 RWStructuredBuffer<uint> changeFlags : register(u5);    // the partial path: [2] |= 2u = the plan the pixels read moved
 RWByteAddressBuffer lateArgs : register(u6);            // ... and round 0's sweep is re-ordered over the whole lattice
 groupshared float4 gW[40 * 40];   // starWTex over the tile + apron (row-major, 40 wide); outside the lattice unread
@@ -1002,7 +1476,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 tid : SV
     float4 st = starStatTex.Load(int3(id.xy, 0));
     float peak = st.r;
     float4 sw = gW[((int)tid.y + E) * 40 + (int)tid.x + E];                  // = starWTex.Load(id.xy)
-    bool spk = sw.a > 0.5f;
+    float gate = sw.a;                                                        // G: 1 = a star zone, 0 = none
     float lp = log(max(peak, 1e-12f));
     float wsum = 0.0f, wl = 0.0f;
     for (int dy = -E; dy <= E; dy++) {
@@ -1047,18 +1521,29 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 tid : SV
             s3 += starStatTex.Load(int3(x, y, 0)).b; n3 += gW[((int)tid.y + E + ey) * 40 + (int)tid.x + E + ex].a;
         }
     }
-    float carry = s3 * starStrength / max(n3, 1.0f) * (1.0f - StarSmooth(starNbLo, starNbHi, st.a));   // sparse > 0 only in speck zones
-    float wField = spk ? st.b * starStrength : carry;
+    float carry = s3 * starStrength / max(n3, 1.0f) * (1.0f - StarSmooth(starNbLo, starNbHi, st.a));   // sparse > 0 only where G > 0
+    float ownW = st.b * starStrength;
+    float wField = (gate >= 1.0f) ? ownW : lerp(carry, ownW, gate);
     float lnT = log(max((target > 0.0f) ? target : white, 1e-12f));
+    float lnPk = (gate >= 1.0f) ? lp : lerp(lnT, lp, gate);
     [branch] if (RunModePartial() == 1u) {                                   // (as S1: the plan moved -> round 0's sweep in full)
-        [branch] if (lateArgs.Load(ARGS_STAT0_FULL) == 0u) {
-            if (any(starPlanOut[id.xy] != float4(wField, lnT, 0.0f, spk ? lp : lnT))) {
+        [branch] if (starFuse != 0u) {                                       // ... fused: the zone's stamp
+            if (any(starPlanOut[id.xy] != float4(wField, lnT, 0.0f, lnPk)))
+                FALD_STAR_STAMP(changeFlags, id.y * cols + id.x, 4u)
+        } else [branch] if (lateArgs.Load(ARGS_STAT0_FULL) == 0u) {
+            if (any(starPlanOut[id.xy] != float4(wField, lnT, 0.0f, lnPk))) {
                 InterlockedOr(changeFlags[2], 2u);
                 FALD_ORDER_SWEEP_FULL(lateArgs, ARGS_STAT0_FULL, ARGS_STAT0_FULL_COMBINE, ARGS_STAT0_PART, ARGS_STAT0_PART_COMBINE)
             }
         }
     }
-    starPlanOut[id.xy] = float4(wField, lnT, 0.0f, spk ? lp : lnT);
+    starPlanOut[id.xy] = float4(wField, lnT, 0.0f, lnPk);
+    // The fused graph on a full run, which has no decide pass before S3: an empty star list, no zone acting yet
+    [branch] if (starFuse != 0u && RunModePartial() == 0u && id.x == 0u && id.y == 0u) {
+        lateArgs.Store3(ARGS_STAT0_STAR, uint3(0u, 1u, ZoneSlices()));
+        lateArgs.Store3(ARGS_STAT0_STAR_COMBINE, uint3(0u, 1u, 1u));
+        starGateOut[cols * rows] = 0u;
+    }
 }
 )";
 
@@ -1352,6 +1837,12 @@ static const unsigned int FALD_ZONE_SLICE_PX = 4096u;     // = the HLSL's FALD_Z
 static const unsigned int FALD_ZONE_PART_BYTES = 32u;     // = the HLSL's ZonePart (float4 + uint4)
 static const unsigned int FALD_ZONE_SLICES_MAX = 65535u;  // D3D11_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION
 inline const char* g_faldZoneCombineDefine = "#define FALD_ZONE_COMBINE 1\n";
+// The fused star graph's buffers (the rules above g_faldStarFuseSource). starPart: two ZonePart per slice, lattices of more
+// than one slice only. starGate: thresholds, the "some zone acts" word, act flags. Above FALD_STAR_FUSE_ZONES_MAX zones the
+// star list would not fit an indirect dispatch's X (D3D11: 65535): the hosts run unfused.
+static const unsigned int FALD_STAR_FUSE_ZONES_MAX = 65535u;
+inline unsigned int FaldStarPartRecords(unsigned int zones, unsigned int slices) { return zones * slices * 2u; }
+inline unsigned int FaldStarGateWords(unsigned int zones) { return 2u * zones + 1u; }
 inline unsigned int FaldZoneSlices(unsigned int cellW, unsigned int cellH) {
     return (cellW * cellH + FALD_ZONE_SLICE_PX - 1u) / FALD_ZONE_SLICE_PX;
 }
@@ -1503,8 +1994,11 @@ void main(uint3 id : SV_DispatchThreadID) {
 // roundIdx 3 = BEFORE any sweep, when the caller's pass may have changed the whole frame (changeFlags[3], the dynamic
 // tone map's peak: shared/fald_change.h): it orders S0 and round 0's sweep over the whole lattice INSTEAD of the
 // touched zones' (the whole-lattice sweep rewrites those too), and every later decide takes that flag as "moved".
+// With the fused star graph round 0 has neither sweep (S0F did it): the decide after S0F empties the star list and orders S3
+// when a star statistic moved, a zone is pending or the frame changed; S3 fills the list.
 // Argument slots (bytes; 3 uints each, the pixel pass 4): shared/fald_change.h FALD_ARGS_*.
 inline const char* g_faldDecideSource = R"(
+RWBuffer<uint> starGateOut : register(u2);               // the fused star graph: the gate's word "some zone acts" (roundIdx 2)
 RWStructuredBuffer<uint> boostCount : register(u3);
 RWTexture2D<float> boostOut : register(u4);              // this round's 2 x 1 (boost, count)
 RWStructuredBuffer<uint> changeFlags : register(u5);
@@ -1547,11 +2041,18 @@ void main() {
             bool star = ((flagS & 1u) | flagF) != 0u;
             args.Store3(ARGS_STAR_S1, star ? lattice : none);
             args.Store3(ARGS_STAR_S2, star ? lattice : none);
+            // S3 rewrites the whole gate when it runs, the word included; when it does not, the standing gate holds
+            bool gate = starFuse != 0u && ((flagS & 5u) | flagF) != 0u;
+            args.Store3(ARGS_STAR_S3, gate ? lattice : none);
+            [branch] if (gate) starGateOut[cols * rows] = 0u;
+            lateArgs.Store3(ARGS_STAT0_STAR, uint3(0u, 1u, ZoneSlices()));   // the star list: empty until S3 fills it
+            lateArgs.Store3(ARGS_STAT0_STAR_COMBINE, uint3(0u, 1u, 1u));
         }
-        lateArgs.Store3(ARGS_STAT0_FULL, all ? zonesFull : none);
-        lateArgs.Store3(ARGS_STAT0_FULL_COMBINE, all ? zonesFullC : none);
-        lateArgs.Store3(ARGS_STAT0_PART, all ? none : zonesPart);
-        lateArgs.Store3(ARGS_STAT0_PART_COMBINE, all ? none : zonesPartC);
+        const bool fused = starFuse != 0u;                               // S0F holds round 0's sweep: neither of the two
+        lateArgs.Store3(ARGS_STAT0_FULL, (all && !fused) ? zonesFull : none);
+        lateArgs.Store3(ARGS_STAT0_FULL_COMBINE, (all && !fused) ? zonesFullC : none);
+        lateArgs.Store3(ARGS_STAT0_PART, (all || fused) ? none : zonesPart);
+        lateArgs.Store3(ARGS_STAT0_PART_COMBINE, (all || fused) ? none : zonesPartC);
         return;
     }
     flagS &= 2u;                                                         // from here on: the starfield's PLAN moved
@@ -1671,8 +2172,9 @@ inline bool FaldGainBlurFused(float gainSmoothCells, unsigned int sub) {
 //     8 = the black-frame boost's zone map of the corrected frame (round 1): white = the zone counts as non-black,
 //     black = it does not; passthrough when the panel file has no boost LUT.
 //     9 = starfield balancing at a glance, per ZONE (single pixels are invisible): grey level = the zone's weight
-//     w0_field x its protection (a zone WITHOUT a speck shows the weight it carries for its neighbours' border
-//     pixels — its own pixels are never acted on), tinted blue by how far the zone's peak is pulled down (ln ratio,
+//     w0_field x its protection (a zone with gate G = 0 shows the weight it carries for its neighbours' border
+//     pixels — its own pixels are never acted on; 0 < G < 1 a mix of both),
+//     tinted blue by how far the zone's peak is pulled down (ln ratio,
 //     2 stops = full tint); passthrough when the option is off. View 4 stays a pure
 //     passthrough of the SOURCE frame.
 //     (10 was the glow fill's view; the fill was removed 2026-10-07.)
@@ -1703,7 +2205,20 @@ float4 main(PS_INPUT i) : SV_Target {
     float4 src = frameTex.Load(int3(px, 0));
     if (!InLattice(px) || debugMode == 4) return src;
     float3 img = PanelNits(src.rgb);
-    if (starOn != 0u) img = Balance(img, px);           // the frame the layer works on (S1); the fields below come from it
+    // The fused star graph's gate: Balance is called only where it can act (the rules above g_faldStarFuseSource). On a HELD
+    // run (starFuse 2) the pixels are newer than the plan: the word "some zone acts" speaks of the old frame's peaks, so only
+    // the zone's threshold — a function of the plan alone — decides.
+    bool mayPull = true;
+    [branch] if (starFuse != 0u) {
+        mayPull = false;
+        [branch] if (starFuse == 2u || starGateTex[cols * rows] != 0u) {
+            uint2 zg = ZoneOfPixel(px);
+            mayPull = max(img.r, max(img.g, img.b)) > asfloat(starGateTex[zg.y * cols + zg.x]);
+        }
+    }
+    [branch] if (mayPull) {
+        if (starOn != 0u) img = Balance(img, px);       // the frame the layer works on (S1); the fields below come from it
+    }
     float bT, bE; SampleFields(float2(px), bT, bE);
     float2 gain = gainTex.SampleLevel(linearClamp, FineUV(float2(px)), 0);   // .x gain, .y the ceiling's B_est (C15)
     if (debugMode == 1) {

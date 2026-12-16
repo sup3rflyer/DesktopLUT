@@ -33,6 +33,13 @@ static ID3D11ComputeShader* g_faldStarPlanCS = nullptr;   // S2: target + the pl
 // a compile failure costs only the lattices that need them (Build / EnsureStar refuse those).
 static ID3D11ComputeShader* g_faldStatCombineCS = nullptr;
 static ID3D11ComputeShader* g_faldStarStatCombineCS = nullptr;
+// The fused star graph (the rules above g_faldStarFuseSource in fald_shader.h), all optional: S0F (lattices of one slice per
+// zone: the first; of more: the slice + combine variants) and S3. A missing one = the starfield runs unfused
+// (StarFuseShadersReady; FaldResources::starFuse 0).
+static ID3D11ComputeShader* g_faldStarFuseCS = nullptr;
+static ID3D11ComputeShader* g_faldStarFuseSliceCS = nullptr;
+static ID3D11ComputeShader* g_faldStarFuseCombineCS = nullptr;
+static ID3D11ComputeShader* g_faldStarListCS = nullptr;
 static ID3D11PixelShader* g_faldPS = nullptr;
 static ID3D11SamplerState* g_faldSampler = nullptr;
 // DesktopLUT's own windows while a view is on (shared/fald_exempt.h): the pixel pass again, scissored, the view off.
@@ -48,7 +55,7 @@ static const char* const kFaldCorePassNames[FALD_PASS_COUNT] = {
     "star_s0", "star_s1", "star_s2", "clock",
     "stat0", "conv0", "gain0", "blur_h0", "blur_v0", "copy0",
     "stat1", "conv1", "gain1", "blur_h1", "blur_v1", "copy1",
-    "commit", "pixel", "decide_s", "decide0", "decide1" };
+    "commit", "pixel", "decide_s", "decide0", "decide1", "star_s3" };
 const char* FaldCorePassName(unsigned int pass) { return pass < FALD_PASS_COUNT ? kFaldCorePassNames[pass] : "?"; }
 struct FaldPassScope {
     unsigned int p;
@@ -63,7 +70,7 @@ static const unsigned int FALD_FILE_POLL_FRAMES = 120;   // ~2 s at 60 Hz betwee
 // Starfield balancing settings: every field into its documented range (DLC StarfieldParams; the mock's validation
 // uses the same limits). NaN -> the default. The smoothstep pairs stay ordered (hi >= lo).
 void FaldStarfieldClamp(FaldStarfieldSettings& s) {
-    // The one clamp both paths run (the hook applies it to the tuning tail: shared/fald_panel.h).
+    // The one clamp both paths run (the hook applies it to the tuning tail: shared/fald_starfield.h).
     FaldSanitizeStarfieldFields(s.even, s.targetGain, s.targetSigma, s.keepNits, s.capNits, s.strength,
                                 s.areaLo, s.areaHi, s.peakHi, s.nbLo, s.nbHi, s.reach, s.evenReach);
 }
@@ -136,6 +143,8 @@ FaldShaderSources FaldDefaultShaderSources() {
     s.starStat = g_faldStarStatSource; s.starWeight = g_faldStarWeightSource;
     s.starPlan = g_faldStarPlanSource; s.zoneCombineDefine = g_faldZoneCombineDefine; s.pixel = g_faldPixelSource;
     s.decide = g_faldDecideSource;
+    s.starFuse = g_faldStarFuseSource; s.starFuseSliceDefine = g_faldStarFuseSliceDefine;
+    s.starFuseCombineDefine = g_faldStarFuseCombineDefine; s.starList = g_faldStarListSource;
     return s;
 }
 
@@ -152,6 +161,8 @@ static bool InitFaldShadersFromBytecode() {
         { FALD_SH_PANEL_CLOCK_WATCH, &g_faldPanelClockWatchCS, false },
         { FALD_SH_STAR_STAT, &g_faldStarStatCS, true }, { FALD_SH_STAR_STAT_COMBINE, &g_faldStarStatCombineCS, false },
         { FALD_SH_STAR_WEIGHT, &g_faldStarWeightCS, true }, { FALD_SH_STAR_PLAN, &g_faldStarPlanCS, true },
+        { FALD_SH_STAR_FUSE, &g_faldStarFuseCS, false }, { FALD_SH_STAR_FUSE_SLICE, &g_faldStarFuseSliceCS, false },   // the fused
+        { FALD_SH_STAR_FUSE_COMBINE, &g_faldStarFuseCombineCS, false }, { FALD_SH_STAR_LIST, &g_faldStarListCS, false },   // star graph
     };
     for (const auto& e : list) {
         const FaldShaderBlobRef b = FaldShaderBytecode(e.id);
@@ -264,6 +275,19 @@ bool InitFaldShadersFrom(const FaldShaderSources& src) {
             if (FAILED(hr)) { std::cerr << "[FALD] CreateComputeShader(" << z.name << ") failed" << std::endl; *z.cs = nullptr; }
         }
     }
+    if (src.starFuse && src.starList) {                       // the fused star graph, optional: without it the starfield runs unfused
+        struct { const char* define; const char* src; const char* name; ID3D11ComputeShader** cs; } fuse[4] = {
+            { "", src.starFuse, "FaldStarFuseCS", &g_faldStarFuseCS },
+            { src.starFuseSliceDefine, src.starFuse, "FaldStarFuseSliceCS", &g_faldStarFuseSliceCS },
+            { src.starFuseCombineDefine, src.starFuse, "FaldStarFuseCombineCS", &g_faldStarFuseCombineCS },
+            { "", src.starList, "FaldStarListCS", &g_faldStarListCS } };
+        for (auto& f : fuse) {
+            if (!f.define || !CompileOne(std::string(f.define) + common + f.src, f.name, "cs_5_0", &b)) continue;   // logged
+            hr = g_device->CreateComputeShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, f.cs);
+            b->Release(); b = nullptr;
+            if (FAILED(hr)) { std::cerr << "[FALD] CreateComputeShader(" << f.name << ") failed" << std::endl; *f.cs = nullptr; }
+        }
+    }
     if (!CompileOne(common + src.pixel, "FaldPS", "ps_5_0", &b)) return false;
     hr = g_device->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_faldPS);
     b->Release(); b = nullptr;
@@ -284,6 +308,10 @@ void ReleaseFaldShaders() {
     if (g_faldExemptRS) { g_faldExemptRS->Release(); g_faldExemptRS = nullptr; }
     if (g_faldSampler) { g_faldSampler->Release(); g_faldSampler = nullptr; }
     if (g_faldPS) { g_faldPS->Release(); g_faldPS = nullptr; }
+    if (g_faldStarListCS) { g_faldStarListCS->Release(); g_faldStarListCS = nullptr; }
+    if (g_faldStarFuseCombineCS) { g_faldStarFuseCombineCS->Release(); g_faldStarFuseCombineCS = nullptr; }
+    if (g_faldStarFuseSliceCS) { g_faldStarFuseSliceCS->Release(); g_faldStarFuseSliceCS = nullptr; }
+    if (g_faldStarFuseCS) { g_faldStarFuseCS->Release(); g_faldStarFuseCS = nullptr; }
     if (g_faldStarStatCombineCS) { g_faldStarStatCombineCS->Release(); g_faldStarStatCombineCS = nullptr; }
     if (g_faldStatCombineCS) { g_faldStatCombineCS->Release(); g_faldStatCombineCS = nullptr; }
     if (g_faldStarPlanCS) { g_faldStarPlanCS->Release(); g_faldStarPlanCS = nullptr; }
@@ -305,12 +333,31 @@ bool FaldShadersReady() {
            g_faldPS && g_faldSampler;
 }
 
+// The fused star graph's passes exist for a lattice of this many slices per zone (S0F has no 8-UAV one-pass form for more
+// than one).
+static bool StarFuseShadersReady(unsigned int zoneSlices) {
+    return g_faldStarListCS && (zoneSlices <= 1u ? (g_faldStarFuseCS != nullptr)
+                                                 : (g_faldStarFuseSliceCS != nullptr && g_faldStarFuseCombineCS != nullptr));
+}
+
 // ---------------------------------------------------------------------------------------------
 // Resources
 // ---------------------------------------------------------------------------------------------
 
+// The fused star graph's buffers (fald.h FaldResources::starGateBuf): they go with the starfield's textures; none of them
+// left = the next run is unfused (FaldRunPasses' fuseReady).
+static void ReleaseStarFuse(FaldResources* r) {
+    FaldSafeRelease(r->starGateSRV); FaldSafeRelease(r->starGateUAV); FaldSafeRelease(r->starGateBuf);
+    FaldSafeRelease(r->starListSRV); FaldSafeRelease(r->starListUAV); FaldSafeRelease(r->starListBuf);
+    FaldSafeRelease(r->starPartSRV); FaldSafeRelease(r->starPartUAV); FaldSafeRelease(r->starPartBuf);
+    // (stamps of earlier runs may stay in the change flags: one that happens to carry a new run's number orders extra work,
+    // never less — fald_change.h)
+    r->starRunSeq = 0; r->starFuse = 0;
+}
+
 // Starfield balancing textures: they exist only while the option is on (EnsureStar / FaldRunPasses).
 static void ReleaseStar(FaldResources* r) {
+    ReleaseStarFuse(r);
     FaldSafeRelease(r->starStatSRV); FaldSafeRelease(r->starStatUAV); FaldSafeRelease(r->starStatTex);
     FaldSafeRelease(r->starWSRV); FaldSafeRelease(r->starWUAV); FaldSafeRelease(r->starWTex);
     FaldSafeRelease(r->starPlanSRV); FaldSafeRelease(r->starPlanUAV); FaldSafeRelease(r->starPlanTex);
@@ -380,6 +427,7 @@ static void ReleaseAll(FaldResources* r) {
     FaldCore2Destroy(r->core2); r->core2 = nullptr; r->core2On = false;
     FaldSafeRelease(r->cb);
     r->cbShadowValid = false; r->convVariantFailed = 0; r->tuneScratchFailed = false; r->lastPassKey = 0;
+    r->starFacts = {};                       // (they belong to the panel file the next Build loads)
     r->valid = false;
 }
 
@@ -391,7 +439,27 @@ void FaldReleaseResources(MonitorContext* ctx) {
     ctx->fald = nullptr;
 }
 
-// The five cols x rows RGBA32F textures of the starfield balancing (created on the first frame the option is on).
+// The fused star graph's buffers, made right after the textures. OPTIONAL: a failure leaves none of them and the starfield
+// runs unfused until its textures are made again (the option off and on, a rebuild). Above FALD_STAR_FUSE_ZONES_MAX zones
+// the graph never runs: nothing is made.
+static void MakeStarFuse(FaldResources* r) {
+    const unsigned int zones = r->params.cols * r->params.rows;
+    if (zones > FALD_STAR_FUSE_ZONES_MAX) return;
+    if (FaldMakeTypedUintBuffer(g_device, FaldStarGateWords(zones), &r->starGateBuf, &r->starGateUAV, &r->starGateSRV) &&
+        FaldMakeTypedUintBuffer(g_device, zones, &r->starListBuf, &r->starListUAV, &r->starListSRV) &&
+        (r->zoneSlices <= 1u || FaldMakeZonePartBufferSRV(g_device, FaldStarPartRecords(zones, r->zoneSlices),
+                                                          &r->starPartBuf, &r->starPartUAV, &r->starPartSRV))) {
+        // Clear old zone stamps so a restarted starRunSeq (after toggling starfield off -> on) cannot match stale stamps.
+        const UINT zero[4] = { 0u, 0u, 0u, 0u };
+        if (r->changeFlagsUAV && g_context) g_context->ClearUnorderedAccessViewUint(r->changeFlagsUAV, zero);
+        return;
+    }
+    ReleaseStarFuse(r);
+    std::cerr << "[FALD] the fused starfield's buffers could not be created: the starfield runs its separate sweeps" << std::endl;
+}
+
+// The five cols x rows RGBA32F textures of the starfield balancing (created on the first frame the option is on), and the
+// fused star graph's buffers when they can be had.
 static bool EnsureStar(FaldResources* r) {
     if (r->zoneSlices > 1 && !g_faldStarStatCombineCS) return false;   // zones of several slices: S0 needs its combine
     if (r->starStatTex && r->starWTex && r->starPlanTex && r->starBgTex && r->starPlan2Tex) return true;
@@ -405,6 +473,7 @@ static bool EnsureStar(FaldResources* r) {
         FaldMakeRWTexture(g_device, p.cols, p.rows, &r->starPlanTex, &r->starPlanUAV, &r->starPlanSRV, f) &&
         FaldMakeRWTexture(g_device, p.cols, p.rows, &r->starBgTex, &r->starBgUAV, &r->starBgSRV, f) &&
         FaldMakeRWTexture(g_device, p.cols, p.rows, &r->starPlan2Tex, &r->starPlan2UAV, &r->starPlan2SRV, f)) {
+        MakeStarFuse(r);
         r->starFailLogged = false;
         r->stateComplete = false; r->fieldsStand = false;            // fresh (uninitialised) star textures: the next run is a full one
         return true;
@@ -468,6 +537,7 @@ static bool Build(MonitorContext* ctx, FaldResources* r, const std::wstring& pat
                                                                                 : DWM_HOOK_FALD_REFUSAL_BAD_FILE;
         return false;
     }
+    r->starFacts = FaldStarPanelFactsFrom(r->params);   // the starfield's AUTO: one walk of kTrue per file, not per run
     const FaldPanelParams& p = r->params;
     if (!FaldTransferMatchesMode(p.transfer, ctx->isHDREnabled)) {
         // The fit's code domain is the panel's: a PQ (HDR) file cannot serve an ACM SDR desktop and vice versa.
@@ -549,7 +619,8 @@ static bool Build(MonitorContext* ctx, FaldResources* r, const std::wstring& pat
     }
     // the change-driven path: the touched-zone list, the change flags, the decide pass's indirect arguments
     if (!FaldMakeZoneList(g_device, p.cols * p.rows, &r->zoneListBuf, &r->zoneListSRV)) { r->lastError = "zone list"; return false; }
-    if (!FaldMakeCounterBuffer(g_device, FALD_CHANGE_FLAGS, &r->changeFlagsBuf, &r->changeFlagsUAV)) { r->lastError = "change flags"; return false; }
+    // (the flags, then one stamp per zone: the fused star graph's, fald_change.h)
+    if (!FaldMakeCounterBuffer(g_device, FALD_CHANGE_FLAGS + p.cols * p.rows, &r->changeFlagsBuf, &r->changeFlagsUAV)) { r->lastError = "change flags"; return false; }
     if (!FaldMakeArgsBuffer(g_device, &r->argsLateBuf, &r->argsLateUAV)) { r->lastError = "late indirect arguments buffer failed"; return false; }
     if (!FaldMakeArgsBuffer(g_device, &r->argsBuf, &r->argsUAV)) { r->lastError = "indirect arguments"; return false; }
     D3D11_BUFFER_DESC cbd = {};
@@ -667,12 +738,17 @@ static void FillCB(FaldResources* r, uint32_t roundIdx, uint32_t blurDir = 0, bo
     in.clkW[0] = r->clkW[0]; in.clkW[1] = r->clkW[1];
     for (int k = 0; k < 4; k++) in.clkFactor[k] = r->clkFactor[k];
     in.runMode = r->runMode;
+    in.starFuse = r->starFuse; in.starRunSeq = r->starRunSeq;   // words 85 / 86 (0 in the CB while the starfield is off)
     uint32_t words[FALD_CB_BYTES / 4u];
     FaldFillCBWords(in, words);
     FaldUploadCBIfChanged(g_context, r->cb, words, r->cbShadow, r->cbShadowValid);
 }
 
-static const UINT FALD_SRV_SLOTS = 24;   // t0..t23 (fald_shader.h; t20..t23 free since the flank fade went)
+static const UINT FALD_SRV_SLOTS = 24;   // t0..t23 (fald_shader.h; t20 the fused star graph's gate, t21 / t22 its combine's
+                                         // partials, t23 free). BindCommon and UnbindCompute null all of them, the pixel pass
+                                         // its own after the draw: starGate is never an SRV when a pass binds it as a UAV
+static const UINT FALD_STAR_GATE_SLOT = 20, FALD_STAR_PART_SLOT = 21;   // (t22 = the core's node partials, beside t21)
+static const UINT FALD_ZONE_LIST_SLOT = 38;
 static const UINT FALD_SRV_SLOTS_ALL = 40;   // ... + t24..t35 (free), the conv pass's float4 kernel views t36 / t37, the
                                              // touched-zone list t38, the packed fields t39
 static const UINT FALD_CORE_SRV_SLOTS = 13;  // t40..t52: the always-on core's (shared/fald_core2.h) — the seam's t40 / t41 / t48
@@ -685,7 +761,8 @@ static void BindCommon(FaldResources* r, bool compute) {
                                                        r->starOn ? r->starPlanSRV : nullptr, // t15: the starfield plan (Balance)
                                                        nullptr, nullptr,                     // t16/t17: star passes only (RunStar)
                                                        r->starOn ? r->starPlan2SRV : nullptr, // t18: ln background, near, spk (Balance)
-                                                       nullptr };                            // t19: star pass S1 only (RunStar)
+                                                       nullptr };                            // t19: star pass S1 only (RunStar); t20..t23:
+                                                                                             // null here (RunStat / RunPixel add the gate)
     // The always-on core (shared/fald_core2.h): b3, its zone field (t41) and the cap of the ROUND the consumer reads —
     // CoreGain in the compute passes is the round-1 statistic's, which reads round 0's (t48); the pixel pass reads round
     // 1's. Off = b3 unbound (reads 0: CoreGain = identity).
@@ -728,18 +805,22 @@ static void UnbindCompute() {
 
 // How a statistic sweep is dispatched (the change-driven path, shared/fald_change.h): the full lattice by the host, the
 // touched zones by the host, or either by the decide pass's indirect arguments (slot = the sweep's, combine = its
-// combine's for lattices of more than one slice).
-struct StatDispatch { bool partial; bool indirect; unsigned int slot, combine; };
-static const StatDispatch kStatFull = { false, false, 0, 0 };
-static const StatDispatch kStatPartial = { true, false, 0, 0 };
+// combine's for lattices of more than one slice). starList: the zones are S3's (the fused star graph), not the rects' — on
+// the full path too, where nothing is compared (runMode 3: nothing after it would clear the flags).
+struct StatDispatch { bool partial; bool indirect; unsigned int slot, combine; bool starList; };
+static const StatDispatch kStatFull = { false, false, 0, 0, false };
+static const StatDispatch kStatPartial = { true, false, 0, 0, false };
 
 static void RunStat(FaldResources* r, uint32_t roundIdx, StatDispatch d = kStatFull) {
     const FaldPanelParams& p = r->params;
     if (d.partial && !d.indirect && r->touched.empty()) return;   // no touched zone: nothing to sweep (no zero-group dispatch)
-    r->runMode = (r->runMode & ~0xFFu) | (d.partial ? 1u : (d.indirect ? 2u : 0u));   // 1 = list, 2 = full-lattice compare inside partial run, 0 = full
+    // 1 = list, 2 = full-lattice compare inside partial run, 0 = full, 3 = the star list of a full run (no compare)
+    r->runMode = (r->runMode & ~0xFFu) | (d.partial ? 1u : (d.starList ? 3u : (d.indirect ? 2u : 0u)));
     FillCB(r, roundIdx);
     g_context->CSSetShader(g_faldStatCS, nullptr, 0);
     BindCommon(r, true);
+    if (d.starList) g_context->CSSetShaderResources(FALD_ZONE_LIST_SLOT, 1, &r->starListSRV);       // over the touched-zone list
+    if (r->starFuse != 0u) g_context->CSSetShaderResources(FALD_STAR_GATE_SLOT, 1, &r->starGateSRV);   // Balance only above the zone's threshold
     if (roundIdx == 1) {                                          // round 0's fields and smoothed (gain, ceiling B_est) (C15)
         ID3D11ShaderResourceView* fields[2] = { r->bTrue0SRV, r->bEst0SRV };
         g_context->CSSetShaderResources(5, 2, fields);
@@ -769,6 +850,14 @@ static void RunStat(FaldResources* r, uint32_t roundIdx, StatDispatch d = kStatF
     UnbindCompute();
 }
 
+// The fused star graph's round 0: the sweep of the BALANCED frame over the zones S3 listed (S0F wrote every other zone's
+// values), by the arguments S3 counted up in the late buffer — zero groups when Balance changes nothing. Full and partial
+// runs alike; a partial one compares (runMode 1), a full one does not (3).
+static void RunStatStarList(FaldResources* r, bool partial) {
+    const StatDispatch list = { partial, true, FALD_ARGS_STAT0_STAR, FALD_ARGS_STAT0_STAR_COMBINE, true };
+    RunStat(r, 0, list);
+}
+
 // The decide pass (fald_shader.h g_faldDecideSource): after S0 (which = 2), after round 0's sweep (0) and after round 1's
 // (1). It writes the passes' arguments and, into the LATE buffer, the two statistic sweeps' and the pixel pass's; the
 // passes behind it that compare what they write — S1 / S2, the core's Z2 and each round's last cap pass — re-order
@@ -781,7 +870,9 @@ static void RunDecide(FaldResources* r, uint32_t which, bool partial) {
     FillCB(r, which);
     g_context->CSSetShader(g_faldDecideCS, nullptr, 0);
     BindCommon(r, true);
-    ID3D11UnorderedAccessView* uavs[8] = { nullptr, nullptr, nullptr, r->boostCountUAV, r->boostUAV[which & 1u], r->changeFlagsUAV, r->argsUAV,
+    // u2: the fused star graph's gate, after S0F only (its word "some zone acts" reset before S3; t20 is null: BindCommon)
+    ID3D11UnorderedAccessView* gate = (which == 2 && r->starFuse != 0u) ? r->starGateUAV : nullptr;
+    ID3D11UnorderedAccessView* uavs[8] = { nullptr, nullptr, gate, r->boostCountUAV, r->boostUAV[which & 1u], r->changeFlagsUAV, r->argsUAV,
                                            r->argsLateUAV };   // u6 / u7: the arguments and the late ones (fald_change.h)
     g_context->CSSetUnorderedAccessViews(0, 8, uavs, nullptr);
     { FaldPassScope ps(which == 2 ? FALD_PASS_DECIDE_S : (which ? FALD_PASS_DECIDE1 : FALD_PASS_DECIDE0)); g_context->Dispatch(1, 1, 1); }
@@ -807,7 +898,7 @@ static void RunStarS0(FaldResources* r, bool partial, bool indirectFull = false,
     g_context->CSSetConstantBuffers(0, 1, &r->cb);
     g_context->CSSetSamplers(0, 1, &g_faldSampler);
     g_context->CSSetShaderResources(38, 1, &r->zoneListSRV);
-    // S0: per zone stat = (peak, speck-zone flag, sparse, solid) + bg = (ln b, brightest pixel's index, lit sum, a_eff)
+    // S0: per zone stat = (peak, gate, sparse, solid) + bg = (ln b, brightest pixel's index, lit sum, area)
     ID3D11UnorderedAccessView* out0[6] = { r->starStatUAV, r->starBgUAV, r->zonePartUAV, nullptr, nullptr, r->changeFlagsUAV };   // u2: zones > one slice
     g_context->CSSetShader(g_faldStarStatCS, nullptr, 0);
     g_context->CSSetShaderResources(0, 2, in2);
@@ -819,6 +910,7 @@ static void RunStarS0(FaldResources* r, bool partial, bool indirectFull = false,
         else if (partial) g_context->Dispatch((UINT)r->touched.size(), 1, r->zoneSlices);
         else g_context->Dispatch(p.cols, p.rows, r->zoneSlices);
         if (r->zoneSlices > 1) {
+            // (t0, the frame, and t1 stay bound: the fold finishes the zone, and its cross-run probe reads the frame)
             g_context->CSSetShader(g_faldStarStatCombineCS, nullptr, 0);
             if (indirectFull) g_context->DispatchIndirect(r->argsBuf, FALD_ARGS_STAR_S0_FULL_COMBINE);
             else if (partial && indirectPart) g_context->DispatchIndirect(r->argsBuf, FALD_ARGS_STAR_S0_PART_COMBINE);
@@ -827,6 +919,55 @@ static void RunStarS0(FaldResources* r, bool partial, bool indirectFull = false,
         }
     }
     UnbindCompute();
+}
+
+// The fused star graph's S0F (starFuse 1; the rules above g_faldStarFuseSource in fald_shader.h) in S0's place, dispatched
+// exactly as RunStarS0 (the same arguments' slots): S0's two textures AND round 0's statistic of the unbalanced frame — its
+// drives, zone flags + count, the core's zone statistics and node peaks — in one sweep of the frame. Its eight outputs leave
+// no UAV slot for slice partials, so a lattice of several slices runs the SLICE variant (partials only: starPart, the core's
+// node partials) and then the COMBINE one, which reads those as SRVs. The core's b3 must hold this run's constants
+// (FaldCore2BeginRun before it). Views of what does not exist stay null (no core, no boost LUT): the shader never reaches them.
+static void RunStarFuse(FaldResources* r, bool partial, bool indirectFull = false, bool indirectPart = false) {
+    const FaldPanelParams& p = r->params;
+    if (partial && !indirectFull && r->touched.empty()) return;   // no touched zone: nothing to sweep (no zero-group dispatch)
+    r->runMode = (r->runMode & ~0xFFu) | (partial ? 1u : (indirectFull ? 2u : 0u));
+    FillCB(r, 0);
+    const bool sliced = r->zoneSlices > 1u;
+    ID3D11UnorderedAccessView* coreStat = nullptr; ID3D11UnorderedAccessView* nodePeak = nullptr; ID3D11UnorderedAccessView* nodePart = nullptr;
+    if (r->core2On) FaldCore2StatViews(r->core2, &coreStat, &nodePeak, &nodePart);
+    ID3D11Buffer* coreCB = r->core2On ? FaldCore2CB(r->core2) : nullptr;
+    ID3D11ShaderResourceView* in2[2] = { r->interSRV, r->curveSRV };
+    ID3D11UnorderedAccessView* none[8] = {};
+    ID3D11UnorderedAccessView* parts[8] = { nullptr, nullptr, r->starPartUAV, nullptr, nullptr, nullptr, nullptr, nodePart };   // the SLICE variant
+    ID3D11UnorderedAccessView* finish[8] = { r->starStatUAV, r->starBgUAV, r->drive0UAV, r->boostCountUAV, coreStat, r->changeFlagsUAV,
+                                             nodePeak, r->activeUAV[0] };
+    g_context->CSSetConstantBuffers(0, 1, &r->cb);
+    g_context->CSSetConstantBuffers(3, 1, &coreCB);
+    g_context->CSSetSamplers(0, 1, &g_faldSampler);
+    g_context->CSSetShaderResources(FALD_ZONE_LIST_SLOT, 1, &r->zoneListSRV);
+    g_context->CSSetShader(sliced ? g_faldStarFuseSliceCS : g_faldStarFuseCS, nullptr, 0);
+    g_context->CSSetShaderResources(0, 2, in2);
+    g_context->CSSetUnorderedAccessViews(0, 8, sliced ? parts : finish, nullptr);
+    {
+        FaldPassScope ps(FALD_PASS_STAR_S0);
+        if (indirectFull) g_context->DispatchIndirect(r->argsBuf, FALD_ARGS_STAR_S0_FULL);
+        else if (partial && indirectPart) g_context->DispatchIndirect(r->argsBuf, FALD_ARGS_STAR_S0_PART);
+        else if (partial) g_context->Dispatch((UINT)r->touched.size(), 1, r->zoneSlices);
+        else g_context->Dispatch(p.cols, p.rows, r->zoneSlices);
+        if (r->zoneSlices > 1) {
+            g_context->CSSetUnorderedAccessViews(0, 8, none, nullptr);     // the partials stop being outputs ...
+            ID3D11ShaderResourceView* partSRV[2] = { r->starPartSRV, r->core2On ? FaldCore2NodePartSRV(r->core2) : nullptr };
+            g_context->CSSetShaderResources(FALD_STAR_PART_SLOT, 2, partSRV);   // ... before they are inputs (t21 / t22);
+                                                                   // t0, the frame, stays bound: the finish's cross-run probe reads it
+            g_context->CSSetUnorderedAccessViews(0, 8, finish, nullptr);
+            g_context->CSSetShader(g_faldStarFuseCombineCS, nullptr, 0);
+            if (indirectFull) g_context->DispatchIndirect(r->argsBuf, FALD_ARGS_STAR_S0_FULL_COMBINE);
+            else if (partial && indirectPart) g_context->DispatchIndirect(r->argsBuf, FALD_ARGS_STAR_S0_PART_COMBINE);
+            else if (partial) g_context->Dispatch((UINT)r->touched.size(), 1, 1);
+            else g_context->Dispatch(p.cols, p.rows, 1);
+        }
+    }
+    UnbindCompute();                                                       // (t21 / t22 with it: the next sweeps write both again)
 }
 
 // S1 + S2, the plan passes: by the host, or by the decide pass's arguments (the partial path: only when S0 moved).
@@ -854,11 +995,35 @@ static void RunStarPlan(FaldResources* r, bool indirect) {
     g_context->CSSetShader(g_faldStarPlanCS, nullptr, 0);
     g_context->CSSetConstantBuffers(0, 1, &r->cb);
     g_context->CSSetShaderResources(16, 2, in3);
-    ID3D11UnorderedAccessView* out2[7] = { r->starPlanUAV, nullptr, nullptr, nullptr, nullptr, r->changeFlagsUAV, r->argsLateUAV };
+    // u1, the fused star graph: on a full run this pass empties the star list's arguments (u6) and the gate's word for S3
+    ID3D11UnorderedAccessView* out2[7] = { r->starPlanUAV, r->starFuse != 0u ? r->starGateUAV : nullptr, nullptr, nullptr, nullptr,
+                                           r->changeFlagsUAV, r->argsLateUAV };
     g_context->CSSetUnorderedAccessViews(0, 7, out2, nullptr);
     {
         FaldPassScope ps(FALD_PASS_STAR_S2);
         if (indirect) g_context->DispatchIndirect(r->argsBuf, FALD_ARGS_STAR_S2);
+        else g_context->Dispatch((p.cols + 15) / 16, (p.rows + 15) / 16, 1);
+    }
+    UnbindCompute();
+}
+
+// S3 of the fused star graph (fald_shader.h g_faldStarListSource), after S2: per zone the gate (t20 of both statistic rounds
+// and the pixel pass) and the list of the zones round 0 sweeps balanced (RunStatStarList), whose arguments it counts up in
+// the LATE buffer. By the host on a full run; partial = by the decide pass's arguments, from the first buffer (nothing moved
+// and no zone pending = it does not run: the standing gate holds and the list stays empty).
+static void RunStarList(FaldResources* r, bool partial) {
+    const FaldPanelParams& p = r->params;
+    r->runMode = (r->runMode & ~0xFFu) | (partial ? 1u : 0u);
+    FillCB(r, 0);
+    g_context->CSSetConstantBuffers(0, 1, &r->cb);
+    g_context->CSSetShader(g_faldStarListCS, nullptr, 0);
+    g_context->CSSetShaderResources(15, 1, &r->starPlanSRV);
+    g_context->CSSetShaderResources(18, 1, &r->starPlan2SRV);
+    ID3D11UnorderedAccessView* out3[7] = { r->starGateUAV, r->starListUAV, nullptr, nullptr, nullptr, r->changeFlagsUAV, r->argsLateUAV };
+    g_context->CSSetUnorderedAccessViews(0, 7, out3, nullptr);
+    {
+        FaldPassScope ps(FALD_PASS_STAR_S3);
+        if (partial) g_context->DispatchIndirect(r->argsBuf, FALD_ARGS_STAR_S3);
         else g_context->Dispatch((p.cols + 15) / 16, (p.rows + 15) / 16, 1);
     }
     UnbindCompute();
@@ -1318,11 +1483,11 @@ static void DumpFields(MonitorContext* ctx, FaldResources* r, const std::wstring
     // the balanced frame is not dumped (it exists only inside the passes) — fald_out.* with the option on is
     // Correct(Balance(source)), and dlc/fald/gpuemu.py reproduces Balance from fald_frame + these fields.
     if (r->starOn) {
-        DumpTexture(r->starStatTex, dir + L"fald_star_stat.f32", p.cols, p.rows, 16);   // peak, speck-zone flag, sparse, solid
-        DumpTexture(r->starWTex, dir + L"fald_star_w.f32", p.cols, p.rows, 16);         // target weight wt, wt ln peak, flank flag, speck-zone flag
+        DumpTexture(r->starStatTex, dir + L"fald_star_stat.f32", p.cols, p.rows, 16);   // peak, gate, sparse, solid
+        DumpTexture(r->starWTex, dir + L"fald_star_w.f32", p.cols, p.rows, 16);         // target weight wt, wt ln peak, flank flag, gate
         DumpTexture(r->starPlanTex, dir + L"fald_star_plan.f32", p.cols, p.rows, 16);   // w0_field, ln target, 0 (unused), ln peak
-        DumpTexture(r->starPlan2Tex, dir + L"fald_star_plan2.f32", p.cols, p.rows, 16); // ln background, near, speck-zone flag, w
-        DumpTexture(r->starBgTex, dir + L"fald_star_bg.f32", p.cols, p.rows, 16);       // ln background, brightest pixel's index ly * zw + lx, lit sum, a_eff
+        DumpTexture(r->starPlan2Tex, dir + L"fald_star_plan2.f32", p.cols, p.rows, 16); // ln background, near, gate, w
+        DumpTexture(r->starBgTex, dir + L"fald_star_bg.f32", p.cols, p.rows, 16);       // ln background, brightest pixel's index ly * zw + lx, lit sum, area
     }
     if (r->core2On) {  // the always-on core KC5: zone textures, cols x rows
         const FaldCore2Debug cd = FaldCore2DebugViews(r->core2);
@@ -1381,10 +1546,12 @@ static void DumpFields(MonitorContext* ctx, FaldResources* r, const std::wstring
          << " (round 0: the source frame)\nactive_zones_r1 " << (int)boostR[1][1] << "\nboost_r1 " << boostR[1][0]
          << " (round 1: the corrected frame; this boost is in fald_btrue.f32; files fald_active_r0.f32 / fald_active.f32)"
          << "\nstarfield " << (r->starOn ? 1 : 0) << " (setting " << (fs.star.enabled ? 1 : 0)
-         << "; 1 = every pass read Balance(fald_frame); files fald_star_stat.f32 [peak, speck-zone flag, sparse, solid], fald_star_w.f32"
-         << " [target weight wt, wt ln peak, flank flag, speck-zone flag], fald_star_plan.f32 [w0_field, ln target, 0 (unused), ln peak],"
-         << " fald_star_plan2.f32 [ln background, near, speck-zone flag, w], fald_star_bg.f32 [ln background, brightest pixel's"
-         << " index ly * zw + lx (zw = the zone's own width), lit sum, a_eff]:"
+         << (fs.star.autoTune ? ", AUTO: keep_nits, even_reach, area_lo, area_hi, reach below follow the panel file" : ", CUSTOM")
+         << ", span " << FaldStarSpan(r->star.areaHi) << " px"
+         << "; 1 = every pass read Balance(fald_frame); files fald_star_stat.f32 [peak, gate, sparse, solid], fald_star_w.f32"
+         << " [target weight wt, wt ln peak, flank flag, gate], fald_star_plan.f32 [w0_field, ln target, 0 (unused), ln peak],"
+         << " fald_star_plan2.f32 [ln background, near, gate, w], fald_star_bg.f32 [ln background, brightest pixel's"
+         << " index ly * zw + lx (zw = the zone's own width), lit sum, area]:"
          << " cols x rows x 4 float32)"
          << "\nstarfield even " << r->star.even << " target_gain " << r->star.targetGain
          << " target_sigma " << r->star.targetSigma << " keep_nits " << r->star.keepNits
@@ -1489,14 +1656,17 @@ static void RunCoreCap(FaldResources* r, uint32_t round, bool partial) {
 // The settings a run's textures depend on besides the panel file and the frame: a change means the previous run's
 // textures do not stand for this run (the change-driven path's settingsSame).
 static_assert(sizeof(FaldResources::StarCB) == 52, "the key hashes StarCB as raw bytes: 13 four-byte fields, no padding");
-static unsigned long long SettingsKey(const FaldResources* r, const FaldTemporalSettings& ts) {
+// useFuse: the starfield's graph THIS run would take (FaldRunPasses' decision): another graph than the previous run's = a
+// full run, so the zone gate and the standing textures always belong to one graph.
+static unsigned long long SettingsKey(const FaldResources* r, const FaldTemporalSettings& ts, bool useFuse) {
     // shared/fald_d3d.h FaldComputeSettingsKey: the overlay's inputs — no panel generation (a panel-file change rebuilds
-    // and zeroes lastSettingsKey), the starfield's clamped settings always.
+    // and zeroes lastSettingsKey), the starfield's settings in effect always (AUTO resolved, clamped: FaldRunPasses).
     FaldSettingsKeyIn in;
     in.debugMode = r->debugMode; in.pedMode = r->pedMode; in.starOn = r->starOn ? 1u : 0u; in.gainFused = r->gainFused ? 1u : 0u;
     in.convVariant = r->convVariant;
     in.core2Mode = r->core2On ? r->core2Flags : 0u;   // the always-on core's mode (its fields are part of the state)
     in.star = &r->star; in.starBytes = sizeof(r->star);
+    in.starFuse = r->starOn && useFuse;
     in.temporal = &ts;
     return FaldComputeSettingsKey(in);
 }
@@ -1555,6 +1725,7 @@ static void RunPixel(MonitorContext* ctx, FaldResources* r, ID3D11RenderTargetVi
     g_context->PSSetShaderResources(4, 1, &r->driveSRV);
     g_context->PSSetShaderResources(10, 1, &filt);
     g_context->PSSetShaderResources(13, 1, &r->activeSRV[1]);                     // debug view 8 (nullptr without a boost LUT)
+    if (r->starFuse != 0u) g_context->PSSetShaderResources(FALD_STAR_GATE_SLOT, 1, &r->starGateSRV);   // t20: where Balance can act
     { FaldPassScope ps(FALD_PASS_PIXEL); g_context->Draw(3, 0); }
     if (r->debugMode != 0) DrawExempt(ctx, r);   // a view: DesktopLUT's windows keep the corrected picture
     ID3D11ShaderResourceView* nullSrv[FALD_SRV_SLOTS] = {};
@@ -1576,9 +1747,16 @@ void FaldRunPasses(MonitorContext* ctx, ID3D11RenderTargetView* finalRT, bool ne
     r->pedMode = fs.pedMode;
     // Starfield balancing (work guide S1): on = the five zone textures exist; off = they are released and nothing
     // below knows the option exists (CB word 35 = 0, t15 / t18 unbound). The clamped settings always go into the CB words
-    // 52-63 (read by the shaders only when word 35 is set) so a dump reports them either way.
+    // 52-65 (read by the shaders only when word 35 is set) so a dump reports them either way.
+    // AUTO: the five panel-dependent fields come from the panel file's facts (made once at Build: a few flops here). r->star
+    // holds the values in effect and is hashed by SettingsKey, so switching AUTO, an edit and a new file each run in full.
     {
         FaldStarfieldSettings st = fs.star;
+        if (st.autoTune) {
+            const FaldStarResolved res = FaldStarfieldResolve(r->starFacts);
+            st.areaLo = res.areaLo; st.areaHi = res.areaHi;
+            st.reach = res.reach; st.evenReach = res.evenReach; st.keepNits = res.keepNits;
+        }
         FaldStarfieldClamp(st);
         r->star.even = st.even; r->star.targetGain = st.targetGain; r->star.capNits = st.capNits;
         r->star.strength = st.strength; r->star.areaLo = st.areaLo; r->star.areaHi = st.areaHi; r->star.peakHi = st.peakHi;
@@ -1631,9 +1809,20 @@ void FaldRunPasses(MonitorContext* ctx, ID3D11RenderTargetView* finalRT, bool ne
     // passKey; the trusted default keeps the callers that vouch for them as before)
     const bool rectsOk = numRects >= 0 && (passKey == FALD_PASS_KEY_TRUSTED || (passKey != 0 && passKey == r->lastPassKey));
     r->lastPassKey = passKey;               // (this run's intermediate is the next run's reference, whatever path it takes)
-    if (rectsOk) listOk = FaldTouchedZones(rects, numRects, p.originX, p.originY, p.latW, p.latH, p.cols, p.rows, maxZones, r->touched);
+    // The starfield's S0 probe reads up to 2 x span px beyond a zone (fald_change.h inflatePx): the zones that far around a
+    // rect are swept too. r->star / r->starOn are THIS run's (above); another areaHi than the previous run's is a full run.
+    const unsigned int inflatePx = r->starOn ? 2u * FaldStarSpan(r->star.areaHi) : 0u;
+    if (rectsOk) listOk = FaldTouchedZones(rects, numRects, p.originX, p.originY, p.latW, p.latH, p.cols, p.rows, maxZones, r->touched,
+                                           nullptr, inflatePx);
     else if (!newContent && frameKey != 0 && frameKey == r->lastFrameKey) listOk = true;   // the previous run's frame again
-    const unsigned long long settingsKey = SettingsKey(r, ts);
+    // ---- the starfield's graph of this run (fald_shader.h above g_faldStarFuseSource): fused when its shaders, its buffers
+    // and, for zones of several slices, the core's node partials are there; else the separate S0 and round-0 sweeps, the same
+    // fields bit for bit (g_faldStarFuseOverride = 0 forces those). Part of the settings key: a switch runs in full.
+    const bool fuseReady = r->starOn && totalZones <= FALD_STAR_FUSE_ZONES_MAX && StarFuseShadersReady(r->zoneSlices) &&
+                           r->starGateBuf && r->starListBuf && (r->zoneSlices <= 1u || r->starPartBuf) &&
+                           (!r->core2On || r->zoneSlices <= 1u || FaldCore2NodePartSRV(r->core2) != nullptr);
+    const bool useFuse = g_faldStarFuseOverride != 0 && fuseReady;
+    const unsigned long long settingsKey = SettingsKey(r, ts, useFuse);
     FaldChangeInputs in = {};
     in.stateComplete = r->stateComplete; in.settingsSame = settingsKey == r->lastSettingsKey;
     in.frameKnown = listOk && frameKey != 0; in.newContent = newContent; in.gainFused = r->gainFused;
@@ -1649,6 +1838,7 @@ void FaldRunPasses(MonitorContext* ctx, ID3D11RenderTargetView* finalRT, bool ne
         held = g_faldCoreHoldOverride >= 0 ? g_faldCoreHoldOverride == 1 : !r->coreGov.FullAllowed(nowMs);
     if (held) {
         r->runMode = FaldRunModeWord(false, FaldConvSoOf(r->convVariant), 0);
+        r->starFuse = useFuse ? 2u : 0u;       // the standing gate's thresholds hold for new pixels too (they follow the plan alone)
         ID3D11RenderTargetView* nullRT0 = nullptr;
         g_context->OMSetRenderTargets(1, &nullRT0, nullptr);
         // debug view 7's "filtered" map as the last full run bound it (mode 3 without seeded clock textures runs as off)
@@ -1679,6 +1869,8 @@ void FaldRunPasses(MonitorContext* ctx, ID3D11RenderTargetView* finalRT, bool ne
         }
     }
     r->runMode = FaldRunModeWord(partial, FaldConvSoOf(r->convVariant), (unsigned int)r->touched.size());
+    r->starFuse = useFuse ? 1u : 0u;           // CB words 85 / 86 of every pass of this run
+    if (useFuse && ++r->starRunSeq == 0u) r->starRunSeq = 1u;   // this run's number for the zone stamps (never 0)
 
     // the main pass rendered into r->inter with finalRT unbound; make sure the RTV is off before
     // the intermediate is read as an SRV
@@ -1696,6 +1888,9 @@ void FaldRunPasses(MonitorContext* ctx, ID3D11RenderTargetView* finalRT, bool ne
     const StatDispatch stat0Part = { true, true, FALD_ARGS_STAT0_PART, FALD_ARGS_STAT0_PART_COMBINE };
     const StatDispatch stat1Full = { false, true, FALD_ARGS_STAT1_FULL, FALD_ARGS_STAT1_FULL_COMBINE };
     const StatDispatch stat1Part = { true, true, FALD_ARGS_STAT1_PART, FALD_ARGS_STAT1_PART_COMBINE };
+    // The always-on core (shared/fald_core2.h): stateless, its CB per run. Only an upload (b3; nothing is bound), and before
+    // the star passes: the fused S0F writes round 0's core statistics and node peaks.
+    if (r->core2On) FaldCore2BeginRun(r->core2, g_context, r->core2Flags);
     // The caller's "the frame changed everywhere" (fald.h frameChanged: the dynamic tone map's peak moved, decided on the
     // GPU): copied into changeFlags[3], GPU to GPU, and the decide pass before any sweep orders S0 and round 0's sweep in
     // full when it is set; every later decide takes it as "moved" (fald_change.h). Without such a caller the flag is 0.
@@ -1705,7 +1900,15 @@ void FaldRunPasses(MonitorContext* ctx, ID3D11RenderTargetView* finalRT, bool ne
         g_context->CopySubresourceRegion(r->changeFlagsBuf, 0, FALD_CHANGE_FLAG_FRAME_BYTES, 0, 0, frameChanged, 0, &box);
         RunDecide(r, 3, true);
     }
-    if (r->starOn) {
+    if (useFuse) {   // S0F in S0's place; S3 after the plan: the zone gate and the zones round 0 still has to sweep balanced
+        if (!partial) RunStarFuse(r, false);
+        else {       // as S0 below; the decide pass empties the star list and orders S1 / S2 (a statistic moved) and S3 (+ a zone pending)
+            RunStarFuse(r, true, false, frameMayChange); if (frameMayChange) RunStarFuse(r, false, true);
+            RunDecide(r, 2, true);
+        }
+        RunStarPlan(r, partial);
+        RunStarList(r, partial);
+    } else if (r->starOn) {
         if (!partial) RunStar(r);
         else {   // S0 on the touched zones; the plan passes if a statistic moved — they re-order round 0's sweep in full if the PLAN moved
             RunStarS0(r, true, false, frameMayChange); if (frameMayChange) RunStarS0(r, false, true);
@@ -1714,11 +1917,11 @@ void FaldRunPasses(MonitorContext* ctx, ID3D11RenderTargetView* finalRT, bool ne
     }
     FaldCoreTimingStamp(&r->coreTiming, g_context, tslot, 1);
     FaldCoreTimingStamp(&r->coreTiming, g_context, tslot, 2);   // (stamps 2 - 1, 4 - 3, 6 - 5: the flank fade's slots, now empty)
-    // The always-on core (shared/fald_core2.h): stateless, its CB per run
-    if (r->core2On) FaldCore2BeginRun(r->core2, g_context, r->core2Flags);
     if (plan.runPass) RunPanelClock(r, partial);   // mode 3: the state of this frame comes from PAST frames only (PanelDriveState.fields)
-    // round 0: the sweep (full; partial: the touched zones — or the whole lattice when the starfield moved)
-    if (!partial) RunStat(r, 0);
+    // round 0: the sweep (full; partial: the touched zones — or the whole lattice when the starfield moved; the fused star
+    // graph: S0F did it, S3's zones follow balanced)
+    if (useFuse) RunStatStarList(r, partial);
+    else if (!partial) RunStat(r, 0);
     else if (!r->starOn && !frameMayChange) RunStat(r, 0, kStatPartial);   // (else the pre-decide's / decide(2)'s arguments)
     else { RunStat(r, 0, stat0Full); RunStat(r, 0, stat0Part); }
     RunDecide(r, 0, partial);              // round 0's boost; partial: what follows from the flags
@@ -1794,4 +1997,102 @@ void FaldLayerMissedFrame(MonitorContext* ctx) {
     if (!r) return;
     r->stateComplete = false;               // the next run is full: its rects miss the frame that went by
     r->lastPassKey = 0;
+}
+
+bool QueryCursorRectOnMonitor(int monLeft, int monTop, int monW, int monH, FaldCursorHint& out) {
+    out = FaldCursorHint{};
+    if (monW <= 0 || monH <= 0) return false;
+
+    // Ensure physical screen pixel coordinates even when called from a non-PerMonitorV2 thread (e.g. tests).
+    typedef DPI_AWARENESS_CONTEXT (WINAPI *PFN_SetThreadDpiAwarenessContext)(DPI_AWARENESS_CONTEXT);
+    typedef UINT (WINAPI *PFN_GetDpiForSystem)();
+    typedef HRESULT (WINAPI *PFN_GetDpiForMonitor)(HMONITOR, int, UINT*, UINT*);
+    static PFN_SetThreadDpiAwarenessContext s_setDpi =
+        reinterpret_cast<PFN_SetThreadDpiAwarenessContext>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetThreadDpiAwarenessContext"));
+    static PFN_GetDpiForSystem s_getSysDpi =
+        reinterpret_cast<PFN_GetDpiForSystem>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForSystem"));
+    static PFN_GetDpiForMonitor s_getMonDpi = []() -> PFN_GetDpiForMonitor {
+        HMODULE sh = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        return sh ? reinterpret_cast<PFN_GetDpiForMonitor>(GetProcAddress(sh, "GetDpiForMonitor")) : nullptr;
+    }();
+    struct ScopedDpiGuard {
+        DPI_AWARENESS_CONTEXT prev = nullptr;
+        ScopedDpiGuard() { if (s_setDpi) prev = s_setDpi(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
+        ~ScopedDpiGuard() { if (s_setDpi && prev) s_setDpi(prev); }
+    } dpiGuard;
+
+    CURSORINFO ci = {};
+    ci.cbSize = sizeof(ci);
+#ifndef CURSOR_SUPPRESSED
+    constexpr DWORD kCursorSuppressed = 0x00000002u;
+#else
+    constexpr DWORD kCursorSuppressed = CURSOR_SUPPRESSED;
+#endif
+    if (!GetCursorInfo(&ci) || (ci.flags & CURSOR_SHOWING) == 0 || (ci.flags & kCursorSuppressed) != 0)
+        return false;
+
+    // Cache cursor metrics by HCURSOR so GetIconInfo does not allocate/delete kernel GDI bitmaps every frame.
+    static std::mutex s_cursorCacheMu;
+    static HCURSOR s_cachedCursor = nullptr;
+    static int s_cachedW = 32, s_cachedH = 32, s_cachedHotX = 0, s_cachedHotY = 0;
+
+    int w = 32, h = 32;
+    int hotX = 0, hotY = 0;
+    if (ci.hCursor) {
+        std::lock_guard<std::mutex> lk(s_cursorCacheMu);
+        if (ci.hCursor == s_cachedCursor) {
+            w = s_cachedW; h = s_cachedH; hotX = s_cachedHotX; hotY = s_cachedHotY;
+        } else {
+            ICONINFO ii = {};
+            if (GetIconInfo(ci.hCursor, &ii)) {
+                hotX = (int)ii.xHotspot;
+                hotY = (int)ii.yHotspot;
+                BITMAP bm = {};
+                if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm) > 0) {
+                    w = std::abs(bm.bmWidth);
+                    h = std::abs(bm.bmHeight);
+                } else if (ii.hbmMask && GetObjectW(ii.hbmMask, sizeof(bm), &bm) > 0) {
+                    w = std::abs(bm.bmWidth);
+                    h = std::abs(bm.bmHeight) / 2;   // monochrome cursor packs AND + XOR masks vertically
+                }
+                if (ii.hbmMask) DeleteObject(ii.hbmMask);
+                if (ii.hbmColor) DeleteObject(ii.hbmColor);
+                s_cachedCursor = ci.hCursor;
+                s_cachedW = w; s_cachedH = h; s_cachedHotX = hotX; s_cachedHotY = hotY;
+            }
+        }
+    }
+
+    // Scale system-DPI cursor metrics to the target monitor's DPI on mixed-DPI multi-monitor setups.
+    const RECT monRc = { monLeft, monTop, monLeft + monW, monTop + monH };
+    HMONITOR hMon = MonitorFromRect(&monRc, MONITOR_DEFAULTTONULL);
+    if (hMon && s_getMonDpi && s_getSysDpi) {
+        UINT monDpiX = 96, monDpiY = 96;
+        const UINT sysDpi = s_getSysDpi();
+        if (sysDpi > 0 && SUCCEEDED(s_getMonDpi(hMon, 0 /* MDT_EFFECTIVE_DPI */, &monDpiX, &monDpiY)) && monDpiX > 0 && monDpiX != sysDpi) {
+            w    = (int)std::lround((double)w    * (double)monDpiX / (double)sysDpi);
+            h    = (int)std::lround((double)h    * (double)monDpiY / (double)sysDpi);
+            hotX = (int)std::lround((double)hotX * (double)monDpiX / (double)sysDpi);
+            hotY = (int)std::lround((double)hotY * (double)monDpiY / (double)sysDpi);
+        }
+    }
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+
+    const int relHotX = (int)ci.ptScreenPos.x - monLeft;
+    const int relHotY = (int)ci.ptScreenPos.y - monTop;
+    const int l = relHotX - hotX;
+    const int t = relHotY - hotY;
+    const int r = l + w;
+    const int b = t + h;
+    if (r <= 0 || b <= 0 || l >= monW || t >= monH) return false;
+
+    out.visibleOnMonitor = true;
+    out.left   = l < 0 ? 0 : l;
+    out.top    = t < 0 ? 0 : t;
+    out.right  = r > monW ? monW : r;
+    out.bottom = b > monH ? monH : b;
+    out.hotX   = relHotX;
+    out.hotY   = relHotY;
+    return true;
 }

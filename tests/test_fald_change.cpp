@@ -59,6 +59,62 @@ TEST_CASE("FALD change: the zones a rect touches follow the shaders' zone mappin
     }
 }
 
+// The starfield's probe reads up to 2 x span px outside a zone (fald_shader.h), so its partial runs grow every rect by that
+// much before the zones are looked up.
+TEST_CASE("FALD change: rects grown by inflatePx take the neighbours within that distance, and nothing else") {
+    auto grown = [](const std::vector<FaldChangeRect>& rects, unsigned int inflate, unsigned int ox = 0, unsigned int oy = 0,
+                    unsigned int cap = 1u << 30, bool* ok = nullptr) {
+        std::vector<uint32_t> out;
+        const bool r = FaldTouchedZones(rects.data(), (int)rects.size(), ox, oy, 3840, 2160, 48, 48, cap, out, nullptr, inflate);
+        if (ok) *ok = r;
+        return out;
+    };
+    using Z = std::vector<uint32_t>;
+    const unsigned int inflate = 2u * FaldStarSpan(160.0f);              // 24 px, what both hosts pass at the default areaHi
+    REQUIRE(inflate == 24u);
+    // zone (1, 1) = x 80..159, y 45..89 (80 x 45 px): its neighbours come in exactly where the grown rect reaches them
+    CHECK(grown({ { 120, 60, 120, 70 } }, inflate).empty());             // an empty rect stays empty, grown or not
+    CHECK(grown({ { 120, 60, 130, 60 } }, inflate).empty());
+    CHECK(grown({ { 130, 60, 120, 70 } }, inflate).empty());             // inverted: not turned round
+    const Z own = { 49 };
+    CHECK(grown({ { 110, 60, 111, 61 } }, 0) == own);
+    CHECK(grown({ { 104, 69, 136, 70 } }, 0) == own);
+    CHECK(grown({ { 103, 69, 104, 70 } }, inflate) == Z{ 48, 49, 96, 97 });   // x 79: the left column; y 45 is still row 1, 93 row 2
+    CHECK(grown({ { 104, 69, 105, 70 } }, inflate) == Z{ 49, 97 });           // x 80: not the left column
+    CHECK(grown({ { 135, 69, 136, 70 } }, inflate) == Z{ 49, 97 });           // x up to 159
+    CHECK(grown({ { 136, 69, 137, 70 } }, inflate) == Z{ 49, 50, 97, 98 });   // x 160: the right column
+    CHECK(grown({ { 110, 65, 111, 66 } }, inflate) == Z{ 1, 49 });            // y 41..89: row 0, not row 2
+    CHECK(grown({ { 110, 66, 111, 67 } }, inflate) == Z{ 1, 49, 97 });        // y 42..90
+    // inflatePx 0 is the plain lookup
+    CHECK(grown({ { 79, 44, 81, 46 } }, 0) == Zones({ { 79, 44, 81, 46 } }, 0, 0, 3840, 2160, 48, 48));
+    // the lattice's edges and corners clamp, they do not wrap or throw the rect away
+    CHECK(grown({ { 0, 0, 1, 1 } }, inflate) == Z{ 0 });
+    CHECK(grown({ { 3839, 2159, 3840, 2160 } }, inflate) == Z{ 48 * 48 - 1 });
+    CHECK(grown({ { 3830, 0, 3840, 10 } }, inflate) == Z{ 47 });
+    // a rect just outside the lattice still changes the zones its growth reaches (a lattice smaller than the frame)
+    CHECK(grown({ { 90, 210, 95, 220 } }, 0, 100, 200).empty());
+    CHECK(grown({ { 90, 210, 95, 220 } }, inflate, 100, 200) == Z{ 0 });
+    CHECK(grown({ { 70, 210, 76, 220 } }, inflate, 100, 200).empty());        // its last pixel + 24 stops at x 99: out of reach
+    CHECK(grown({ { 70, 210, 77, 220 } }, inflate, 100, 200) == Z{ 0 });
+    // two rects whose growth meets: every zone once, ascending
+    CHECK(grown({ { 110, 60, 111, 61 }, { 190, 60, 191, 61 } }, inflate) == Z{ 1, 2, 49, 50 });
+    // a huge growth takes the whole lattice: no int32 overflow on either side, whatever the rect
+    const int big = 0x7FFFFFFF, low = -big - 1;
+    for (unsigned int huge : { 0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu }) {
+        CAPTURE(huge);
+        CHECK(grown({ { 1920, 1080, 1921, 1081 } }, huge).size() == 48u * 48u);
+        CHECK(grown({ { low, low, big, big } }, huge).size() == 48u * 48u);
+        CHECK(grown({ { big - 1, big - 1, big, big } }, huge).size() == 48u * 48u);
+        CHECK(grown({ { 1920, 1080, 1920, 1081 } }, huge).empty());          // empty stays empty
+    }
+    // the cap counts the grown set
+    bool ok = true;
+    CHECK(grown({ { 103, 69, 104, 70 } }, inflate, 0, 0, 4, &ok).size() == 4u);
+    CHECK(ok);
+    CHECK(grown({ { 103, 69, 104, 70 } }, inflate, 0, 0, 3, &ok).empty());
+    CHECK_FALSE(ok);
+}
+
 TEST_CASE("FALD change: the cap turns a large touched set into the full path") {
     bool ok = true;
     std::vector<uint32_t> z = Zones({ { 0, 0, 3840, 2160 } }, 0, 0, 3840, 2160, 48, 48, FaldChangeMaxZones(48 * 48), &ok);

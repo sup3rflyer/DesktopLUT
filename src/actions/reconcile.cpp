@@ -72,11 +72,55 @@ bool PositionStale(const DwmHookMonitorLUT& want, const DwmHookMonitorLUT& had, 
            lacks(want.sdrFaldPath, had.sdrFaldPath) || lacks(want.hdrFaldPath, had.hdrFaldPath);
 }
 
+// HookStaging::hookLacksCompositionPatches for the live state. GUI thread (plain statics).
+// The resident hook reported that it attached without its composition patches (DwmHookCompositionPatchState() == 0:
+// it had nothing to draw, only per-surface SDR gamma), and a display has something for it to draw now: a staged file
+// (a cube, a panel file) or render work that travels in the shared config (tone mapping, a preview or standing MHC
+// stage, an in-DWM module). `desired` being non-empty does not say so: it also lists position-only entries for the
+// per-surface SDR gamma alone.
+// At most two injections in a row are sent back for it. One that still comes up without the patches (a diagnostic
+// hook level below 2, a dwmcore whose DirectFlip anchor did not resolve) would otherwise be re-injected for ever,
+// a screen blink each time. Counted per injection (DwmHookInjectSerial): a restart that has to wait (busy, an
+// exclusive-fullscreen game) is asked for again without using up a try. The count is forgotten when a hook reports
+// the patches in, and when hook mode is off; "not reported" (an older DLL, no status yet) concludes nothing and
+// forgets nothing.
+uint32_t s_patchRestartSerial = 0;
+int s_patchRestarts = 0;
+
+bool HookLacksCompositionPatchesForWork(const std::vector<DwmHookMonitorLUT>& desired) {
+    const int state = DwmHookCompositionPatchState();
+    if (state == 1) {
+        s_patchRestarts = 0;
+        s_patchRestartSerial = 0;
+        return false;
+    }
+    if (state != 0) return false;
+    bool work = false;
+    for (const DwmHookMonitorLUT& e : desired) {
+        if (!e.sdrLutPath.empty() || !e.hdrLutPath.empty() || !e.sdrFaldPath.empty() || !e.hdrFaldPath.empty()) {
+            work = true;
+            break;
+        }
+    }
+    if (!work) work = DwmHookPublishedConfigHasRenderWork();
+    if (!work) return false;
+    const uint32_t serial = DwmHookInjectSerial();
+    if (serial != s_patchRestartSerial) {
+        if (s_patchRestarts >= 2) return false;   // two fresh injections came up without them: a third would too
+        s_patchRestartSerial = serial;
+        s_patchRestarts++;
+    }
+    return true;
+}
+
 }  // namespace
 
 bool DecideHookStale(const HookStaging& s) {
     // Idle (no display had hook work when the hook was last due): any hook work now needs it resident.
     if (!s.hookActive) return s.restartInjects && s.hookIdle && !s.desired.empty();
+    // Resident, but attached with nothing to draw and so without its composition patches, and there is something to
+    // draw now: only a new injection installs them (whatever the staging set says, known or not).
+    if (s.restartInjects && s.hookLacksCompositionPatches) return true;
     if (!s.injectedKnown) return false;
     const DwmHookMonitorLUT none;
     for (const DwmHookMonitorLUT& want : s.desired) {   // the displays with hook work (live)
@@ -93,13 +137,19 @@ bool DecideHookStale(const HookStaging& s) {
 }
 
 bool HookStale() {
-    if (!g_dwmHookMode.load() || !g_gui.isRunning) return false;
+    if (!g_dwmHookMode.load()) {
+        s_patchRestarts = 0;          // (HookLacksCompositionPatchesForWork: a new start of hook mode counts afresh)
+        s_patchRestartSerial = 0;
+        return false;
+    }
+    if (!g_gui.isRunning) return false;
     HookStaging s;
     s.desired = DesiredDwmHookStagingSet();
     s.hookActive = IsDwmHookActive();
     s.hookIdle = DwmHookIdle();
     s.restartInjects = LiveLayersNeeded();   // a start runs exactly then, and injects `desired`
     s.injected = DwmHookInjectedSet(&s.injectedKnown);
+    s.hookLacksCompositionPatches = s.hookActive && s.restartInjects && HookLacksCompositionPatchesForWork(s.desired);
     for (size_t i = 0; i < g_gui.monitors.size() && i < g_gui.monitorSettings.size(); i++) {
         if (g_gui.monitorSettings[i].identity.empty()) continue;   // unknown: may be the display the files are for
         MONITORINFO mi = { sizeof(mi) };
@@ -138,8 +188,8 @@ ReconcileDecision ReconcileLiveLayers(const char* why) {
         StopProcessing();
         break;
     case ReconcileDecision::Restart:
-        std::cout << "[Live layers] restart: the DWM hook's staged files do not match the displays (" << reason << ")"
-                  << std::endl;
+        std::cout << "[Live layers] restart: the resident DWM hook does not match what the displays need (staged files, "
+                     "or composition patches it attached without) (" << reason << ")" << std::endl;
         RestartLiveLayers();
         break;
     case ReconcileDecision::Defer:

@@ -183,3 +183,13 @@ float TonemapBT2446A(float Y, float targetPeak, float targetNits) {
 	return min(knee + compressed * headroom, targetPeak);
 }
 )TMC"
+
+// ITU-R BT.2390 Annex 5 (§5.4.1) two-sided ICtCp chroma scaling factor: min(I_mapped / I_in, I_in / I_mapped).
+// Shared CPU reference for tests (matches the HLSL expression in hook_shader.h and src/shader.h).
+inline float DlutBt2390ChromaScale(float I_in, float I_mapped) {
+	if (!(I_in > 1e-6f)) return 1.0f;
+	const float denom = (I_mapped > 1e-6f) ? I_mapped : 1e-6f;
+	const float a = I_mapped / I_in;
+	const float b = I_in / denom;
+	return a < b ? a : b;
+}

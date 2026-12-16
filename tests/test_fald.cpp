@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -375,7 +376,8 @@ TEST_CASE("FALD constant buffer is 88 words") {
     // FillCB writes words up to index 87 (temporal drive state 44-47; boost activation rule 48-51; starfield balancing
     // 52-65; panel clock 66-71; the boost's zone rule 72-74 (C12b); 75 unused — the glow fill's switch until its removal
     // 2026-10-07; 76/77 the zone lattice's extent (fractional pitch, 2026-10-19), 78 pad, 79 the run mode; 80-84 the zone
-    // statistic of an FLD5 file (P10, 2026-12-15), 85-87 pads; word 31 = transfer, 34 = boost step count, 35 = starfield
+    // statistic of an FLD5 file (P10, 2026-12-15), 85/86 the fused star graph, 87 the starfield's span (FaldStarSpan of
+    // the areaHi in effect, 2026-12-16); word 31 = transfer, 34 = boost step count, 35 = starfield
     // on, 43 = sdrGamma); the HLSL cbuffer FaldCB declares 22 float4 rows. Words 0-75 are the 304-byte buffer of the
     // pre-fractional-pitch shader (tests/fald_shader_legacy.h reads exactly those), 0-79 the 320-byte one before FLD5.
     CHECK(FALD_CB_BYTES == 352u);
@@ -386,6 +388,8 @@ TEST_CASE("FALD starfield balancing: defaults follow the DLC reference and the c
     // dlc/fald/starfield.py StarfieldParams (DLC tests/test_fald_transfer.py pins the same numbers against types.h)
     FaldStarfieldSettings d;
     CHECK_FALSE(d.enabled);                                     // experimental: default OFF
+    CHECK(d.autoTune);                                          // STAR TUNING: AUTO (the numbers below are then stored only)
+    CHECK(FaldStarIsV1Defaults(d.keepNits, d.evenReach, d.areaLo, d.areaHi, d.reach));
     CHECK(d.even == 0.8f); CHECK(d.targetGain == 1.0f); CHECK(d.evenReach == 8u);
     CHECK(d.targetSigma == 0.0f);                               // round 7: the geometric mean (the spread term is a tunable), even 0.8
     CHECK(d.keepNits == 100.0f);                                // ... and an absolute floor: no haze to fix below ~100 nits
@@ -404,6 +408,7 @@ TEST_CASE("FALD starfield balancing: defaults follow the DLC reference and the c
     s.areaLo = 500.0f; s.areaHi = 100.0f; s.peakHi = -5.0f; s.reach = 40; s.nbLo = 0.8f; s.nbHi = 0.2f;
     FaldStarfieldClamp(s);
     CHECK(s.enabled);                                           // the clamp never touches the switch
+    CHECK(s.autoTune);                                          // ... nor STAR TUNING
     CHECK(s.even == 1.0f); CHECK(s.targetGain == 0.05f); CHECK(s.targetSigma == 4.0f); CHECK(s.keepNits == 10000.0f);
     CHECK(s.evenReach == FALD_STAR_EVEN_REACH_MAX); CHECK(FALD_STAR_EVEN_REACH_MAX == 12u);
     CHECK(s.capNits == 10000.0f); CHECK(s.strength == 1.0f);
@@ -418,6 +423,187 @@ TEST_CASE("FALD starfield balancing: defaults follow the DLC reference and the c
     CHECK(s.even == 0.8f);                                      // NaN -> the default
     CHECK(s.nbLo == 0.15f);
     CHECK(s.nbHi == 0.8f);
+}
+
+// The starfield's AUTO resolver (shared/fald_starfield.h). The expected numbers were computed outside this code (the
+// formula in double, in Python) and are what DLC's twin, dlc/fald/starfield.py resolve_auto, must give too.
+TEST_CASE("FALD starfield AUTO: every panel archetype resolves to its numbers") {
+    struct Case {
+        const char* name;
+        uint32_t cols, rows, latW, latH;
+        float area0, tmin, white;
+        float lo, hi;
+        uint32_t even;
+        float keep;
+        uint32_t span;
+    };
+    const Case cases[] = {
+        // the PA32UCXR's own files give the v1 constants, HDR and SDR (SDR: 0.82 x white lies just under 100 nits)
+        { "PA32UCXR HDR", 48, 48, 3840, 2160, 1150.0f, 0.00101696f, 1842.0f, 40, 160, 8, 100, 12 },
+        { "PA32UCXR SDR", 48, 48, 3840, 2160, 433.1324f, 0.00129697f, 121.89873f, 40, 160, 8, 100, 12 },
+        { "16x9 IPS TV", 16, 9, 3840, 2160, 18000.0f, 0.002f, 1000.0f, 160, 640, 2, 100, 25 },
+        { "16x9 IPS TV, SDR 300", 16, 9, 3840, 2160, 18000.0f, 0.002f, 300.0f, 160, 640, 2, 110, 25 },
+        { "32x18 VA", 32, 18, 3840, 2160, 4500.0f, 0.00025f, 1400.0f, 80, 320, 4, 1150, 17 },
+        { "32x18 VA, SDR 120", 32, 18, 3840, 2160, 4500.0f, 0.00025f, 120.0f, 80, 320, 4, 100, 17 },
+        { "96x54 dense", 96, 54, 3840, 2160, 300.0f, 0.001f, 1600.0f, 27, 107, 12, 115, 10 },
+        { "48x24 at 1440p", 48, 24, 2560, 1440, 1024.0f, 0.0009f, 1200.0f, 38, 151, 6, 165, 12 },
+        { "no leakage", 48, 48, 3840, 2160, 1150.0f, 0.0f, 1842.0f, 40, 160, 8, 1510, 12 },
+        { "a hair of leakage: no jump", 48, 48, 3840, 2160, 1150.0f, 1e-9f, 1842.0f, 40, 160, 8, 1510, 12 },
+        { "negative leakage reads as none", 48, 48, 3840, 2160, 1150.0f, -1.0f, 1842.0f, 40, 160, 8, 1510, 12 },
+        { "absurd leakage", 48, 48, 3840, 2160, 1150.0f, 1e9f, 1842.0f, 40, 160, 8, 100, 12 },
+        { "SDR white 80: KEEP stays under white", 48, 48, 3840, 2160, 433.0f, 0.0013f, 80.0f, 40, 160, 8, 65, 12 },
+        { "512x512", 512, 512, 3840, 2160, 10.0f, 0.001f, 1000.0f, 8, 12, 12, 155, 4 },
+        { "4x2", 4, 2, 3840, 2160, 3.0e5f, 0.002f, 600.0f, 256, 1024, 2, 100, 31 },
+    };
+    for (const Case& c : cases) {
+        CAPTURE(std::string(c.name));
+        FaldStarPanelFacts f;
+        f.valid = true;
+        f.cols = c.cols; f.rows = c.rows; f.latW = c.latW; f.latH = c.latH;
+        f.halfRing = 2;
+        f.area0 = c.area0; f.tmin = c.tmin; f.white = c.white;
+        const FaldStarResolved r = FaldStarfieldResolve(f);
+        CHECK(r.areaLo == c.lo); CHECK(r.areaHi == c.hi);
+        CHECK(r.reach == 2u); CHECK(r.evenReach == c.even);
+        CHECK(r.keepNits == c.keep); CHECK(r.span == c.span);
+        CHECK(r.span == FaldStarSpan(r.areaHi));
+        // what the resolver gives is inside every range: the clamp both hosts run afterwards changes nothing
+        FaldStarfieldSettings s;
+        s.areaLo = r.areaLo; s.areaHi = r.areaHi; s.reach = r.reach; s.evenReach = r.evenReach; s.keepNits = r.keepNits;
+        FaldStarfieldClamp(s);
+        CHECK(s.areaLo == r.areaLo); CHECK(s.areaHi == r.areaHi); CHECK(s.reach == r.reach);
+        CHECK(s.evenReach == r.evenReach); CHECK(s.keepNits == r.keepNits);
+    }
+}
+
+TEST_CASE("FALD starfield AUTO: unusable facts give the v1 numbers, the spread ring is clamped to 1..4") {
+    FaldStarPanelFacts ok;
+    ok.valid = true;
+    ok.cols = 16; ok.rows = 9; ok.latW = 3840; ok.latH = 2160;
+    ok.halfRing = 3; ok.area0 = 18000.0f; ok.tmin = 0.002f; ok.white = 300.0f;
+    REQUIRE(FaldStarfieldResolve(ok).areaHi == 640.0f);
+    auto isV1 = [](const FaldStarPanelFacts& f) {
+        const FaldStarResolved r = FaldStarfieldResolve(f);
+        return FaldStarIsV1Defaults(r.keepNits, r.evenReach, r.areaLo, r.areaHi, r.reach) && r.span == 12u;
+    };
+    CHECK_FALSE(isV1(ok));
+    CHECK(isV1(FaldStarPanelFacts{}));                          // no file
+    auto with = [&](auto&& change) { FaldStarPanelFacts f = ok; change(f); return f; };
+    CHECK(isV1(with([](FaldStarPanelFacts& f) { f.valid = false; })));
+    CHECK(isV1(with([](FaldStarPanelFacts& f) { f.cols = 0; })));
+    CHECK(isV1(with([](FaldStarPanelFacts& f) { f.rows = 0; })));
+    CHECK(isV1(with([](FaldStarPanelFacts& f) { f.latW = 0; })));
+    CHECK(isV1(with([](FaldStarPanelFacts& f) { f.latH = 0; })));
+    CHECK(isV1(with([](FaldStarPanelFacts& f) { f.white = 0.0f; })));
+    CHECK(isV1(with([](FaldStarPanelFacts& f) { f.white = std::nanf(""); })));
+    CHECK(isV1(with([](FaldStarPanelFacts& f) { f.area0 = 0.0f; })));
+    CHECK(isV1(with([](FaldStarPanelFacts& f) { f.area0 = std::nanf(""); })));
+    struct Ring { uint32_t half, reach; };
+    for (const Ring& c : { Ring{ 0, 1 }, Ring{ 1, 1 }, Ring{ 2, 2 }, Ring{ 3, 3 }, Ring{ 4, 4 }, Ring{ 5, 4 }, Ring{ 64, 4 } }) {
+        CAPTURE(c.half);
+        CHECK(FaldStarfieldResolve(with([&](FaldStarPanelFacts& f) { f.halfRing = c.half; })).reach == c.reach);
+    }
+}
+
+TEST_CASE("FALD starfield AUTO: the spread's half-light ring") {
+    // sub 1, a 5 x 3 kernel (reach 2 columns, 1 row): ring 0 = the centre, ring 1 = the 8 around it, ring 2 = the outer columns
+    auto kernel = [](float r0, float r1, float r2) {
+        std::vector<float> k(15, r1 / 8.0f);
+        k[7] = r0;
+        for (int j = 0; j < 3; j++) k[j * 5] = k[j * 5 + 4] = r2 / 6.0f;
+        return k;
+    };
+    auto ring = [](const std::vector<float>& k, uint32_t sub = 1) { return FaldStarHalfRing(k.data(), k.size(), sub, 2, 1); };
+    CHECK(ring(kernel(0.5f, 0.3f, 0.2f)) == 0u);
+    CHECK(ring(kernel(0.25f, 0.5f, 0.25f)) == 1u);
+    CHECK(ring(kernel(0.125f, 0.125f, 0.75f)) == 2u);
+    CHECK(ring(kernel(5.0f, 3.0f, 2.0f)) == 0u);                // a share of the sum, not a level
+    // every sub-offset counts: sub 2 = four slices; only the first holds a tight kernel, the others spread wide
+    std::vector<float> four = kernel(1.0f, 0.0f, 0.0f);
+    for (int s = 1; s < 4; s++) {
+        const std::vector<float> w = kernel(0.0f, 0.0f, 1.0f);
+        four.insert(four.end(), w.begin(), w.end());
+    }
+    CHECK(ring(four, 2) == 2u);
+    CHECK(FaldStarHalfRing(four.data(), 15, 1, 2, 1) == 0u);    // the first slice alone
+    // rows and columns alike: the same weights transposed
+    std::vector<float> tall(15, 0.0f);
+    tall[0 * 3 + 1] = 1.0f;                                     // 3 wide, 5 high: two rows up
+    CHECK(FaldStarHalfRing(tall.data(), tall.size(), 1, 1, 2) == 2u);
+    // nothing to read: the v1 reach
+    const std::vector<float> k = kernel(1.0f, 0.0f, 0.0f);
+    CHECK(FaldStarHalfRing(nullptr, 15, 1, 2, 1) == 2u);
+    CHECK(FaldStarHalfRing(k.data(), 0, 1, 2, 1) == 2u);
+    CHECK(FaldStarHalfRing(k.data(), 14, 1, 2, 1) == 2u);       // one tap short
+    CHECK(FaldStarHalfRing(k.data(), 15, 2, 2, 1) == 2u);       // sub 2 needs four slices
+    CHECK(FaldStarHalfRing(k.data(), 15, 0, 2, 1) == 2u);
+    CHECK(FaldStarHalfRing(k.data(), 15, 0xFFFFFFFFu, 2, 1) == 2u);
+    CHECK(FaldStarHalfRing(k.data(), 15, 1, FALD_STAR_RINGS_MAX, 1) == 2u);
+    CHECK(ring(std::vector<float>(15, 0.0f)) == 2u);            // an empty table
+    CHECK(ring(std::vector<float>(15, std::nanf(""))) == 2u);
+}
+
+TEST_CASE("FALD starfield AUTO: the span follows areaHi, 4..31 px") {
+    struct Span { float areaHi; uint32_t px; };
+    const float inf = std::numeric_limits<float>::infinity();
+    for (const Span& s : { Span{ 160, 12 }, Span{ 640, 25 }, Span{ 320, 17 }, Span{ 107, 10 }, Span{ 1024, 31 }, Span{ 961, 31 },
+                           Span{ 960, 30 }, Span{ 25, 5 }, Span{ 24.9f, 4 }, Span{ 12, 4 }, Span{ 0, 4 }, Span{ -5, 4 },
+                           Span{ 1.0e6f, 31 }, Span{ inf, 31 }, Span{ std::nanf(""), 4 } }) {
+        CAPTURE(s.areaHi);
+        CHECK(FaldStarSpan(s.areaHi) == s.px);
+    }
+}
+
+TEST_CASE("FALD starfield AUTO: the v1 defaults are recognised, any one number moved is not") {
+    CHECK(FaldStarIsV1Defaults(100.0f, 8, 40.0f, 160.0f, 2));
+    CHECK(FaldStarIsV1Defaults(100.0005f, 8, 39.9995f, 160.0005f, 2));   // an INI's rounding
+    CHECK_FALSE(FaldStarIsV1Defaults(120.0f, 8, 40.0f, 160.0f, 2));
+    CHECK_FALSE(FaldStarIsV1Defaults(100.0f, 4, 40.0f, 160.0f, 2));
+    CHECK_FALSE(FaldStarIsV1Defaults(100.0f, 8, 30.0f, 160.0f, 2));
+    CHECK_FALSE(FaldStarIsV1Defaults(100.0f, 8, 40.0f, 200.0f, 2));
+    CHECK_FALSE(FaldStarIsV1Defaults(100.0f, 8, 40.0f, 160.0f, 3));
+    CHECK_FALSE(FaldStarIsV1Defaults(std::nanf(""), 8, 40.0f, 160.0f, 2));
+}
+
+TEST_CASE("FALD starfield AUTO: the facts of a panel file, cached by the file's stamp") {
+    CHECK_FALSE(FaldStarPanelFactsFrom(FaldPanelParams{}).valid);        // params that were never loaded
+    Image im = Image::Valid();
+    FaldTempFile tf(L"test_fald_starfacts.bin");
+    _wremove(tf.path.c_str());
+    CHECK_FALSE(act::FaldStarFactsForFile(tf.path).valid);               // not there
+    CHECK_FALSE(act::FaldStarFactsForFile(L"").valid);
+
+    WriteBytes(tf.path, im.Bytes());
+    FaldPanelParams p; std::string err;
+    REQUIRE(LoadFaldPanelParams(tf.path, p, err));
+    const FaldStarPanelFacts want = FaldStarPanelFactsFrom(p);
+    REQUIRE(want.valid);
+    CHECK(want.cols == 2u); CHECK(want.rows == 2u); CHECK(want.latW == 160u); CHECK(want.latH == 90u);
+    CHECK(want.white == 1842.0f); CHECK(want.area0 == 1150.0f); CHECK(want.tmin == 0.001f);
+    CHECK(want.halfRing == 1u);                                          // reach 1: the whole light lies within ring 1
+    for (int again = 0; again < 2; again++) {
+        const FaldStarPanelFacts got = act::FaldStarFactsForFile(tf.path);
+        REQUIRE(got.valid);
+        CHECK(got.cols == want.cols); CHECK(got.latH == want.latH); CHECK(got.halfRing == want.halfRing);
+        CHECK(got.white == want.white); CHECK(got.area0 == want.area0); CHECK(got.tmin == want.tmin);
+    }
+    // re-exported in place, one curve entry longer: another size, so the stamp differs whatever the clock's resolution
+    im.SetF(13, 900.0f);
+    im.header[12] = 17;
+    im.curve.push_back(1.0f);
+    WriteBytes(tf.path, im.Bytes());
+    const FaldStarPanelFacts after = act::FaldStarFactsForFile(tf.path);
+    REQUIRE(after.valid);
+    CHECK(after.white == 900.0f);
+    // no longer a panel file: invalid, whatever was cached for the path
+    WriteBytes(tf.path, { 'n', 'o' });
+    CHECK_FALSE(act::FaldStarFactsForFile(tf.path).valid);
+    WriteBytes(tf.path, Image::Valid().Bytes());
+    const FaldStarPanelFacts back = act::FaldStarFactsForFile(tf.path);
+    CHECK(back.valid);
+    CHECK(back.white == 1842.0f);
+    _wremove(tf.path.c_str());
+    CHECK_FALSE(act::FaldStarFactsForFile(tf.path).valid);               // gone: no stale answer
 }
 
 TEST_CASE("FALD temporal drive state: settle pending and layer-idle reset (no D3D needed)") {
@@ -1787,7 +1973,7 @@ TEST_CASE("FALD loader: an exported panel file named by FALD_TEST_PANEL_FILE loa
 // against the dumped run times (the phase-locked grid's DLC twin) — the runs are paced by this machine's clock, not by a
 // display. Without the variable the case checks nothing. A `frame.rgba16f` next to
 // panel.bin (frame-sized RGBA half) replaces both frames (C12b: the boost's zone rule on a device).
-// FALD_TEST_WARP_STAR = 1 turns starfield balancing on at the FaldStarfieldSettings defaults. The dump reports the
+// FALD_TEST_WARP_STAR = 1 turns starfield balancing on at the FaldStarfieldSettings defaults, as CUSTOM. The dump reports the
 // starfield settings and zone fields (DLC tests/test_fald_zone_slices_warp.py runs it on a sliced lattice).
 TEST_CASE("FALD temporal modes on WARP: dumps for the DLC GPU-order twin (FALD_TEST_WARP_DIR)") {
     char* envDir = nullptr; size_t len = 0;
@@ -1825,7 +2011,7 @@ TEST_CASE("FALD temporal modes on WARP: dumps for the DLC GPU-order twin (FALD_T
     fs.enabled = true; fs.paramsPath = dir + L"/panel.bin";
     fs.coreMode = FALD_CORE_MODE_C;   // the always-on core off: this case holds the layer to its C reference
     fs.temporalMode = (unsigned int)mode; fs.clockParity = parity;
-    fs.star.enabled = star;                                        // at its defaults
+    fs.star.enabled = star; fs.star.autoTune = false;              // at its stored defaults, whatever the panel (CUSTOM)
     REQUIRE(FaldEnsureResources(&ctx, fs));
 
     // fullscreen triangle + an FP16 target standing in for the swapchain
@@ -2151,8 +2337,10 @@ TEST_CASE("FALD rows: starfield fields clamp to their ranges, views out of range
     CHECK(s.strength == 0.0f);
     CHECK(act::SetFaldStarField(s, act::FaldStarField::Spread, 9.0f));
     CHECK(s.targetSigma == 4.0f);
+    CHECK(s.autoTune);                                                          // none of these is a number AUTO governs
     CHECK(act::SetFaldStarField(s, act::FaldStarField::Keep, 25000.0f));
     CHECK(s.keepNits == 10000.0f);
+    CHECK_FALSE(s.autoTune);                                                    // KEEP set by the user: CUSTOM
     CHECK(act::SetFaldStarField(s, act::FaldStarField::Keep, std::nanf("")));
     CHECK(s.keepNits == 0.0f);                                                  // NaN = 0, as the classic rows
     CHECK(act::SetFaldStarField(s, act::FaldStarField::Reach, 3.6f));
@@ -2160,6 +2348,16 @@ TEST_CASE("FALD rows: starfield fields clamp to their ranges, views out of range
     CHECK(act::SetFaldStarField(s, act::FaldStarField::Reach, 99.0f));
     CHECK(s.evenReach == FALD_STAR_EVEN_REACH_MAX);
     CHECK_FALSE(act::SetFaldStarField(s, act::FaldStarField::Reach, (float)FALD_STAR_EVEN_REACH_MAX));
+    // REACH and KEEP mean CUSTOM even at the number already stored: the stored one was not the one in effect.
+    for (const act::FaldStarField field : { act::FaldStarField::Reach, act::FaldStarField::Keep }) {
+        FaldStarfieldSettings a;
+        REQUIRE(a.autoTune);
+        const float stored = field == act::FaldStarField::Reach ? (float)a.evenReach : a.keepNits;
+        CHECK(act::SetFaldStarField(a, field, stored));
+        CHECK_FALSE(a.autoTune);
+        CHECK(a.evenReach == 8u); CHECK(a.keepNits == 100.0f);
+        CHECK_FALSE(act::SetFaldStarField(a, field, stored));                   // now it is
+    }
     // Only the field asked for moves.
     const FaldStarfieldSettings d;
     FaldStarfieldSettings t;

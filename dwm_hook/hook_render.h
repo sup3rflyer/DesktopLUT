@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include "dwm_hook_config.h"
+#include "dwm_hook_selective_policy.h"
 
 // Forward declarations
 struct ID3D11Device;
@@ -23,12 +24,35 @@ struct LocalTonemapParams {
     bool lutOff;                // the host bypasses this monitor's 3D LUT (DwmHookSharedConfig::lutOffMask)
 };
 
-// Per-monitor HDR state detected via DXGI output enumeration
+// Per-monitor HDR state detected via DXGI output enumeration + DisplayConfig VidPn identity & V2 ext.
 struct MonitorHdrState {
     int left, top;
     bool isHdr;
     unsigned int bpc;
     unsigned int width, height;
+    // CP2 deterministic identity (DisplayConfig source/target LUID + IDs) & live V2 per-monitor settings:
+    uint32_t adapterLuidLow;
+    int32_t  adapterLuidHigh;
+    uint32_t vidPnSourceId;
+    uint32_t vidPnTargetId;
+    bool     identityValid;
+    uint32_t linkBpc;
+    uint32_t lutGen[2];
+    uint32_t policyFlags;
+    float    sdrWhiteNits;
+    float    debandStrength;
+    float    warmthMatrix[9];
+    uint32_t hostPid;
+};
+
+// Deterministic VidPn identity read from IOverlaySwapChain::vt[27]/vt[28]/vt[29] on 25H2.
+struct MonitorVidPnIdentity {
+    uint32_t adapterLuidLow;
+    int32_t  adapterLuidHigh;
+    uint32_t vidPnSourceId;
+    uint32_t vidPnTargetId;
+    bool     valid;
+    bool     targetValid;
 };
 
 // PQ OETF (CPU-side, for precomputing PQ values)
@@ -72,8 +96,18 @@ enum CtxPosMethod : int {
                           // (not a coin toss) — persisted as a pin and does not lower `confirmed`.
     CTXPOS_BEACON  = 9,   // identified positively: the host's identity-beacon colour was read from the
                           // context's back-buffer corner (ProbeBeacon). Authoritative; overrides pins.
+    CTXPOS_IDENTITY = 10, // deterministic 25H2 hardware identity: IOverlaySwapChain::vt[27]/vt[28]
+                          // (DisplayAdapterLuid + VidPnSourceId) matched DisplayConfig 1-to-1. Authoritative.
 };
 const char* CtxPosMethodName(int method);
+// The pure selective policy (shared/dwm_hook_selective_policy.h) names the same methods by value.
+static_assert((int)DWM_HOOK_ROUTING_UNKNOWN == CTXPOS_UNKNOWN && (int)DWM_HOOK_ROUTING_UNIQUE == CTXPOS_UNIQUE &&
+              (int)DWM_HOOK_ROUTING_BPC == CTXPOS_BPC && (int)DWM_HOOK_ROUTING_SCAN == CTXPOS_SCAN &&
+              (int)DWM_HOOK_ROUTING_PINNED == CTXPOS_PINNED && (int)DWM_HOOK_ROUTING_ORDER == CTXPOS_ORDER &&
+              (int)DWM_HOOK_ROUTING_LEGACY == CTXPOS_LEGACY && (int)DWM_HOOK_ROUTING_PROVISIONAL == CTXPOS_PROVISIONAL &&
+              (int)DWM_HOOK_ROUTING_REPLACED == CTXPOS_REPLACED && (int)DWM_HOOK_ROUTING_BEACON == CTXPOS_BEACON &&
+              (int)DWM_HOOK_ROUTING_IDENTITY == CTXPOS_IDENTITY,
+              "DwmHookRoutingMethod (dwm_hook_selective_policy.h) must mirror CtxPosMethod value for value");
 
 // Context position cache
 struct ContextPositionCache {
@@ -103,8 +137,13 @@ extern int g_numRoutingPins;
 extern bool g_routingPinsValid;     // pins were written by THIS dwm.exe for THIS monitors.dat topology
 extern bool g_routingConfirmed;     // host-set; the DLL clears it whenever it has to order-match
 void LoadRoutingPins();             // once at attach, after monitors.dat is loaded
-void SaveRoutingState();            // rewrite the file from the context cache
+void SetRoutingSaveEvent(HANDLE h); // monitor-thread wakeup for async routing-file saves off the present thread
+void FlushPendingRoutingSave();     // called by HostMonitorThreadBody: executes queued routing file I/O
 void ResetContextRouting();         // topology change: forget every context (they re-resolve on next present)
+
+// Loaded dwmcore.dll bounds (set by dllmain.cpp at attach) for validating indirect vtable calls under SEH.
+extern uintptr_t g_dwmcoreBase;
+extern uintptr_t g_dwmcoreEnd;
 
 // Identity beacon (host-painted corner colour per monitor; palette + classifier in dwm_hook_config.h).
 // Written by dllmain.cpp from every shared-config read (NOT debounced — a beacon session is short).
@@ -121,14 +160,87 @@ extern unsigned int g_hdrDitherOff;      // 1 = host turned the HDR output dithe
 extern std::atomic<unsigned int> g_mhcPreviewWantGen;
 // Standing MHC stages (DwmHookMhcStanding): the generation the host published (0 = none). Same rules.
 extern std::atomic<unsigned int> g_mhcStandingWantGen;
+// Global feature flags from DwmHookSharedConfigV2::ext.globalFlags (atomic for non-Present callers).
+extern std::atomic<uint32_t> g_sharedGlobalFlags;
 void ReleaseMhcPreviewMapping();         // the preview and standing blocks' views + handles (DLL_PROCESS_DETACH, after the hooks are off)
+void ReleaseTelemetryMapping();          // the telemetry view + handle (UninitializeStuff / detach)
+// Publish this injection's DwmHookSdrGammaStatus (with hookCaps, hook_sdr_gamma.h SetDwmHookAttachCaps) now, without
+// waiting for a monitor's first present. The attach worker only: it may wait for the telemetry lock.
+void PublishHookAttachStatus();
 void ReleaseBeaconProbes();              // staging textures (UninitializeStuff)
 
 // Monitor state functions
 bool IsMonitorHdr(int left, int top);
 void CacheContextPosition(void* context, int left, int top);                    // method left as-is / unknown
 void CacheContextPositionEx(void* context, int left, int top, int method);
+// Non-blocking thread-safe context position lookup (TryAcquireSRWLockShared); false if contended, unknown, or sentinel.
+bool TryLookupContextPosition(void* context, int& left, int& top);
 void GetMonitorPositionFromContext(void* context, int& left, int& top);
+// Non-blocking lookup that also says HOW the position was resolved (CtxPosMethod) and whether the host confirmed the
+// routing file at that moment (both read under the cache lock): the selective DirectFlip / MPO decisions take only an
+// authoritative position (DwmHookRoutingMethodIsAuthoritative). CTXLOOKUP_CONTENDED = the lock was busy (nothing read).
+enum CtxLookupResult : int { CTXLOOKUP_FOUND = 0, CTXLOOKUP_UNKNOWN = 1, CTXLOOKUP_CONTENDED = 2 };
+int TryLookupContextPositionEx(void* context, int& left, int& top, int& method, bool* routingConfirmed);
+// Selective iFlip active state (set by dllmain.cpp when vt[36] swaps are installed, cleared on restore;
+// RenderLUT honors DWM_HOOK_POLICY_VRR_PASSTHROUGH only while this is true).
+bool HookSelectiveIFlipActive();
+void HookSetSelectiveIFlipActive(bool on);
+
+// CP3 S2: per-overlay-context state for the selective DirectFlip refusal (dllmain.cpp SelectiveContextRefusesDirectFlip).
+// 16 lock-free slots (one atomic word each: context address + flags), so neither the present path nor a DirectFlip
+// check ever waits on another thread. Only fed while HookSelectiveIFlipActive().
+//   - Protected: the context's LAST present took DWM_HOOK_BYPASS_PROTECTED (hardware-protected / restricted content,
+//     from the Present hook's vt[7] check or the back buffer's MiscFlags in RenderLUT / ApplyLUTDirect). Such a
+//     context keeps its DirectFlip: protected content cannot be composed through the LUT anyway.
+//     RecordContextBypassTelemetry marks the present; SelectiveCtxEndPresent (the Present hook, after the apply)
+//     commits it, so "last present" means exactly one present.
+//   - Decision: the last uncontended decision, for a check whose own state read was contended.
+void SelectiveCtxEndPresent(void* context);
+bool SelectiveCtxLastPresentProtected(void* context);
+void SelectiveCtxStoreDecision(void* context, bool refuse);
+bool SelectiveCtxCachedDecision(void* context, bool* refuse);   // false = nothing cached for this context
+
+// CP3 S1: flip diagnostics of a 25H2 overlay context (change-gated log lines, never per present).
+// Read ONLY on the audited dwmcore.dll 10.0.26100.9168 (RSDS GUID 245D8635-5256-8E69-CD9C-8C4FD23F23D8, age 1,
+// SizeOfImage 0x42F000), confirmed from the LOADED module's own debug directory: these offsets were disassembled on
+// that build and nothing else; any other build reads nothing.
+struct DwmHookResolution;
+enum OverlayOscClass : uint8_t {
+    OSC_CLASS_NONE       = 0,   // no swap chain / vtable unreadable
+    OSC_CLASS_DDISPLAY   = 1,   // CDDisplaySwapChain
+    OSC_CLASS_LEGACY     = 2,   // CLegacySwapChain
+    OSC_CLASS_CONVERSION = 3,   // a conversion swap chain (told by its RTTI name, on change only)
+    OSC_CLASS_OTHER      = 4,   // any other vtable
+};
+struct OverlayCtxFlipState {
+    uint32_t    planeCaps;        // ctx+0x28
+    uint32_t    wddmVersion;      // ctx+0x4C30
+    uint8_t     conversionFlag;   // ctx+0x4C69
+    uint8_t     nativeIFlipCap;   // ctx+0x4C75
+    uint8_t     oscClass;         // OverlayOscClass (DD / Legacy by the audited vtable RVAs; refined on change)
+    uint8_t     dfInfoValid;      // ctx+0x4C28 held a readable DirectFlipInfo
+    const void* oscVtable;        // the output swap chain's vtable pointer
+    const void* directFlipInfo;   // ctx+0x4C28 (the raw pointer is logged, not compared: only its presence is)
+    uint32_t    dfState;          // DirectFlipInfo+0x30
+    uint32_t    dfKind;           // DirectFlipInfo+0x34
+    uint8_t     dfIFlip;          // DirectFlipInfo+0x6A
+    uint8_t     otmValid;         // OverlayTestMode / DisableIndependentFlip were readable
+    uint8_t     difValid;
+    int32_t     overlayTestMode;  // CCommonRegistryData::m_dwOverlayTestMode (live value)
+    int32_t     disableIFlip;     // CCommonRegistryData::m_fDisableIndependentFlip (live value)
+};
+// SEH-guarded, no C++ objects. False (nothing read) unless `res` names the audited build and dwmcore is loaded at
+// least that large. `res` carries the loaded module's own identity (dllmain.cpp fills it at attach).
+bool ReadOverlayCtxFlipState_25H2(const void* ctx, const void* osc, const DwmHookResolution* res, OverlayCtxFlipState* out);
+// Per-context last state (16 slots, LRU): logs ONE line when a compared field changed; rate-limited per context
+// (a flapping field is summarised as "+N changes suppressed" in the next line, the settled state still logged).
+void NoteOverlayCtxFlipState(const void* ctx, const OverlayCtxFlipState& st);
+// The live OverlayTestMode / DisableIndependentFlip globals the diagnostics read (dllmain.cpp resolves them; NULL
+// = not resolved / torn down).
+void SetOverlayCtxFlipDiagGlobals(const int* overlayTestMode, const int* disableIndependentFlip);
+// `res` names the audited build (and dwmcore is mapped at least that large): ReadOverlayCtxFlipState_25H2 would read.
+// For the attach worker's one decision, so the Present hook does not even call the reader on any other build.
+bool OverlayCtxFlipDiagSupported(const DwmHookResolution* res);
 
 // FALD live settings per monitor, mirrored out of DwmHookSharedConfig::faldFlags. Keyed by position
 // like the tonemap entries and refreshed in the same debounced pass, so a monitor that is briefly
@@ -166,6 +278,11 @@ bool RenderLUT(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagREC
 // A present of this context skipped RenderLUT: the clean copies of its monitor fed from dirty rects (the FALD layer's,
 // the dynamic-peak source) are stale (hook_render.cpp).
 void MarkContextCopiesStale(void* context);
+// Record a bypass telemetry sample for a context whose Present skipped RenderLUT (e.g. hardware-protected DRM).
+void RecordContextBypassTelemetry(void* context, uint32_t dxgiFmt, uint32_t bypassFlags);
 bool ApplyLUT(void* cOverlayContext, IDXGISwapChain* swapChain, struct tagRECT* rects, int numRects);
-bool ApplyLUTDirect(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagRECT* rects, int numRects);
+bool ApplyLUTDirect(void* cOverlayContext, ID3D11Texture2D* backBuffer, struct tagRECT* rects, int numRects,
+                    const MonitorVidPnIdentity* scId = NULL);
+bool ReadSwapChainIdentity_25H2(void* overlaySwapChain, MonitorVidPnIdentity& out);
+bool IsHardwareProtected_25H2(void* overlaySwapChain);
 ID3D11Texture2D* GetBackBuffer_25H2(void* overlaySwapChain);

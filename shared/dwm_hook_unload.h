@@ -102,6 +102,73 @@ inline bool DwmHookAddressInRanges(uintptr_t ip, const DwmHookCodeRange* ranges,
     return false;
 }
 
+inline bool DwmHookPointerMatchesAny(uintptr_t ptr, const uintptr_t* targets, int numTargets)
+{
+    for (int i = 0; i < numTargets; i++)
+        if (targets[i] != 0 && ptr == targets[i]) return true;
+    return false;
+}
+
+// Check whether a suspended thread's instruction pointer sits inside `ranges` OR (for vtable-slot hooks)
+// any general-purpose register holds one of our exact indirect call target entry addresses — closing the
+// preemption window between `mov reg, [vtable+slot]` and `call __guard_dispatch_icall_fptr`.
+inline bool DwmHookContextInRanges(const CONTEXT& ctx, const DwmHookCodeRange* ranges, int numRanges,
+                                   const uintptr_t* indirectTargets = nullptr, int numIndirectTargets = 0,
+                                   uintptr_t* outHit = nullptr, bool* outViaGpr = nullptr)
+{
+    if (outViaGpr) *outViaGpr = false;
+#if defined(_M_X64)
+    const uintptr_t ip = (uintptr_t)ctx.Rip;
+#elif defined(_M_ARM64)
+    const uintptr_t ip = (uintptr_t)ctx.Pc;
+#else
+    const uintptr_t ip = (uintptr_t)ctx.Eip;
+#endif
+    if (DwmHookAddressInRanges(ip, ranges, numRanges)) {
+        if (outHit) *outHit = ip;
+        return true;
+    }
+    if (indirectTargets && numIndirectTargets > 0) {
+#if defined(_M_X64)
+        const uintptr_t gprs[15] = {
+            (uintptr_t)ctx.Rax, (uintptr_t)ctx.Rcx, (uintptr_t)ctx.Rdx, (uintptr_t)ctx.Rbx,
+            (uintptr_t)ctx.Rbp, (uintptr_t)ctx.Rsi, (uintptr_t)ctx.Rdi,
+            (uintptr_t)ctx.R8,  (uintptr_t)ctx.R9,  (uintptr_t)ctx.R10, (uintptr_t)ctx.R11,
+            (uintptr_t)ctx.R12, (uintptr_t)ctx.R13, (uintptr_t)ctx.R14, (uintptr_t)ctx.R15
+        };
+        for (int r = 0; r < 15; r++) {
+            if (DwmHookPointerMatchesAny(gprs[r], indirectTargets, numIndirectTargets)) {
+                if (outHit) *outHit = gprs[r];
+                if (outViaGpr) *outViaGpr = true;
+                return true;
+            }
+        }
+#elif defined(_M_ARM64)
+        for (int r = 0; r < 31; r++) {
+            const uintptr_t v = (uintptr_t)ctx.X[r];
+            if (DwmHookPointerMatchesAny(v, indirectTargets, numIndirectTargets)) {
+                if (outHit) *outHit = v;
+                if (outViaGpr) *outViaGpr = true;
+                return true;
+            }
+        }
+#else
+        const uintptr_t gprs[7] = {
+            (uintptr_t)ctx.Eax, (uintptr_t)ctx.Ecx, (uintptr_t)ctx.Edx, (uintptr_t)ctx.Ebx,
+            (uintptr_t)ctx.Ebp, (uintptr_t)ctx.Esi, (uintptr_t)ctx.Edi
+        };
+        for (int r = 0; r < 7; r++) {
+            if (DwmHookPointerMatchesAny(gprs[r], indirectTargets, numIndirectTargets)) {
+                if (outHit) *outHit = gprs[r];
+                if (outViaGpr) *outViaGpr = true;
+                return true;
+            }
+        }
+#endif
+    }
+    return false;
+}
+
 constexpr int kDwmHookMaxFrozenThreads = 2048;   // dwm.exe runs a few dozen
 
 // What one look found (for the log line of a refusal: written while everything is frozen, read after).
@@ -116,8 +183,9 @@ enum class DwmHookUnseen : int {
 struct DwmHookLook {
     int threads = 0;                 // threads of this process that were suspended and looked at
     long count = 0;                  // the gate, read while they stood still
-    unsigned long insideTid = 0;     // a thread whose instruction pointer was in the ranges (the last one found)
+    unsigned long insideTid = 0;     // a thread whose RIP or GPR matched our code/indirect target (last found)
     uintptr_t insideIp = 0;
+    bool insideViaGpr = false;       // true when matched via GPR indirect target rather than RIP
     DwmHookUnseen unseen = DwmHookUnseen::None;   // why the look is not complete (the last reason)
     unsigned long unseenTid = 0;
     unsigned long unseenError = 0;
@@ -130,7 +198,8 @@ struct DwmHookLook {
 // nothing: a suspended thread may hold the heap's or the CRT's lock. No logging in here.
 // One caller at a time (the static buffers): the DLL's unload thread, or DllMain under the loader lock.
 inline int DwmHookThreadsOutside(const DwmHookCodeRange* ranges, int numRanges, const DwmHookCallGate* gate,
-                                 DwmHookLook* look = nullptr)
+                                 DwmHookLook* look = nullptr,
+                                 const uintptr_t* indirectTargets = nullptr, int numIndirectTargets = 0)
 {
     DwmHookLook local;
     DwmHookLook& info = look ? *look : local;
@@ -208,23 +277,19 @@ inline int DwmHookThreadsOutside(const DwmHookCodeRange* ranges, int numRanges, 
         held[numHeld++] = t;
         // (GetThreadContext also waits until the suspension has taken effect: SuspendThread alone may return while
         // the thread still runs.)
-        CONTEXT ctx;
-        ctx.ContextFlags = CONTEXT_CONTROL;
+        alignas(16) CONTEXT ctx = {};
+        ctx.ContextFlags = CONTEXT_CONTROL | (indirectTargets && numIndirectTargets > 0 ? CONTEXT_INTEGER : 0);
         if (!GetThreadContext(t, &ctx)) {
             unseen(DwmHookUnseen::Context, tids[i], GetLastError());
             continue;
         }
-#if defined(_M_X64)
-        const uintptr_t ip = (uintptr_t)ctx.Rip;
-#elif defined(_M_ARM64)
-        const uintptr_t ip = (uintptr_t)ctx.Pc;
-#else
-        const uintptr_t ip = (uintptr_t)ctx.Eip;
-#endif
-        if (DwmHookAddressInRanges(ip, ranges, numRanges)) {
+        uintptr_t hitAddr = 0;
+        bool viaGpr = false;
+        if (DwmHookContextInRanges(ctx, ranges, numRanges, indirectTargets, numIndirectTargets, &hitAddr, &viaGpr)) {
             inside = true;
             info.insideTid = tids[i];
-            info.insideIp = ip;
+            info.insideIp = hitAddr;
+            info.insideViaGpr = viaGpr;
         }
     }
     // Everything that could change the count is stopped: read it now.

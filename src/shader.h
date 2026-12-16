@@ -59,7 +59,8 @@ struct alignas(16) OverlayLutParamsCB {
     // Row 36
     float sdrWhiteScRGB;
     float sdrWhiteScRGBRcp;
-    float _pad[2];
+    uint32_t featureFlags; // CP4: bit 0 = ACM wide-gamut residual, bit 1 = BT.2390 ICtCp chroma scale (0 = legacy bit-exact)
+    float _pad;
 };
 static_assert(sizeof(OverlayLutParamsCB) == 592, "OverlayLutParamsCB must match HLSL cbuffer LUTParams (592 bytes)");
 static_assert(offsetof(OverlayLutParamsCB, primariesRow0) == 12 * sizeof(float), "primariesRow0 offset mismatch");
@@ -189,6 +190,8 @@ cbuffer LUTParams : register(b0) {
     float4 mhcPreviewRow2;         // w = reserved
     float sdrWhiteScRGB;           // Desktop gamma reference white: Windows SDR white level / 80 (scRGB units)
     float sdrWhiteScRGBRcp;        // 1 / sdrWhiteScRGB (CPU-computed: exactly 1.0 at 80 nits)
+    uint overlayFeatureFlags;      // CP4: bit 0 = ACM wide-gamut residual, bit 1 = BT.2390 ICtCp chroma scale
+    float _padRow36;
 };
 
 Texture2D<float4> captureTexture : register(t0);
@@ -486,7 +489,12 @@ float3 ApplyTonemappingICtCp(float3 ictcp) {
     // (BT.2390 has a singularity at source=target: KS=1.0 causes division by zero)
     // Clipping I in ICtCp preserves chromaticity (CT/CP unchanged) — reduces brightness only
     if (headroom <= 0.0f) {
-        ictcp.x = min(ictcp.x, pqTgtPeak);
+        float I_clipped = min(ictcp.x, pqTgtPeak);
+        if ((overlayFeatureFlags & 2u) != 0u) {
+            float chromaScale = (I > 1e-6f) ? min(I_clipped / I, I / max(I_clipped, 1e-6f)) : 1.0f;
+            return float3(I_clipped, ictcp.y * chromaScale, ictcp.z * chromaScale);
+        }
+        ictcp.x = I_clipped;
         return ictcp;
     }
 
@@ -530,7 +538,11 @@ float3 ApplyTonemappingICtCp(float3 ictcp) {
         I_mapped = lerp(min(I, pqTgtPeak), I_mapped, blend);
     }
 
-    // Return with CT/CP unchanged - hue and saturation preserved!
+    // Optional ITU-R BT.2390 Annex 5 (§5.4.1) two-sided ICtCp chroma scaling across all ICtCp curves.
+    if ((overlayFeatureFlags & 2u) != 0u) {
+        float chromaScale = (I > 1e-6f) ? min(I_mapped / I, I / max(I_mapped, 1e-6f)) : 1.0f;
+        return float3(I_mapped, ictcp.y * chromaScale, ictcp.z * chromaScale);
+    }
     return float3(I_mapped, ictcp.y, ictcp.z);
 }
 
@@ -816,16 +828,25 @@ R"(
         // ═══════════════════════════════════════════════════════════════════════
         // STAGE 1-2: Input handling + primaries (mode-dependent)
         // ═══════════════════════════════════════════════════════════════════════
+        float3 acmResidual = float3(0.0f, 0.0f, 0.0f);
         if (isFP16SDR > 0.5) {
             // ACM: input is linear scRGB - primaries correction in native linear
             if (useManualCorrection > 0.5) {
                 float3x3 mat = float3x3(primariesRow0.xyz, primariesRow1.xyz, primariesRow2.xyz);
-                input = max(mul(mat, input), 0.0);
+                input = mul(mat, input);
+                if ((overlayFeatureFlags & 1u) == 0u) input = max(input, 0.0);
             }
-            // Encode to sRGB for shared gamma-space operations
-            // Using proper sRGB OETF (not gamma 2.2) so control points match
-            // Legacy SDR's native sRGB encoding — labels are correct for both paths
-            input = saturate(sRGB_OETF3(max(input, 0.0)));
+            if ((overlayFeatureFlags & 1u) != 0u) {
+                float3 safeIn = (abs(input) < 1e30f) ? input : float3(0.0f, 0.0f, 0.0f);
+                float3 clamped = saturate(safeIn);
+                acmResidual = safeIn - clamped;
+                input = saturate(sRGB_OETF3(clamped));
+            } else {
+                // Encode to sRGB for shared gamma-space operations
+                // Using proper sRGB OETF (not gamma 2.2) so control points match
+                // Legacy SDR's native sRGB encoding — labels are correct for both paths
+                input = saturate(sRGB_OETF3(max(input, 0.0)));
+            }
         } else {
             // Legacy: input is sRGB-encoded from framebuffer
             if (useManualCorrection > 0.5) {
@@ -870,9 +891,10 @@ R"(
         if (mhcPreview) {
             float3x3 mm = float3x3(mhcPreviewRow0.xyz, mhcPreviewRow1.xyz, mhcPreviewRow2.xyz);
             float3 lin;
-            if (isFP16SDR > 0.5)
-                lin = sdrIdle ? color.rgb : sRGB_EOTF3(max(corrected, 0.0));
-            else {
+            if (isFP16SDR > 0.5) {
+                // Match hook_shader.h: feed wide-gamut residual INTO DlutMhcScanout (never add it a second time after).
+                lin = sdrIdle ? color.rgb : (sRGB_EOTF3(max(corrected, 0.0)) + acmResidual);
+            } else {
                 float3 w = saturate(corrected);
                 lin = float3(DlutMhcSrgbEotf(w.r), DlutMhcSrgbEotf(w.g), DlutMhcSrgbEotf(w.b));
             }
@@ -901,7 +923,7 @@ R"(
                     float3 w = saturate(dithered);
                     dithered = float3(DlutMhcSrgbEotf(w.r), DlutMhcSrgbEotf(w.g), DlutMhcSrgbEotf(w.b));
                 } else {
-                    dithered = sRGB_EOTF3(max(dithered, 0.0));
+                    dithered = sRGB_EOTF3(max(dithered, 0.0)) + acmResidual;
                 }
             }
         }

@@ -16,6 +16,7 @@
 #include "mhc.h"
 #include "mhc_preview.h"
 #include "gui_mhc.h"
+#include "dwm_inject.h"
 #include "fald.h"
 #include "../shared/hdr_dither.h"  // DlutHdrDitherLsb
 #include "../shared/peak_detect.h"
@@ -412,8 +413,16 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
     // The SDR white level is written from the GUI thread; comparing against the value last written keeps a
     // change from being lost to a concurrent cbDirty clear (a static monitor would never re-dirty the buffer).
     const float curSdrWhiteNits = ctx->sdrWhiteNits.load();
+    const unsigned int curLinkBpc = ctx->linkBpc;
+    const bool curAcmWide = g_dwmHookAcmWideResidual.load();
+    const bool curBt2390Chroma = g_dwmHookBt2390ChromaScale.load();
+    // M3: lock-free, syscall-free cached splice verdict on the overlay render thread (never open kernel events or
+    // snapshot processes per frame), and only consult when HDR desktop gamma is actually enabled.
+    const bool curSdrGammaSpliced = (ctx->isHDREnabled && curGamma) ? IsDwmSdrGammaSplicedCached() : false;
     if (curGamma != ctx->lastDesktopGamma || curTetrahedral != ctx->lastTetrahedralInterp
-        || curHdrDither != ctx->lastHdrDither || curSdrWhiteNits != ctx->lastSdrWhiteNits) {
+        || curHdrDither != ctx->lastHdrDither || curSdrWhiteNits != ctx->lastSdrWhiteNits
+        || curLinkBpc != ctx->lastLinkBpc || curAcmWide != ctx->lastAcmWideResidual
+        || curBt2390Chroma != ctx->lastBt2390ChromaScale || curSdrGammaSpliced != ctx->lastSdrGammaSpliced) {
         ctx->cbDirty = true;
     }
 
@@ -443,7 +452,7 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
         // Suppress shader corrections when MHC ICC profile handles them at GPU scanout
         bool mhcPrim = ctx->isHDREnabled ? ctx->hdrMhcPrimariesActive.load() : ctx->sdrMhcPrimariesActive.load();
         bool mhcGs = ctx->isHDREnabled ? ctx->hdrMhcGrayscaleActive.load() : ctx->sdrMhcGrayscaleActive.load();
-        cb.desktopGamma = (ctx->isHDREnabled && g_desktopGammaMode.load() && !mhcGs && !ctx->editHeld) ? 1.0f : 0.0f;
+        cb.desktopGamma = (ctx->isHDREnabled && curGamma && !mhcGs && !ctx->editHeld && !curSdrGammaSpliced) ? 1.0f : 0.0f;
         cb.tetrahedralInterp = curTetrahedral ? 1.0f : 0.0f;
         cb.usePassthrough = ctx->usePassthrough ? 1.0f : 0.0f;
         // Select color correction based on HDR state
@@ -571,11 +580,15 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
         cb.grayscaleICtCp = useICtCp ? 1.0f : 0.0f;
         // Live edit preview (mhc_preview.h): the stage this context pulled, in the mode it is for.
         const bool mhcPreview = ctx->mhcPreviewOn && ctx->mhcPreviewHdr == ctx->isHDREnabled;
-        // HDR output dither after the LUT (shared/hdr_dither.h): +-1 LSB of 10-bit PQ, TPDF; 0 = off
+        // HDR output dither after the LUT (shared/hdr_dither.h): +-1 LSB of 10-bit PQ (1/1023) on every link depth.
+        // The link depth is passed, but a 12-bpc link alone never selects 1/4095 (the link is not the panel: a
+        // 12-bit HDMI link often feeds a 10-bit panel); that needs confirmed12BitPanel, which is not passed here.
+        // 0 = off
         cb.hdrDitherLsb = DlutHdrDitherLsb(ctx->isHDREnabled,
                                            cb.usePassthrough < 0.5f || cb.tonemapEnabled > 0.5f || cb.useManualCorrection > 0.5f
                                                || cb.grayscaleEnabled > 0.5f || cb.desktopGamma > 0.5f || mhcPreview,
-                                           g_hdrDither.load());
+                                           curHdrDither,
+                                           curLinkBpc > 0u ? curLinkBpc : 10u);
         // Rows 33-35: the preview's as-applied matrix rows; .w = on, LUT entries, reserved.
         for (int col = 0; col < 3; col++) {
             cb.mhcPreviewRow0[col] = ctx->mhcPreviewMatrix[0 * 3 + col];
@@ -585,12 +598,15 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
         cb.mhcPreviewRow0[3] = mhcPreview ? 1.0f : 0.0f;
         cb.mhcPreviewRow1[3] = (float)ctx->mhcPreviewLutSize;
         cb.mhcPreviewRow2[3] = 0.0f;
-        // Row 36: desktop gamma reference white in scRGB units + its reciprocal
+        // Row 36: desktop gamma reference white in scRGB units + its reciprocal + CP4 shader feature flags
         const float sdrWhiteScRGB = curSdrWhiteNits / 80.0f;
         cb.sdrWhiteScRGB = sdrWhiteScRGB;
         cb.sdrWhiteScRGBRcp = 1.0f / sdrWhiteScRGB;
-        cb._pad[0] = 0.0f;
-        cb._pad[1] = 0.0f;
+        uint32_t ovFlags = 0u;
+        if (curAcmWide) ovFlags |= 1u;
+        if (curBt2390Chroma) ovFlags |= 2u;
+        cb.featureFlags = ovFlags;
+        cb._pad = 0.0f;
         std::memcpy(mapped.pData, &cb, sizeof(cb));
         g_context->Unmap(g_constantBuffer, 0);
         {
@@ -605,6 +621,10 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
         ctx->lastSdrWhiteNits = curSdrWhiteNits;
         ctx->lastTetrahedralInterp = curTetrahedral;
         ctx->lastHdrDither = curHdrDither;
+        ctx->lastLinkBpc = curLinkBpc;
+        ctx->lastAcmWideResidual = curAcmWide;
+        ctx->lastBt2390ChromaScale = curBt2390Chroma;
+        ctx->lastSdrGammaSpliced = curSdrGammaSpliced;
     } else {
         // Map failed — keep cbDirty set so we retry next frame.
         ctx->cbDirty = true;
@@ -624,13 +644,24 @@ void RenderMonitor(MonitorContext* ctx, FramePacer* fp, bool bufferActive) {
         // Create peak resources on first use
         if (!ctx->peakTexture) {
             CreatePeakDetectionResources(ctx);
+            ctx->lastPeakDispatchQpc = 0;
         }
 
         if (ctx->peakTexture && ctx->peakUAV && ctx->peakRawUAV && g_peakSmoothCS) {
-            // Pass 1: dense reduction (every 4th pixel) -> raw max; pass 2: temporal smoothing -> PQ peak.
-            DispatchPeakDetection(g_context, g_peakDetectCS, g_peakSmoothCS, g_peakCB, ctx->captureSRV,
-                                  ctx->peakUAV, ctx->peakRawUAV, (unsigned)ctx->width, (unsigned)ctx->height,
-                                  nullptr, ctx->peakArgsUAV);   // + did the peak move (the FALD layer's frameChanged word)
+            // Pass 1: dense reduction (every 4th pixel) -> raw max; pass 2: Hz-independent temporal smoothing -> PQ peak.
+            LARGE_INTEGER nowQpc = {}, freqQpc = {};
+            QueryPerformanceCounter(&nowQpc);
+            QueryPerformanceFrequency(&freqQpc);
+            double dtSec = 0.0;
+            if (ctx->lastPeakDispatchQpc > 0 && freqQpc.QuadPart > 0 && nowQpc.QuadPart > ctx->lastPeakDispatchQpc) {
+                dtSec = (double)(nowQpc.QuadPart - ctx->lastPeakDispatchQpc) / (double)freqQpc.QuadPart;
+            }
+            const PeakParams pp = PeakParamsForDt(dtSec);
+            if (DispatchPeakDetection(g_context, g_peakDetectCS, g_peakSmoothCS, g_peakCB, ctx->captureSRV,
+                                      ctx->peakUAV, ctx->peakRawUAV, (unsigned)ctx->width, (unsigned)ctx->height,
+                                      &pp, ctx->peakArgsUAV)) {
+                ctx->lastPeakDispatchQpc = nowQpc.QuadPart;
+            }
 
             // Double-buffered peak readback: copy to staging[N], read staging[N-1] from previous frame.
             // This avoids GPU pipeline stalls by reading data that's guaranteed to be ready.

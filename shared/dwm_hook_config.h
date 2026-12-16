@@ -5,6 +5,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>  // offsetof
+#include <wchar.h>   // swprintf_s
 
 #define DWM_HOOK_CONFIG_NAME  L"Global\\DesktopLUT_DwmHook_Config"
 #define MAX_DWM_HOOK_MONITORS 8
@@ -494,6 +495,213 @@ struct DwmHookFaldPanelBlob {
 #pragma pack(pop)
 static_assert(sizeof(DwmHookFaldPanelBlob) == 48, "DwmHookFaldPanelBlob layout");
 static_assert(offsetof(DwmHookFaldPanelBlob, ackGen) == 32, "DwmHookFaldPanelBlob layout");
+
+// ---------------------------------------------------------------------------
+// Config V2 Extension — appended AFTER frozen DwmHookSharedConfigEx (offset 1504)
+// ---------------------------------------------------------------------------
+// Keeps DwmHookSharedConfig (464 B) and DwmHookSharedConfigEx (1504 B, layoutVersion 1)
+// byte-identical so any older resident DLL continues reading head + FALD tuning tail safely.
+// Written inside the SAME head seqlock (ex.head.version), so head + tail + ext are snapshotted atomically.
+#define DWM_HOOK_EXT_MAGIC   0x32454D44u   // 'DME2'
+#define DWM_HOOK_EXT_VERSION 1u
+
+// Per-monitor policyFlags bits (0 = default/legacy behavior):
+#define DWM_HOOK_POLICY_NEEDS_COMPOSITION    0x00000001u  // CP3: monitor requires DWM composition (selective iFlip/VRR)
+#define DWM_HOOK_POLICY_VRR_PASSTHROUGH      0x00000002u  // CP3: dynamic per-window VRR passthrough active on this monitor
+// 0x00000004u reserved (process-wide SDR Gamma 2.2 lives in DWM_HOOK_GLOBAL_SDR_GAMMA22_HOOK)
+#define DWM_HOOK_POLICY_ACM_WIDE_RESIDUAL    0x00000008u  // CP4: ACM SDR wide-gamut residual preservation
+#define DWM_HOOK_POLICY_BT2390_CHROMA_SCALE  0x00000010u  // CP4: BT.2390 Annex 5 ICtCp chroma scaling
+#define DWM_HOOK_POLICY_DEBAND               0x00000020u  // CP5: dirty-rect-safe FP16 debanding
+#define DWM_HOOK_POLICY_WARMTH               0x00000040u  // CP5: CAT16 perceptual circadian matrix
+#define DWM_HOOK_POLICY_ANALYSIS_SHIFT       8u           // CP5: bits 8-11: 0=off, 1=heatmap, 2=gamut, 3=zebra
+#define DWM_HOOK_POLICY_ANALYSIS_MASK        0x00000F00u
+
+// Global feature flags (DwmHookSharedConfigExt::globalFlags, 0 = legacy behavior):
+#define DWM_HOOK_GLOBAL_SELECTIVE_IFLIP      0x00000001u  // CP3: per-monitor vt[36] selective iFlip active
+#define DWM_HOOK_GLOBAL_SELECTIVE_MPO        0x00000002u  // CP3: experimental selective MPO promotion
+#define DWM_HOOK_GLOBAL_SDR_GAMMA22_HOOK     0x00000004u  // CP4: per-surface SDR 2.2 gamma (CreatePixelShader + live notifier eviction)
+// 0x00000008u reserved for future software-cursor enforcement
+#define DWM_HOOK_GLOBAL_SDR_GAMMA22_ACM_GUARD 0x00000010u // CP4: mixed HDR + ACM SDR guard (apply 2.2 only when SDRBoost > 1.001)
+#define DWM_HOOK_GLOBAL_SDR_GAMMA22_ARM_ONLY  0x00000020u // CP4: arm CreatePixelShader + live eviction at attach without latching ON (calibration/pause/arming)
+
+#pragma pack(push, 4)
+struct DwmHookMonitorExt {
+    uint32_t adapterLuidLow;         // DisplayConfig sourceInfo.adapterId.LowPart
+    int32_t  adapterLuidHigh;        // DisplayConfig sourceInfo.adapterId.HighPart
+    uint32_t vidPnSourceId;          // DisplayConfig sourceInfo.id (matches IOverlaySwapChain::vt[28])
+    uint32_t vidPnTargetId;          // DisplayConfig targetInfo.id (matches IOverlaySwapChain::vt[29])
+    uint32_t identityValid;          // 1 = LUID + VidPnSourceId valid (deterministic 25H2 matching)
+    uint32_t linkBpc;                // Active wire bits-per-color (8, 10, 12; 0 = unknown/default 10)
+    uint32_t lutGen[2];              // Hot 3D LUT delivery generation: [0]=SDR, [1]=HDR (0 = staged at attach)
+    uint32_t policyFlags;            // DWM_HOOK_POLICY_*
+    float    sdrWhiteNits;           // Windows SDR content white level on this display (default 80.0)
+    float    debandStrength;         // FP16 deband strength (0..1)
+    float    warmthMatrix[9];        // Row-major 3x3 linear CAT16 circadian matrix (identity when off)
+    uint32_t _reserved[4];           // Zero-filled for future growth
+};
+static_assert(sizeof(DwmHookMonitorExt) == 96, "DwmHookMonitorExt must be 96 bytes");
+
+struct DwmHookSharedConfigExt {
+    uint32_t magic;                  // DWM_HOOK_EXT_MAGIC
+    uint32_t version;                // DWM_HOOK_EXT_VERSION
+    uint32_t entryBytes;             // sizeof(DwmHookMonitorExt)
+    uint32_t globalFlags;            // DWM_HOOK_GLOBAL_*
+    DwmHookMonitorExt mon[MAX_DWM_HOOK_MONITORS];
+};
+static_assert(sizeof(DwmHookSharedConfigExt) == 16 + 96 * MAX_DWM_HOOK_MONITORS, "DwmHookSharedConfigExt layout");
+
+struct DwmHookSharedConfigV2 {
+    DwmHookSharedConfigEx  ex;       // offset 0..1504: frozen v1 head + FALD tuning tail
+    DwmHookSharedConfigExt ext;      // offset 1504..2288: deterministic identity, hot LUT gens, per-monitor policies
+};
+static_assert(offsetof(DwmHookSharedConfigV2, ext) == sizeof(DwmHookSharedConfigEx), "V2 ext must immediately follow Ex");
+static_assert(sizeof(DwmHookSharedConfigV2) == sizeof(DwmHookSharedConfigEx) + sizeof(DwmHookSharedConfigExt), "V2 layout");
+#pragma pack(pop)
+
+// ---------------------------------------------------------------------------
+// Hot 3D LUT live delivery (zero DLL re-injection, mirrors DwmHookFaldPanelBlob)
+// ---------------------------------------------------------------------------
+// Host writes a new immutable named section per generation, then publishes gen in ext.mon[i].lutGen[isHdr].
+// DLL opens the section on the next Present of that monitor, validates all floats, creates a new ID3D11Texture3D
+// + SRV (or clears the slot if lutSize == 0), atomically swaps it in, and writes ackStatus + ackGen.
+#define DWM_HOOK_LUT_BLOB_NAME_FMT   L"Global\\DesktopLUT_DwmHook_LutBlob_%lu_%lu"  // host pid, generation
+#define DWM_HOOK_LUT_LIVE_EVENT      L"Global\\DesktopLUT_DwmHook_LutLive"
+#define DWM_HOOK_LUT_BLOB_MAGIC      0x4254554Cu   // 'LUTB'
+#define DWM_HOOK_LUT_MAX_BYTES       ((32u << 20) + 64u)  // 128^3 * 16 B + header
+
+#define DWM_HOOK_LUT_ACK_NONE        0u
+#define DWM_HOOK_LUT_ACK_APPLIED     1u
+#define DWM_HOOK_LUT_ACK_REFUSED     2u
+#define DWM_HOOK_LUT_ACK_CLEARED     3u
+
+#pragma pack(push, 4)
+struct DwmHookLutBlob {
+    uint32_t magic;                  // DWM_HOOK_LUT_BLOB_MAGIC
+    uint32_t headerBytes;            // sizeof(DwmHookLutBlob) == 48
+    uint32_t gen;                    // host-wide generation (> 0)
+    int32_t  left, top;              // monitor match key
+    uint32_t isHdr;                  // 0 = SDR, 1 = HDR
+    uint32_t lutSize;                // 0 = clear LUT; else 2..128
+    uint32_t payloadBytes;           // 0 when lutSize == 0; else lutSize^3 * 16 (float32 RGBA)
+    volatile uint32_t ackGen;        // written by DLL (InterlockedExchange) after ackStatus
+    volatile uint32_t ackStatus;     // DWM_HOOK_LUT_ACK_*
+    uint32_t _reserved[2];
+};
+#pragma pack(pop)
+static_assert(sizeof(DwmHookLutBlob) == 48, "DwmHookLutBlob layout");
+static_assert(offsetof(DwmHookLutBlob, ackGen) == 32, "DwmHookLutBlob ackGen offset");
+
+// ---------------------------------------------------------------------------
+// Positive per-monitor hook telemetry, DLL -> host (per-slot seqlock, zero-syscall steady state)
+// ---------------------------------------------------------------------------
+// Host creates the section beside FaldStatus (SectionShared). DLL opens once lazily and updates each
+// monitor's slot under a per-slot odd/even seqlock inside Present so the host (and ETW bypass detector)
+// has positive, tear-free proof of whether the hook is actively shading every configured display.
+#define DWM_HOOK_TELEMETRY_NAME      L"Global\\DesktopLUT_DwmHook_Telemetry"
+#define DWM_HOOK_TELEMETRY_MAGIC     0x4D4C5444u   // 'DTLM'
+#define DWM_HOOK_TELEMETRY_VERSION   1u
+// Persistent per-dwm.exe-PID kernel marker created by DwmHook.dll on the first BoostSDRLuminance splice
+// and intentionally never closed inside dwm.exe so the host accurately detects a live splice across restarts.
+#define DWM_HOOK_SDR_GAMMA_SPLICED_FMT L"Global\\DesktopLUT_DwmHook_SdrGammaSpliced_%lu"
+static inline void DwmHookSdrGammaSplicedEventName(uint32_t dwmPid, wchar_t* out, size_t cap) {
+    if (!out || cap == 0) return;
+    swprintf_s(out, cap, DWM_HOOK_SDR_GAMMA_SPLICED_FMT, (unsigned long)dwmPid);
+}
+
+#define DWM_HOOK_BYPASS_NONE         0x00000000u
+#define DWM_HOOK_BYPASS_PROTECTED    0x00000001u   // hardware-protected / DRM restricted surface
+#define DWM_HOOK_BYPASS_FOREIGN_DEV  0x00000002u   // multi-GPU foreign ID3D11Device
+#define DWM_HOOK_BYPASS_NO_WORK      0x00000004u   // no active LUT / TM / FALD / MHC stage
+#define DWM_HOOK_BYPASS_UNSUP_FMT    0x00000008u   // unsupported back-buffer DXGI format
+#define DWM_HOOK_BYPASS_VRR_SUSPEND  0x00000010u   // CP3: per-window VRR passthrough active
+
+#pragma pack(push, 4)
+struct DwmHookMonitorTelemetry {
+    volatile uint32_t seq;           // Odd while DLL writes this slot; even when stable (host seqlock)
+    int32_t  left, top;              // Monitor desktop origin
+    uint32_t adapterLuidLow;         // Matched VidPn adapter LUID low
+    int32_t  adapterLuidHigh;        // Matched VidPn adapter LUID high
+    uint32_t vidPnSourceId;          // Matched VidPn source ID
+    uint32_t vidPnTargetId;          // Matched VidPn target ID
+    uint32_t dxgiFormat;             // Last observed back-buffer DXGI_FORMAT
+    uint16_t colorMode;              // 0=SDR, 1=HDR, 2=ACM SDR
+    uint16_t routingMethod;          // CtxPosMethod (10 = deterministic VidPn identity)
+    uint32_t bypassFlags;            // DWM_HOOK_BYPASS_* bitmask on last Present
+    uint32_t appliedLutGen[2];       // Last applied hot LUT generation [0]=SDR, [1]=HDR
+    volatile uint32_t presentCount;  // Monotonic count of Presents seen by hook
+    volatile uint32_t lutDrawnCount; // Monotonic count of Presents where LUT/TM/MHC pass drew
+    volatile uint32_t faldDrawnCount;// Monotonic count of Presents where FALD ran
+    volatile uint32_t lastTickMs;    // GetTickCount() of last Present (user-mode KUSER_SHARED_DATA, ~2 ns)
+};
+static_assert(sizeof(DwmHookMonitorTelemetry) == 64, "DwmHookMonitorTelemetry must be 64 bytes (cache-line sized)");
+
+// Capability / state bits packed into DwmHookTelemetryBlock::sdrGammaHookArmed (nonzero == armed for legacy readers).
+#define DWM_HOOK_SDR_GAMMA_FLAG_ARMED      0x00000001u   // ID3D11Device::CreatePixelShader detour installed
+#define DWM_HOOK_SDR_GAMMA_FLAG_LIVE_AVAIL 0x00000002u   // RSDS-verified two-phase resource-list live eviction ready
+#define DWM_HOOK_SDR_GAMMA_FLAG_LATCHED    0x00000004u   // render-thread splice latch is ON
+#define DWM_HOOK_SDR_GAMMA_FLAG_ACM_GUARD  0x00000008u   // HDR-only (SDRBoost > 1.001) template latched for mixed ACM SDR
+
+// CP4 live-eviction sweep result codes (DwmHookSdrGammaStatus::lastResult).
+enum DwmHookSdrGammaSweepResult : uint32_t {
+    DWM_HOOK_SDR_SWEEP_NONE         = 0,
+    DWM_HOOK_SDR_SWEEP_OK           = 1,
+    DWM_HOOK_SDR_SWEEP_BUSY         = 2,   // g_DeviceManager CS contended — retry next present
+    DWM_HOOK_SDR_SWEEP_ABORT_PHASE1 = 3,   // read-only validation anomaly — zero mutations performed
+    DWM_HOOK_SDR_SWEEP_FAULT_PHASE2 = 4,   // SEH fault in phase 2 — further sweeps halted
+    DWM_HOOK_SDR_SWEEP_NO_CAP       = 5,   // live eviction unavailable (passive CreatePixelShader fallback)
+};
+
+#define DWM_HOOK_SDR_STATUS_MAGIC   0x34504344u   // 'DCP4'
+#define DWM_HOOK_SDR_STATUS_VERSION 1u
+
+// Attach-time DLL installation flags packed into DwmHookSdrGammaStatus::hookCaps (0 = older DLL / unknown).
+#define DWM_HOOK_CAP_KNOWN               0x00000001u   // DLL populates hookCaps
+#define DWM_HOOK_CAP_COMPOSITION_PATCHES 0x00000002u   // DirectFlip / OverlayTestMode / DisableIndependentFlip patches installed
+#define DWM_HOOK_CAP_SELECTIVE_IFLIP     0x00000004u   // CP3 per-monitor vt[36] Selective iFlip installed
+#define DWM_HOOK_CAP_SELECTIVE_MPO       0x00000008u   // CP3 experimental Selective MPO installed
+
+struct DwmHookTelemetryBlock {
+    uint32_t magic;                  // DWM_HOOK_TELEMETRY_MAGIC
+    uint32_t version;                // DWM_HOOK_TELEMETRY_VERSION
+    volatile uint32_t dwmPid;        // Writer dwm.exe PID
+    volatile uint32_t activeSlots;   // Number of populated slots (0..MAX_DWM_HOOK_MONITORS)
+    DwmHookMonitorTelemetry slots[MAX_DWM_HOOK_MONITORS];
+    volatile uint32_t sdrGammaSpliceCount; // CP4: >0 while rewritten BoostSDRLuminance pixel shaders are active
+    volatile uint32_t sdrGammaHookArmed;   // CP4: DWM_HOOK_SDR_GAMMA_FLAG_* bitmask (bit 0 = CreatePixelShader detour armed)
+};
+static_assert(sizeof(DwmHookTelemetryBlock) == 16 + 64 * MAX_DWM_HOOK_MONITORS + 8, "DwmHookTelemetryBlock layout");
+
+// Version-2 tail appended after DwmHookTelemetryBlock (read via odd/even `seq` seqlock; older readers mapping
+// sizeof(DwmHookTelemetryBlock) see the exact unchanged 536-byte head).
+struct DwmHookSdrGammaStatus {
+    uint32_t magic;                  // DWM_HOOK_SDR_STATUS_MAGIC
+    uint32_t version;                // DWM_HOOK_SDR_STATUS_VERSION
+    volatile uint32_t seq;           // odd = write in progress, even = consistent snapshot
+    uint32_t capability;             // 0 = passive/unavailable, 1 = census-only, 2 = full live two-phase eviction
+    uint32_t latched;                // 1 = splice latched ON, 0 = latched OFF
+    uint32_t acmGuarded;             // 1 = HDR-only (SDRBoost > 1.001) template active
+    uint32_t serial;                 // increments on every completed census/sweep
+    uint32_t lastResult;             // DwmHookSdrGammaSweepResult
+    uint32_t devices;                // live CD3DDevice count observed
+    uint32_t psTotal;                // total CD3DPixelShader count observed
+    uint32_t boostClass;             // BoostSDRLuminance-matching CD3DPixelShader count
+    uint32_t spliced;                // boost-class shaders tagged spliced (1)
+    uint32_t stock;                  // boost-class shaders tagged stock (2) or failed (3)
+    uint32_t untagged;               // boost-class shaders with no PS private-data tag yet
+    uint32_t evicted;                // boost-class shaders evicted in the last sweep
+    uint32_t rewriteFailures;        // count of BoostSDRLuminance shaders that failed rewrite while latched ON
+    uint32_t sweepUs;                // duration of last sweep in microseconds
+    uint32_t hookCaps;               // DWM_HOOK_CAP_* attach-time flags (0 = older DLL; keeps 72-byte 8-byte-aligned layout)
+};
+static_assert(sizeof(DwmHookSdrGammaStatus) == 72, "DwmHookSdrGammaStatus must be 72 bytes");
+
+struct DwmHookTelemetryBlockV2 {
+    DwmHookTelemetryBlock base;      // offset 0..536 (exact v1 head)
+    DwmHookSdrGammaStatus sdrGamma;  // offset 536..608
+};
+static_assert(sizeof(DwmHookTelemetryBlockV2) == sizeof(DwmHookTelemetryBlock) + sizeof(DwmHookSdrGammaStatus),
+              "DwmHookTelemetryBlockV2 layout");
+#pragma pack(pop)
 
 // ---------------------------------------------------------------------------
 // Identity beacon palette — shared by the host (paints) and the DLL (classifies)

@@ -112,6 +112,12 @@
     <ClCompile Include="src\dwm_inject.cpp" />
     <ClCompile Include="src\dwm_hook_staging.cpp" />
     <ClCompile Include="src\dwm_hook_build.cpp" />
+    <ClCompile Include="src\dwm_etw_monitor.cpp" />
+    <ClCompile Include="src\dwm_symbol_resolver.cpp" />
+    <ClCompile Include="src\dwm_diagnostics.cpp" />
+    <ClCompile Include="src\hw_lut_sink.cpp" />
+    <ClCompile Include="src\hw_lut_adlx.cpp" />
+    <ClCompile Include="src\hw_lut_igcl.cpp" />
     <ClCompile Include="src\dwmcore_scan.cpp" />
     <ClCompile Include="shared\fald_panel.cpp" />
     <ClCompile Include="shared\fald_panel_live.cpp" />
@@ -217,6 +223,10 @@
     <ClCompile Include="tests\test_hook_services.cpp" />
     <ClCompile Include="tests\test_dwm_hook_safety.cpp" />
     <ClCompile Include="tests\test_dwm_hook_unload.cpp" />
+    <ClCompile Include="tests\test_dwm_hook_cp2.cpp" />
+    <ClCompile Include="tests\test_dwm_hook_cp3.cpp" />
+    <ClCompile Include="tests\test_dwm_hook_cp4.cpp" />
+    <ClCompile Include="tests\test_dwm_hook_cp5.cpp" />
     <ClCompile Include="tests\test_dwmcore_scan.cpp" />
     <ClCompile Include="tests\test_dlc.cpp" />
     <ClCompile Include="tests\test_dlc_live.cpp" />
@@ -225,6 +235,9 @@
     <ClCompile Include="dwm_hook\hook_lut.cpp">
       <!-- the DLL's own parser, compiled as the DLL builds it (test_lut_canonical.cpp round trip). DLUT_HOOK_TESTING: the
            hook sources in this exe log to %TEMP%, never to the real hook's log (hook_log.h; the same in every hook TU) -->
+      <PreprocessorDefinitions>DLUT_HOOK_TESTING;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClCompile Include="dwm_hook\hook_sdr_gamma.cpp">
       <PreprocessorDefinitions>DLUT_HOOK_TESTING;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <ClCompile Include="dwm_hook\hook_fald.cpp">
@@ -286,7 +299,12 @@
     <ClInclude Include="src\shell_open.h" />
     <ClInclude Include="src\dwm_hook_stability.h" />
     <ClInclude Include="shared\dwm_hook_scan.h" />
+    <ClInclude Include="shared\dwm_hook_resolution.h" />
+    <ClInclude Include="shared\dwm_hook_dxbc.h" />
+    <ClInclude Include="shared\dwm_hook_selective_policy.h" />
     <ClInclude Include="shared\fald_shader_set.h" />
+    <ClInclude Include="dwm_hook\hook_sdr_gamma.h" />
+    <ClInclude Include="dwm_hook\hook_sdr_gamma_bytecode.h" />
     <ClInclude Include="tests\doctest.h" />
     <ClInclude Include="tests\fixtures\edid_samples.h" />
   </ItemGroup>

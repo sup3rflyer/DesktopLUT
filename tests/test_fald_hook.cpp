@@ -8,7 +8,8 @@
 // archive/fald-flank-fade.)
 // Opt-in: FALD_TEST_FADE_DIR (the cells; the variable keeps its historical name), FALD_TEST_CORE2_DIR (the core case);
 // without them those cases report SKIPPED. Always on (end of file): the hook against the overlay on a synthetic panel —
-// both paths, the panel clock on a set time, the frame-changed word, a held run, NaN / +Inf pixels.
+// both paths, the panel clock on a set time, the frame-changed word, a held run, NaN / +Inf pixels, the fused star graph
+// against the separate sweeps (both hosts), the starfield's AUTO tuning and its line rule across a zone border.
 #include "doctest.h"
 #include "../dwm_hook/hook_fald.h"
 #include "../shared/fald_core_governor.h"   // g_faldCoreHoldOverride (the held-run case)
@@ -27,6 +28,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -123,6 +125,7 @@ struct HookMonitor {
     bool hdr, star;
     ID3D11Texture2D* back = nullptr;
     ID3D11RenderTargetView* backRTV = nullptr;
+    ID3D11SamplerState* foreignSampler = nullptr;   // POINT/WRAP sampler left on CS s0 to catch passes that forget CSSetSamplers
     std::vector<unsigned char> frame;   // the frame DWM composed for this present
     HookMonitor(HookWarp& warp, unsigned width, unsigned height, bool isHdr, bool starOn)
         : w(warp), W(width), H(height), hdr(isHdr), star(starOn) {
@@ -130,8 +133,13 @@ struct HookMonitor {
         d.Width = W; d.Height = H; d.MipLevels = 1; d.ArraySize = 1; d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
         d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
         if (SUCCEEDED(w.dev->CreateTexture2D(&d, nullptr, &back))) w.dev->CreateRenderTargetView(back, nullptr, &backRTV);
+        D3D11_SAMPLER_DESC sd = {};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+        w.dev->CreateSamplerState(&sd, &foreignSampler);
     }
-    ~HookMonitor() { if (backRTV) backRTV->Release(); if (back) back->Release(); }
+    ~HookMonitor() { if (foreignSampler) foreignSampler->Release(); if (backRTV) backRTV->Release(); if (back) back->Release(); }
     bool Load(const std::string& path) {
         if (!ReadAll(path, frame) || frame.size() != (size_t)W * H * 8u) return false;
         return true;
@@ -156,6 +164,7 @@ struct HookMonitor {
     // a partial present its rects go in (or the whole of it with intermediateWhole), on a full one the whole of it.
     const std::vector<unsigned char>* intermediateFrame = nullptr;
     unsigned int coreMode = 0;   // the always-on core's mode (faldFlags bits 16-19; shared/fald_core_mode.h): 0 C, 4 KC5
+    unsigned int debugMode = 0;  // the layer's debug view (faldFlags bits 4-7; 9 = the starfield's zone map)
     // No LUT / tone map pass at all (hook_render.cpp's useCleanAsSource): the layer reads the clean copy itself and nothing
     // is written into the intermediate (false = the copy into the intermediate, as before).
     bool cleanSource = false;
@@ -174,7 +183,7 @@ struct HookMonitor {
             }
         FaldMonitor* m = FaldAcquire(0, 0, hdr, W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
         if (!m) { r.err = "FaldAcquire: no layer"; return r; }
-        FaldSetLiveSettings(m, 0, 0, star, tuning, 0, 0, false, coreMode, convHint);
+        FaldSetLiveSettings(m, debugMode, 0, star, tuning, 0, 0, false, coreMode, convHint);
         RECT full = { 0, 0, (LONG)W, (LONG)H };
         const RECT* rc = rects ? rects->data() : (newContent ? &full : nullptr);
         const int nrc = rects ? (int)rects->size() : (newContent ? 1 : 0);
@@ -200,6 +209,8 @@ struct HookMonitor {
         } else if (inter) w.ic->UpdateSubresource(FaldIntermediateTexture(m), 0, nullptr, inter->data(), W * 8u, 0);
         else w.ic->CopyResource(FaldIntermediateTexture(m), FaldCleanTexture(m));
         r.partial = partial;
+        // Simulate a foreign DWM compute sampler left on CS s0 so any hook compute pass that samples without CSSetSamplers fails loudly.
+        if (foreignSampler) w.ic->CSSetSamplers(0, 1, &foreignSampler);
 #ifdef FALD_RUN_HAS_CLEAN_SOURCE
         r.ran = FaldRun(m, backRTV, newContent, 0x9E3779B97F4A7C15ull, frameChangedBuf, 4u, cleanSource);   // hook_render.cpp's key for "no LUT pass"
 #elif defined(FALD_RUN_HAS_FRAME_CHANGED)
@@ -486,6 +497,7 @@ struct OverlayClockRef {
         ctx.swapchainFormat = DXGI_FORMAT_R16G16B16A16_FLOAT; ctx.frameTimeExactMs = kClockPeriodMs;
         FaldSettings& fs = ctx.hdrColorCorrection.fald;
         fs.enabled = true; fs.paramsPath = panel; fs.star.enabled = true;
+        fs.star.autoTune = false;         // CUSTOM: the v1 numbers the hook's tuning carries here (AUTO has its own case below)
         fs.coreMode = FALD_CORE_MODE_C;   // the overlay reference runs C, as the hook harness's monitors do (coreMode 0)
         fs.temporalMode = FALD_TEMPORAL_PANEL; fs.clockParity = -1; fs.clockClosure = FALD_CLOCK_CLOSURE_DEFAULT;
         if (!FaldEnsureResources(&ctx, fs)) return;
@@ -790,6 +802,8 @@ TEST_CASE("FALD hook: the always-on core in the DWM hook's layer equals the over
 // commands the present issued and, for the indirect ones, whether the decide passes' arguments let them run; never a
 // timing), on a synthetic desktop where each step changes exactly one kind of thing. Beside every pin the back buffer is
 // held to the full path's, present for present. The always-on core KC5 (the default) and C.
+// With the starfield on, both graphs (g_faldStarFuseOverride): S0 + round 0's whole sweep, and the fused one (S0F, then a
+// sweep of the zones Balance can change alone), each with the passes IT should run, and the same picture from both.
 // The frame: 960 x 540, the owner's 48 x 48 lattice stretched over it (a fractional-pitch copy of the panel file made
 // here, its area statistic's A0 scaled with the zone area so a lit zone's statistic is its peak, as at 4K): a 100-nit
 // field with a 1-nit band down the left quarter.
@@ -822,10 +836,15 @@ struct HkPassStep {
     // the passes that RAN beyond the touched zones' own sweeps, as a signature (HkPassSignature), per configuration:
     // [0] KC5, starfield off  [1] KC5, starfield on  [2] C, starfield off  [3] C, starfield on
     const char* expect[4];
+    // the starfield on with the FUSED graph: [0] KC5  [1] C. A plan that moved next to no zone Balance acts in orders nothing
+    // (this desktop holds none): what is left is what the starfield-off layer runs, plus the plan passes S
+    const char* fused[2];
+    bool starList;                   // ... and whether round 0's star-list sweep ran (a touched zone holds a star-sized spot)
 };
 // S = the starfield's plan passes (S1 / S2), F0 = round 0's sweep in full, Z = the core's zone passes, C0 / G0 = round 0's
 // convolution / gain, K0 = round 0's cap, F1 = round 1's sweep in full, C1 / G1 / K1 = round 1's, PF = the pixel pass over
-// the whole frame. (Not in the signature: the decide stages and the touched zones' sweeps, which every partial run has.)
+// the whole frame. (Not in the signature: the decide stages and the touched zones' sweeps, which every partial run has, and
+// the fused graph's S3, which runs with S or with a star-sized spot in a touched zone: checked beside it.)
 std::string HkPassSignature(const FaldPassProbe& p) {
     static const struct { unsigned int pass; const char* tag; } order[] = {
         { FALD_HP_STAR_S1, "S" }, { FALD_HP_STAT0_FULL, "F0" }, { FALD_HP_CORE_ZONE, "Z" }, { FALD_HP_CONV0, "C0" }, { FALD_HP_GAIN0, "G0" },
@@ -855,26 +874,38 @@ TEST_CASE("FALD hook: a present runs only the passes whose inputs changed, and e
     const char* const kAll = "Z C0 G0 K0 F1 C1 G1 K1 PF";
     const HkPassStep steps[] = {
         { "the same pixels again (a rect, nothing changed)", { 700, 295, 701, 302 }, -1.0f,
-          { "-", "-", "-", "-" } },
+          { "-", "-", "-", "-" }, { "-", "-" }, false },
         // the zone's mean and geometric mean move, and the starfield's lit sum: Z1 / Z2 and S1 / S2 run, find alpha_z and the
         // plan where they were, and nothing at full resolution follows (2026-11-12; before: the round-1 sweep and the pixel
         // pass over the whole frame, and with the starfield on both rounds entire)
-        { "a caret in the lit field: the zone's statistics move, nothing the correction reads does", { 700, 295, 701, 302 }, 10.0f,
-          { "Z", "S Z", "-", "S" } },
+        { "a caret in the lit field: the zone's statistics move, nothing the correction reads does", { 700, 295, 701, 302 }, 90.0f,
+          { "Z", "S Z", "-", "S" }, { "S Z", "S" }, false },
         { "the caret off again", { 700, 295, 701, 302 }, 100.0f,
-          { "Z", "S Z", "-", "S" } },
+          { "Z", "S Z", "-", "S" }, { "S Z", "S" }, false },
         // alpha_z follows a dark zone's geometric mean (the core's level law below 2 nits): the round-1 sweep and the pixel
         // pass run in full, the convolutions do not; with the starfield on the pixel is also the zone's new darkest one —
-        // its background in the plan — so the plan moved and everything follows
+        // its background in the plan — so the plan moved and everything follows (fused: no zone near it acts, so nothing does)
         { "one pixel of the dark band dims: alpha_z moves, no drive does", { 100, 200, 101, 201 }, 0.7f,
-          { "Z F1 PF", "S F0 Z C0 G0 K0 F1 C1 G1 K1 PF", "-", "S F0 C0 G0 F1 C1 G1 PF" } },
+          { "Z F1 PF", "S F0 Z C0 G0 K0 F1 C1 G1 K1 PF", "-", "S F0 C0 G0 F1 C1 G1 PF" }, { "S Z F1 PF", "S" }, false },
+        // (the patch covers 4 rows of the zones above and below it: 80 px^2 there, but S0's probe follows them into the block
+        // for 2 x span px — a line or more, no star: nothing to sweep from the list)
         { "a bright patch in the dark band: drives move", { 60, 300, 100, 330 }, 1000.0f,
-          { kAll, "S F0 Z C0 G0 K0 F1 C1 G1 K1 PF", "C0 G0 F1 C1 G1 PF", "S F0 C0 G0 F1 C1 G1 PF" } },
+          { kAll, "S F0 Z C0 G0 K0 F1 C1 G1 K1 PF", "C0 G0 F1 C1 G1 PF", "S F0 C0 G0 F1 C1 G1 PF" },
+          { "S Z C0 G0 K0 F1 C1 G1 K1 PF", "S C0 G0 F1 C1 G1 PF" }, false },
+        // the same passes for a spot that IS a star (2 x 2 px inside one zone, far from the lit field and the patch), swept from
+        // the list; the first zone Balance acts in
+        { "a star in the dark band: its zone is swept from the list", { 30, 95, 32, 97 }, 300.0f,
+          { kAll, "S F0 Z C0 G0 K0 F1 C1 G1 K1 PF", "C0 G0 F1 C1 G1 PF", "S F0 C0 G0 F1 C1 G1 PF" },
+          { "S Z C0 G0 K0 F1 C1 G1 K1 PF", "S C0 G0 F1 C1 G1 PF" }, true },
         { "no rect at all", { 0, 0, 0, 0 }, -1.0f,
-          { "-", "-", "-", "-" } },
+          { "-", "-", "-", "-" }, { "-", "-" }, false },
     };
+    struct SeamRestore { int fuse = g_faldStarFuseOverride; ~SeamRestore() { g_faldStarFuseOverride = fuse; g_faldPartialOverride = -1; } } seams;
     for (unsigned int coreMode : { FALD_CORE_MODE_KC5, FALD_CORE_MODE_C })
     for (int star = 0; star < 2; star++) {
+        std::vector<std::vector<unsigned char>> unfusedFull;   // the other graph's picture of the same presents
+    for (int fuse = 0; fuse <= star; fuse++) {                 // the star graph: 0 the separate sweeps, 1 fused
+        g_faldStarFuseOverride = fuse;
         const int cfg = (coreMode == FALD_CORE_MODE_KC5 ? 0 : 2) + star;
         std::vector<std::vector<unsigned char>> outs[2];
         for (int forced = 0; forced < 2; forced++) {           // 0: every run full (the reference); 1: the path by its rules, pinned
@@ -886,11 +917,11 @@ TEST_CASE("FALD hook: a present runs only the passes whose inputs changed, and e
             HookMonitor hm(w, W, H, true, star != 0);
             hm.coreMode = coreMode;
             hm.frame.assign((size_t)W * H * 8u, 0);
-            const uint16_t lit = HkHalf(100.0f / 80.0f), dark = HkHalf(1.0f / 80.0f), ink = HkHalf(5.0f / 80.0f), one = HkHalf(1.0f);
+            const uint16_t lit = HkHalf(100.0f / 80.0f), dark = HkHalf(1.0f / 80.0f), ink = HkHalf(85.0f / 80.0f), one = HkHalf(1.0f);
             for (unsigned y = 0; y < H; y++)
                 for (unsigned x = 0; x < W; x++) {
-                    // (one 5-nit "ink" pixel in the caret's zone: the zone's darkest pixel — the starfield's background —
-                    // is there before the caret comes and after it goes)
+                    // (one 85-nit "ink" pixel in the caret's zone: the zone's darkest pixel is there before the caret comes
+                    // and after it goes, and it is the starfield's background: max(darkest, 0.75 x the geometric mean))
                     const uint16_t v = (x == 705 && y == 298) ? ink : (x < W / 4 ? dark : lit);
                     const uint16_t px[4] = { v, v, v, one };
                     std::memcpy(&hm.frame[((size_t)y * W + x) * 8u], px, 8);
@@ -915,14 +946,26 @@ TEST_CASE("FALD hook: a present runs only the passes whose inputs changed, and e
                 REQUIRE_MESSAGE(r.ran, std::string(s.what) << ": " << r.err);
                 FaldMonitor* m = FaldAcquire(0, 0, true, W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
                 REQUIRE(m);
-                probe.EndPresent(FaldTestArgs(m), FaldTestLateArgs(m), FaldTestLastPartial(m));
+                probe.EndPresent(FaldTestArgs(m), FaldTestLateArgs(m));
                 FaldReturn(m);
                 outs[forced].push_back(ReadBackTex(w.dev, w.ic, hm.back));
                 if (forced == 0) continue;
-                const std::string id = std::string("core ") + (coreMode == FALD_CORE_MODE_KC5 ? "KC5" : "C") + ", starfield " + (star ? "on" : "off") + ": " + s.what;
+                const std::string id = std::string("core ") + (coreMode == FALD_CORE_MODE_KC5 ? "KC5" : "C") + ", starfield "
+                                     + (star ? (fuse ? "on, fused" : "on, separate sweeps") : "off") + ": " + s.what;
                 CHECK_MESSAGE(r.partial, id << ": the present should take the change-driven path");
                 const std::string sig = HkPassSignature(probe);
-                CHECK_MESSAGE(sig == std::string(s.expect[cfg]), id << ": ran [" << sig << "], expected [" << std::string(s.expect[cfg]) << "]");
+                const std::string want = fuse ? s.fused[coreMode == FALD_CORE_MODE_KC5 ? 0 : 1] : s.expect[cfg];
+                CHECK_MESSAGE(sig == want, id << ": ran [" << sig << "], expected [" << want << "]");
+                if (fuse) {
+                    // S0F holds round 0's sweep: the whole-lattice one never follows it, the listed zones' does only when S3
+                    // listed one; S3 runs when the plan passes ran or a touched zone is pending, never on an unchanged frame
+                    CHECK_MESSAGE(!probe.ran[FALD_HP_STAT0_FULL], id << ": round 0's whole sweep ran beside S0F");
+                    CHECK_MESSAGE(probe.ran[FALD_HP_STAT0] == s.starList, id << ": round 0's star-list sweep ran " << probe.ran[FALD_HP_STAT0]);
+                    CHECK_MESSAGE(probe.ran[FALD_HP_STAR_S3] == (probe.ran[FALD_HP_STAR_S1] || s.starList), id << ": S3 ran " << probe.ran[FALD_HP_STAR_S3]);
+                    CHECK_MESSAGE(probe.ran[FALD_HP_STAR_S0] == hasRect, id << ": S0F ran " << probe.ran[FALD_HP_STAR_S0]);
+                } else {
+                    CHECK_MESSAGE(!probe.issued[FALD_HP_STAR_S3], id << ": S3 belongs to the fused graph alone");
+                }
                 // what was not full was done on the touched zones / the rects, never both, never neither
                 if (hasRect) {
                     CHECK_MESSAGE(probe.ran[FALD_HP_STAT1] != probe.ran[FALD_HP_STAT1_FULL], id << ": round 1's sweep, touched zones XOR full");
@@ -935,7 +978,14 @@ TEST_CASE("FALD hook: a present runs only the passes whose inputs changed, and e
         }
         REQUIRE(outs[0].size() == outs[1].size());
         for (size_t i = 0; i < outs[0].size(); i++)
-            CHECK_MESSAGE(outs[0][i] == outs[1][i], "core mode " << coreMode << " star " << star << ": present " << i << " differs between the full and the change-driven path");
+            CHECK_MESSAGE(outs[0][i] == outs[1][i], "core mode " << coreMode << " star " << star << " fused " << fuse << ": present " << i << " differs between the full and the change-driven path");
+        if (fuse == 0) unfusedFull = std::move(outs[0]);
+        else {
+            REQUIRE(outs[0].size() == unfusedFull.size());
+            for (size_t i = 0; i < unfusedFull.size(); i++)
+                CHECK_MESSAGE(outs[0][i] == unfusedFull[i], "core mode " << coreMode << ": present " << i << " differs between the fused and the separate star sweeps");
+        }
+    }
     }
 }
 
@@ -1089,7 +1139,7 @@ TEST_CASE("FALD hook: the panel clock comes to rest on a still desktop, a presen
             REQUIRE_MESSAGE(r.ran, "pass " << pass << " present " << i << ": " << r.err);
             FaldMonitor* m = FaldAcquire(0, 0, true, kClockW, kClockH, DXGI_FORMAT_R16G16B16A16_FLOAT);
             REQUIRE(m);
-            probe.EndPresent(FaldTestArgs(m), FaldTestLateArgs(m), FaldTestLastPartial(m));
+            probe.EndPresent(FaldTestArgs(m), FaldTestLateArgs(m));
             const std::vector<unsigned char> words = ReadBackBuf(w.dev, w.ic, FaldTestClockRestWords(m));
             int rest = -1, pairs = 0;
             if (words.size() >= 16 && r.clockElapsed >= 1ull && !r.clockSeeded) {
@@ -1306,9 +1356,12 @@ void SyPatch(std::vector<unsigned char>& f, const RECT& rc, uint16_t value) {
 }
 // every test seam these cases set, put back however a case ends
 struct SyRestore {
-    int hold = g_faldCoreHoldOverride, partial = g_faldPartialOverride, rest = g_faldClockRestOverride;
+    int hold = g_faldCoreHoldOverride, partial = g_faldPartialOverride, rest = g_faldClockRestOverride, starFuse = g_faldStarFuseOverride;
     long long now = g_faldTestNowQpc;
-    ~SyRestore() { g_faldCoreHoldOverride = hold; g_faldPartialOverride = partial; g_faldClockRestOverride = rest; g_faldTestNowQpc = now; }
+    ~SyRestore() {
+        g_faldCoreHoldOverride = hold; g_faldPartialOverride = partial; g_faldClockRestOverride = rest; g_faldStarFuseOverride = starFuse;
+        g_faldTestNowQpc = now;
+    }
 };
 // the shared config's tuning tail as the host writes it: the starfield's defaults (src/types.h FaldStarfieldSettings),
 // LED lag, the refresh period
@@ -1339,17 +1392,23 @@ struct SyOverlay {
         dev->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &vs);
         b->Release();
         if (!vs || !InitFaldShaders()) return;
-        ctx.width = kSyW; ctx.height = kSyH; ctx.isHDREnabled = true; ctx.isFP16SDR = false;
-        ctx.swapchainFormat = DXGI_FORMAT_R16G16B16A16_FLOAT; ctx.frameTimeExactMs = periodMs;
-        FaldSettings& fs = ctx.hdrColorCorrection.fald;
-        fs.enabled = true; fs.paramsPath = panel; fs.star.enabled = star; fs.coreMode = coreMode;
-        fs.temporalMode = temporal; fs.clockParity = -1; fs.clockClosure = FALD_CLOCK_CLOSURE_DEFAULT;
-        if (!FaldEnsureResources(&ctx, fs)) return;
+        if (!Reopen(panel, star, coreMode, temporal, periodMs)) return;
         D3D11_TEXTURE2D_DESC td = {};
         td.Width = kSyW; td.Height = kSyH; td.MipLevels = 1; td.ArraySize = 1;
         td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_RENDER_TARGET;
         ok = SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &target)) && SUCCEEDED(dev->CreateRenderTargetView(target, nullptr, &rtv));
+    }
+    // The layer built anew for another configuration on the same device (no state of the one before is left)
+    bool Reopen(const std::wstring& panel, bool star, unsigned int coreMode, unsigned int temporal, float periodMs) {
+        FaldReleaseResources(&ctx);
+        ctx.width = kSyW; ctx.height = kSyH; ctx.isHDREnabled = true; ctx.isFP16SDR = false;
+        ctx.swapchainFormat = DXGI_FORMAT_R16G16B16A16_FLOAT; ctx.frameTimeExactMs = periodMs;
+        FaldSettings& fs = ctx.hdrColorCorrection.fald;
+        fs.enabled = true; fs.paramsPath = panel; fs.star.enabled = star; fs.coreMode = coreMode;
+        fs.star.autoTune = false;                    // CUSTOM: SyTuning's numbers (a case of the AUTO resolve sets it itself)
+        fs.temporalMode = temporal; fs.clockParity = -1; fs.clockClosure = FALD_CLOCK_CLOSURE_DEFAULT;
+        return FaldEnsureResources(&ctx, fs);
     }
     ~SyOverlay() {
         if (rtv) rtv->Release();
@@ -2178,6 +2237,774 @@ TEST_CASE("FALD hook: FLD5 ctxpow with starfield on a two-slice lattice equals t
         if (partialMode == -1) CHECK(rB.lastPartial);
         CHECK_MESSAGE(ReadBackTex(w.dev, w.ic, hm.back) == ovFld5B, "hook FLD5 frame B differs from overlay");
     }
+}
+
+TEST_CASE("FALD hook: stepped resource acquire (FaldAcquireStepped) converges across slices and matches synchronous build bit-for-bit (WARP)") {
+    const SyRestore restore;
+    const HkFastRestore fastRestore;
+    g_faldCoreHoldOverride = 0;
+    const std::vector<char> panelBytes = FaldSynthPanel(8, 4, 80, 68, 1.3f, 0.9f);   // 640 x 272
+    const unsigned W = 640, H = 272;
+    const std::vector<unsigned char> frame = SyBytes(FaldSynthFrame(W, H));
+    const DwmHookFaldTuning tuning = SyTuning(0, 16.667f);
+
+    // Reference: synchronous FaldAcquire via HookMonitor.
+    std::vector<unsigned char> syncOut;
+    {
+        const SyPanelFile pf(panelBytes);
+        HookWarp w;
+        REQUIRE(w.ok);
+        Staged staged(pf.path, true);
+        REQUIRE(staged.ok);
+        REQUIRE(FaldLoadPanelFiles(staged.root.c_str()) == 1);
+        HookMonitor hm(w, W, H, true, false);
+        hm.coreMode = FALD_CORE_MODE_KC5;
+        hm.tuning = &tuning;
+        hm.frame = frame;
+        HookMonitor::Result r = SyPrime(hm);
+        REQUIRE_MESSAGE(r.ran, r.err);
+        syncOut = ReadBackTex(w.dev, w.ic, hm.back);
+    }
+
+    // Stepped: acquire with a 1 us budget so each Present advances a bounded stage, then render once ready.
+    {
+        const SyPanelFile pf(panelBytes);
+        HookWarp w;
+        REQUIRE(w.ok);
+        Staged staged(pf.path, true);
+        REQUIRE(staged.ok);
+        REQUIRE(FaldLoadPanelFiles(staged.root.c_str()) == 1);
+
+        FaldMonitor* m = nullptr;
+        int steps = 0;
+        for (; steps < 16 && !m; ++steps) {
+            m = FaldAcquireStepped(0, 0, true, W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 1u);
+        }
+        REQUIRE(m != nullptr);
+        CHECK(steps >= 2);   // genuinely spanned multiple bounded slices (not a single blocking stall)
+        CHECK(steps <= 8);   // finishes within the 5 build stages
+        FaldReturn(m);
+
+        HookMonitor hm(w, W, H, true, false);
+        hm.coreMode = FALD_CORE_MODE_KC5;
+        hm.tuning = &tuning;
+        hm.frame = frame;
+        HookMonitor::Result r = SyPrime(hm);
+        REQUIRE_MESSAGE(r.ran, r.err);
+        CHECK_MESSAGE(ReadBackTex(w.dev, w.ic, hm.back) == syncOut,
+                      "stepped FALD build output differs from synchronous build");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The fused star graph (shared/fald_shader.h above g_faldStarFuseSource; CB word 85 starFuse): S0 and round 0's sweep in
+// one pass, then a balanced sweep over only the zones Balance can change, and a per-zone gate in the pixel pass. It must be
+// the separate sweeps bit for bit, on both hosts. Every case below runs its presents four times — overlay and hook, each
+// with g_faldStarFuseOverride 0 and 1 — and compares the output after every present: overlay fused == overlay unfused,
+// hook fused == hook unfused, hook fused == overlay fused. CB word 85 is read back on every run, so a host that silently
+// fell back to the separate sweeps (a missing shader or buffer) fails instead of comparing a graph with itself.
+// The frames are small-area lights on a dark sky, far enough from solid content for Balance to act (the frame the other
+// cases use has its speck beside a solid block: Balance leaves it alone). Their zone counts were worked out beforehand with
+// a CPU emulation of S0 - S3, not read off a run.
+// ---------------------------------------------------------------------------------------------------------------------
+namespace {
+constexpr float kSfPeriodMs = 1000.0f / 60.0f;
+enum SfPath { SF_FULL, SF_PART, SF_WORD, SF_STILL, SF_HELD, SF_HELD_RECTS };   // SF_WORD: rects + the frame-changed word (1)
+
+// one present: what DWM composed, what the LUT / tone-map pass made of it (the layer's source), and the path it should take
+struct SfPresent {
+    SfPath path;
+    std::vector<RECT> rects;
+    std::vector<unsigned char> composed, passed;
+    std::string what;
+};
+struct SfCase {
+    std::string name;
+    std::vector<char> panel;
+    unsigned int coreMode = FALD_CORE_MODE_KC5;
+    bool clock = false, star = true;
+    unsigned int debugMode = 0;
+    FaldStarfieldSettings fs;                        // (its enabled is `star`, its autoTune the next)
+    bool autoTune = false;                           // the panel's own numbers: the overlay resolves them, the hook is handed them
+    const std::vector<SfPresent>* presents = nullptr;   // (shared by the cases: the frames are big)
+};
+// the GPU's state after a present
+struct SfState {
+    uint32_t fuse = 0xFFFFFFFFu;                     // CB word 85
+    uint32_t any = 0xFFFFFFFFu, acts = 0;            // the gate's word "some zone acts", and how many do
+    uint32_t groups = 0xFFFFFFFFu;                   // round 0's star-list sweep: its group count X = zones swept
+    uint32_t pixelInstances = 0xFFFFFFFFu;           // the whole-frame pixel draw's instances (written on the change-driven path alone)
+    bool partial = false, held = false;
+};
+struct SfRun { std::vector<std::vector<unsigned char>> out; std::vector<SfState> st; };
+struct SfResult { SfRun ov[2], hk[2]; };             // [0] the separate sweeps, [1] fused
+
+uint32_t SfWord(const std::vector<unsigned char>& b, size_t word) {
+    uint32_t v = 0xFFFFFFFFu;
+    if (b.size() >= (word + 1) * 4) std::memcpy(&v, b.data() + word * 4, 4);
+    return v;
+}
+SfState SfReadState(ID3D11Device* dev, ID3D11DeviceContext* ic, ID3D11Buffer* cb, ID3D11Buffer* gate, ID3D11Buffer* late, unsigned int zones) {
+    SfState s;
+    s.fuse = SfWord(ReadBackBuf(dev, ic, cb), 85);
+    if (gate) {
+        const std::vector<unsigned char> g = ReadBackBuf(dev, ic, gate);
+        s.any = SfWord(g, zones);
+        for (unsigned int z = 0; z < zones; z++) s.acts += SfWord(g, (size_t)zones + 1 + z) == 1u ? 1u : 0u;
+    }
+    const std::vector<unsigned char> a = ReadBackBuf(dev, ic, late);
+    s.groups = SfWord(a, FALD_ARGS_STAT0_STAR / 4);
+    s.pixelInstances = SfWord(a, FALD_ARGS_PIXEL / 4 + 1);
+    return s;
+}
+void SfSeams(const SfCase& c, SfPath path, long long t0, long long refresh) {
+    g_faldPartialOverride = (path == SF_PART || path == SF_WORD || path == SF_STILL) ? -1 : 0;
+    g_faldCoreHoldOverride = (path == SF_HELD || path == SF_HELD_RECTS) ? 1 : 0;
+    g_faldClockRestOverride = 0;                     // the unheld clock: every run is a clock run
+    g_faldHeldRectsOverride = path == SF_HELD ? 0 : -1;   // the hook: the whole frame, or its rects (the overlay has the former alone)
+    g_faldTestNowQpc = c.clock ? t0 + refresh * (long long)((double)kSfPeriodMs * (double)HkQpcFreq() / 1000.0) : 0;
+}
+void SfWriteWord(ID3D11DeviceContext* ic, ID3D11Buffer* word) {
+    const uint32_t moved[4] = { 4u, 1u, 0u, 0u };
+    ic->UpdateSubresource(word, 0, nullptr, moved, 0, 0);
+}
+unsigned int SfZones(const SfCase& c) {
+    uint32_t w[3] = {};
+    std::memcpy(w, c.panel.data(), sizeof(w));
+    return w[1] * w[2];
+}
+
+SfRun SfRunOverlay(SyOverlay& ov, const SfCase& c, int fuse) {
+    SfRun run;
+    g_faldStarFuseOverride = fuse;
+    const SyPanelFile pf(c.panel);
+    REQUIRE_MESSAGE(ov.Reopen(pf.path, c.star, c.coreMode, c.clock ? FALD_TEMPORAL_PANEL : FALD_TEMPORAL_OFF, kSfPeriodMs), c.name);
+    FaldSettings& s = ov.ctx.hdrColorCorrection.fald;
+    s.star = c.fs; s.star.enabled = c.star; s.star.autoTune = c.autoTune; s.debugMode = c.debugMode;
+    ID3D11Buffer* word = SyWordBuffer(ov.dev);
+    REQUIRE(word != nullptr);
+    SfWriteWord(ov.ic, word);
+    const long long t0 = HkQpc();
+    unsigned long long key = 1000;
+    for (size_t i = 0; i < c.presents->size(); i++) {
+        const SfPresent& p = (*c.presents)[i];
+        SfSeams(c, p.path, t0, (long long)i);
+        const bool content = p.path != SF_STILL, rects = p.path == SF_PART || p.path == SF_WORD || p.path == SF_HELD_RECTS;
+        if (content) key++;
+        const unsigned long long heldBefore = ov.ctx.fald->heldRuns;
+        run.out.push_back(ov.Run(p.passed, content, key, rects ? &p.rects : nullptr, p.path == SF_WORD ? word : nullptr));
+        SfState st = SfReadState(ov.dev, ov.ic, ov.ctx.fald->cb, ov.ctx.fald->starGateBuf, ov.ctx.fald->argsLateBuf, SfZones(c));
+        st.partial = ov.ctx.fald->lastPartial; st.held = ov.ctx.fald->heldRuns != heldBefore;
+        run.st.push_back(st);
+    }
+    word->Release();
+    FaldReleaseResources(&ov.ctx);                   // (before the panel file goes)
+    return run;
+}
+
+// what the host writes into the hook's tuning for STAR TUNING = AUTO (src/dwm_inject.cpp UpdateDwmHookSharedConfig)
+FaldStarResolved SfResolve(const std::wstring& panelPath) {
+    FaldPanelParams p;
+    std::string err;
+    REQUIRE_MESSAGE(LoadFaldPanelParams(panelPath, p, err), err);
+    const FaldStarPanelFacts facts = FaldStarPanelFactsFrom(p);
+    REQUIRE(facts.valid);
+    return FaldStarfieldResolve(facts);
+}
+SfRun SfRunHook(HookWarp& w, const SfCase& c, int fuse) {
+    SfRun run;
+    g_faldStarFuseOverride = fuse;
+    FaldReleaseAll();                                // no layer, no panel file of the configuration before
+    const SyPanelFile pf(c.panel);
+    Staged staged(pf.path, true);
+    REQUIRE(staged.ok);
+    REQUIRE_MESSAGE(FaldLoadPanelFiles(staged.root.c_str()) == 1, c.name);
+    HookMonitor hm(w, kSyW, kSyH, true, c.star);
+    DwmHookFaldTuning tuning = SyTuning(c.clock ? FALD_TEMPORAL_PANEL : FALD_TEMPORAL_OFF, kSfPeriodMs);
+    tuning.starEven = c.fs.even; tuning.starTargetGain = c.fs.targetGain; tuning.starTargetSigma = c.fs.targetSigma;
+    tuning.starKeepNits = c.fs.keepNits; tuning.starCapNits = c.fs.capNits; tuning.starStrength = c.fs.strength;
+    tuning.starAreaLo = c.fs.areaLo; tuning.starAreaHi = c.fs.areaHi; tuning.starPeakHi = c.fs.peakHi;
+    tuning.starNbLo = c.fs.nbLo; tuning.starNbHi = c.fs.nbHi; tuning.starReach = c.fs.reach; tuning.starEvenReach = c.fs.evenReach;
+    if (c.autoTune) {
+        const FaldStarResolved v = SfResolve(pf.path);
+        tuning.starAreaLo = v.areaLo; tuning.starAreaHi = v.areaHi; tuning.starKeepNits = v.keepNits;
+        tuning.starReach = v.reach; tuning.starEvenReach = v.evenReach;
+    }
+    hm.coreMode = c.coreMode; hm.tuning = &tuning; hm.debugMode = c.debugMode;
+    ID3D11Buffer* word = SyWordBuffer(w.dev);
+    REQUIRE(word != nullptr);
+    SfWriteWord(w.ic, word);
+    const long long t0 = HkQpc();
+    for (size_t i = 0; i < c.presents->size(); i++) {
+        const SfPresent& p = (*c.presents)[i];
+        SfSeams(c, p.path, t0, (long long)i);
+        hm.frame = p.composed;
+        hm.intermediateFrame = &p.passed;
+        hm.intermediateWhole = p.path == SF_WORD;
+        hm.frameChangedBuf = p.path == SF_WORD ? word : nullptr;
+        HookMonitor::Result r;
+        if (i == 0) r = SyPrime(hm);
+        else if (p.path == SF_STILL) r = hm.Present(false, false);
+        else if (p.path == SF_FULL || p.path == SF_HELD) r = hm.Present(true, false);
+        else r = hm.Present(true, false, &p.rects);
+        REQUIRE_MESSAGE(r.ran, c.name << " present " << i << " (" << p.what << "): " << r.err);
+        run.out.push_back(ReadBackTex(w.dev, w.ic, hm.back));
+        FaldMonitor* m = FaldAcquire(0, 0, true, kSyW, kSyH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        REQUIRE(m);
+        SfState st = SfReadState(w.dev, w.ic, FaldTestCB(m), FaldTestStarGate(m), FaldTestLateArgs(m), SfZones(c));
+        FaldReturn(m);
+        st.partial = r.lastPartial; st.held = r.runKind == 2u;
+        run.st.push_back(st);
+    }
+    word->Release();
+    return run;
+}
+
+// Every case on both hosts with both graphs; the three equalities and the state each run should have had. One WARP device
+// per host for all cases (the layer is built anew for each). The outputs the caller still needs: none, the fused graph's, all.
+enum SfKeep { SF_KEEP_NONE, SF_KEEP_FUSED, SF_KEEP_ALL };
+std::vector<SfResult> SfRunAll(const std::vector<SfCase>& cases, SfKeep keep) {
+    std::vector<SfResult> res(cases.size());
+    auto checkState = [](const SfCase& c, const SfRun& r, bool hook, int fuse) {
+        const std::vector<SfPresent>& ps = *c.presents;
+        REQUIRE(r.st.size() == ps.size());
+        for (size_t i = 0; i < r.st.size(); i++) {
+            const SfPath path = ps[i].path;
+            const bool wantHeld = path == SF_HELD || path == SF_HELD_RECTS;
+            const uint32_t want = (c.star && fuse) ? (wantHeld ? 2u : 1u) : 0u;
+            const std::string id = c.name + (hook ? ", hook" : ", overlay") + (fuse ? " fused" : " separate sweeps") + ", present " + std::to_string(i)
+                                 + " (" + ps[i].what + ")";
+            CHECK_MESSAGE(r.st[i].fuse == want, id << ": CB word 85 is " << r.st[i].fuse << ", expected " << want);
+            CHECK_MESSAGE(r.st[i].held == wantHeld, id << ": held " << r.st[i].held);
+            // the change-driven path: not on a full present, not on the overlay right after a held run (it keeps no rects), not
+            // on the first clock run after the seed (another drive map is read)
+            const bool prevHeld = i > 0 && (ps[i - 1].path == SF_HELD || ps[i - 1].path == SF_HELD_RECTS);
+            const bool wantPartial = (path == SF_PART || path == SF_WORD || path == SF_STILL) && !(prevHeld && !hook) && !(c.clock && i == 1);
+            CHECK_MESSAGE(r.st[i].partial == wantPartial, id << ": partial " << r.st[i].partial << ", expected " << wantPartial);
+        }
+    };
+    auto same = [](const SfCase& c, const SfRun& a, const SfRun& b, const char* what) {
+        REQUIRE(a.out.size() == b.out.size());
+        for (size_t i = 0; i < a.out.size(); i++) {
+            CHECK_MESSAGE(!a.out[i].empty(), c.name << ": present " << i << " gave no picture");
+            CHECK_MESSAGE(a.out[i] == b.out[i], c.name << ", present " << i << " (" << (*c.presents)[i].what << "): " << what);
+        }
+    };
+    {
+        auto first = std::make_unique<SyPanelFile>(cases[0].panel);   // (for the device and the shaders: every case builds its
+        SyOverlay ov(first->path, true, cases[0].coreMode, FALD_TEMPORAL_OFF, kSfPeriodMs);   // own layer from its own file)
+        first.reset();
+        REQUIRE(ov.ok);
+        for (size_t k = 0; k < cases.size(); k++) {
+            for (int fuse = 0; fuse < 2; fuse++) { res[k].ov[fuse] = SfRunOverlay(ov, cases[k], fuse); checkState(cases[k], res[k].ov[fuse], false, fuse); }
+            same(cases[k], res[k].ov[1], res[k].ov[0], "the overlay's fused graph differs from its separate sweeps");
+            if (keep != SF_KEEP_ALL) res[k].ov[0].out = {};
+        }
+    }
+    {
+        HookWarp w;
+        REQUIRE(w.ok);
+        for (size_t k = 0; k < cases.size(); k++) {
+            for (int fuse = 0; fuse < 2; fuse++) { res[k].hk[fuse] = SfRunHook(w, cases[k], fuse); checkState(cases[k], res[k].hk[fuse], true, fuse); }
+            same(cases[k], res[k].hk[1], res[k].hk[0], "the hook's fused graph differs from its separate sweeps");
+            same(cases[k], res[k].hk[1], res[k].ov[1], "the hook's fused graph differs from the overlay's");
+            if (keep != SF_KEEP_ALL) res[k].hk[0].out = {};
+            if (keep == SF_KEEP_NONE) { res[k].ov[1].out = {}; res[k].hk[1].out = {}; }
+        }
+    }
+    return res;
+}
+
+// 8 x 6 zones of 80 x 45 px (one 4096-px slice each) or 8 x 3 of 80 x 90 (two): the same frame size, the two sweep shapes
+std::vector<char> SfPanel(bool twoSlices) { return twoSlices ? FaldSynthPanel(8, 3, 80, 90, 1.3f, 0.9f) : FaldSynthPanel(8, 6, 80, 45, 1.3f, 0.9f); }
+const char* SfLattice(bool twoSlices) { return twoSlices ? "8x3 two slices" : "8x6 one slice"; }
+void SfU(std::vector<char>& b, size_t word, uint32_t v) { std::memcpy(b.data() + word * 4, &v, 4); }
+void SfF(std::vector<char>& b, size_t word, float v) { std::memcpy(b.data() + word * 4, &v, 4); }
+// The LIT-or-MEAN black-frame boost with a step for every zone count these frames reach (+ a margin): a single zone whose
+// flag differs moves B_true, so the count the fused sweep keeps by + (new - old) is in the picture. Lit above 300 nits: from
+// the halved frame on, lights stand above that before Balance and below it after (the CPU emulation's counts on the word's
+// present: 23 zones unbalanced and 19 balanced of the 8 x 6, 10 and 7 of the 8 x 3).
+void SfAddBoost(std::vector<char>& b, bool twoSlices) {
+    SfU(b, 48, 24u); SfF(b, 49, 300.0f); SfF(b, 50, 0.0f); SfF(b, 51, 1.0f); SfF(b, 52, 0.5f);
+    SfU(b, 53, 1u); SfF(b, 54, 0.62f); SfF(b, 55, 1.0f);
+    for (uint32_t i = 0; i < 24u; i++) {
+        SfF(b, 56 + 2 * i, (float)(twoSlices ? i : 16u + i) / (twoSlices ? 24.0f : 48.0f));
+        SfF(b, 57 + 2 * i, 1.6f - 0.02f * (float)i);
+    }
+}
+void SfAddCtxPow(std::vector<char>& b) {             // FLD5 (P10 ctxpow), the values of the case above
+    SfU(b, 0, 0x464C4435u); SfU(b, 42, 1u); SfF(b, 43, 1.9645f); SfF(b, 44, 0.0556f); SfF(b, 45, 0.1539f); SfF(b, 46, 0.05f);
+}
+
+std::vector<unsigned char> SfFlat(float scRGB) {
+    std::vector<unsigned char> f((size_t)kSyW * kSyH * 8u);
+    const uint16_t v = FaldSynthHalf(scRGB), one = FaldSynthHalf(1.0f);
+    const uint16_t px[4] = { v, v, v, one };
+    for (size_t i = 0; i < f.size(); i += 8) std::memcpy(&f[i], px, 8);
+    return f;
+}
+RECT SfAt(int x, int y, int w = 2, int h = 2) { return RECT{ x, y, x + w, y + h }; }
+float SfPx(const std::vector<unsigned char>& f, int x, int y) {      // the red channel of one pixel, scRGB
+    uint16_t v = 0;
+    const size_t o = ((size_t)y * kSyW + x) * 8u;
+    if (o + 2 <= f.size()) std::memcpy(&v, &f[o], 2);
+    return DirectX::PackedVector::XMConvertHalfToFloat(v);
+}
+// A dark sloping sky with two black areas, one solid block at the right, and lights of 4 - 16 px at 60 - 2000 nits: one
+// coloured, one across a zone border, one in a black zone.
+std::vector<unsigned char> SfNight() {
+    std::vector<unsigned char> f = SfFlat(0.0f);
+    for (int y = 0; y < kSyH; y++)
+        for (int x = 0; x < kSyW; x++) SyPatch(f, SfAt(x, y, 1, 1), FaldSynthHalf(0.003f + 0.04f * (float)(x + 2 * y) / (float)(kSyW + 2 * kSyH)));
+    SyPatch(f, { 320, 225, 640, 270 }, 0);
+    SyPatch(f, { 400, 0, 560, 45 }, 0);
+    SyPatch(f, { 570, 100, 630, 170 }, FaldSynthHalf(5.0f));
+    SyPatch(f, SfAt(96, 202, 4, 4), FaldSynthHalf(25.0f));
+    SyPatch(f, SfAt(300, 40), FaldSynthHalf(12.5f));
+    SyPatch(f, SfAt(170, 100), FaldSynthHalf(7.5f));
+    SyPatch(f, SfAt(30, 30, 3, 3), FaldSynthHalf(0.75f));
+    SyPatch(f, SfAt(238, 134, 4, 3), FaldSynthHalf(10.0f));          // across the zones' border at x 240 (and y 135 of 8 x 6)
+    SyPatch(f, SfAt(350, 250), FaldSynthHalf(12.5f));
+    const uint16_t orange[3] = { FaldSynthHalf(14.0f), FaldSynthHalf(3.0f), FaldSynthHalf(0.5f) };
+    for (int y = 200; y < 202; y++)
+        for (int x = 250; x < 252; x++) std::memcpy(&f[((size_t)y * kSyW + x) * 8u], orange, 6);
+    return f;
+}
+std::vector<unsigned char> SfScaled(const std::vector<unsigned char>& f, float k) {
+    std::vector<unsigned char> o = f;
+    if (k == 1.0f) return o;
+    for (size_t i = 0; i + 1 < o.size(); i += 2) {
+        if ((i / 2) % 4 == 3) continue;                              // alpha untouched
+        uint16_t h; std::memcpy(&h, &o[i], 2);
+        const uint16_t v = FaldSynthHalf(DirectX::PackedVector::XMConvertHalfToFloat(h) * k);
+        std::memcpy(&o[i], &v, 2);
+    }
+    return o;
+}
+struct SfEdit { RECT rc; float value; };
+// the next present: the frame before it with `edits` drawn in, through a pass of `scale`
+void SfNext(std::vector<SfPresent>& list, std::vector<unsigned char>& frame, SfPath path, const std::vector<SfEdit>& edits, const char* what, float scale = 1.0f) {
+    SfPresent p;
+    p.path = path; p.what = what;
+    for (const SfEdit& e : edits) { SyPatch(frame, e.rc, FaldSynthHalf(e.value)); p.rects.push_back(e.rc); }
+    p.composed = frame;
+    p.passed = SfScaled(frame, scale);
+    list.push_back(std::move(p));
+}
+
+// every kind of present once, in an order that leaves each the standing state it needs
+std::vector<SfPresent> SfEveryPath(bool clock) {
+    std::vector<SfPresent> l;
+    std::vector<unsigned char> f = SfNight();
+    SfNext(l, f, SF_FULL, {}, "the first frame, full");
+    if (clock) SfNext(l, f, SF_STILL, {}, "still: the first clock run");
+    SfNext(l, f, SF_PART, { { SfAt(500, 250), 25.0f }, { SfAt(300, 40), 1.0f } }, "two rects: a new light in a black zone, another dims");
+    SfNext(l, f, SF_WORD, { { SfAt(20, 200, 4, 4), 0.0f } }, "a rect, and the pass now halves the whole frame (the word)", 0.5f);
+    SfNext(l, f, SF_HELD, { { { 420, 150, 480, 190 }, 6.0f } }, "held: a new block, the whole frame with the standing fields", 0.5f);
+    SfNext(l, f, SF_FULL, { { SfAt(450, 20), 30.0f } }, "full: another light", 0.5f);
+    // (the hook's next run takes these rects too, all of them grown by 2 x span: no more than half of the 8 x 3 lattice, or it is
+    // a full run)
+    SfNext(l, f, SF_HELD_RECTS, { { { 350, 60, 370, 100 }, 9.0f }, { SfAt(170, 100), 0.01f } }, "held, its rects: a new block, a light goes out", 0.5f);
+    SfNext(l, f, SF_PART, { { SfAt(96, 202, 4, 4), 0.02f } }, "the rects after the held run: a light goes out", 0.5f);
+    return l;
+}
+void SfMatrix(bool twoSlices) {
+    const SyRestore restore;
+    const HkFastRestore fastRestore;
+    const std::vector<SfPresent> presents[2] = { SfEveryPath(false), SfEveryPath(true) };
+    std::vector<SfCase> cases;
+    for (unsigned int coreMode : { FALD_CORE_MODE_C, FALD_CORE_MODE_KC5 })
+        for (int kind = 0; kind < 3; kind++)
+            for (int clock = 0; clock < 2; clock++) {
+                SfCase c;
+                static const char* const kinds[3] = { "FLD4", "FLD4 boost", "FLD5 ctxpow" };
+                c.name = std::string(SfLattice(twoSlices)) + ", core " + FaldCoreModeName(coreMode) + ", " + kinds[kind] + (clock ? ", clock" : "");
+                c.panel = SfPanel(twoSlices);
+                if (kind == 1) SfAddBoost(c.panel, twoSlices);
+                if (kind == 2) SfAddCtxPow(c.panel);
+                c.coreMode = coreMode; c.clock = clock != 0;
+                c.presents = &presents[clock];
+                cases.push_back(std::move(c));
+            }
+    const std::vector<SfResult> res = SfRunAll(cases, SF_KEEP_NONE);
+    // not a comparison of two idle layers: zones act on the first frame, and round 0's second sweep takes those alone
+    for (size_t k = 0; k < cases.size(); k++) {
+        const uint32_t zones = SfZones(cases[k]);
+        for (const SfRun* r : { &res[k].ov[1], &res[k].hk[1] }) {
+            const SfState& s = r->st[0];
+            CHECK_MESSAGE(s.any == 1u, cases[k].name << ": no zone acts on the first frame");
+            CHECK_MESSAGE((s.groups > 0u && s.groups < zones), cases[k].name << ": " << s.groups << " of " << zones << " zones swept balanced");
+            CHECK_MESSAGE(s.groups == s.acts, cases[k].name << ": " << s.groups << " zones swept, " << s.acts << " act");
+        }
+    }
+}
+}  // namespace
+
+TEST_CASE("FALD star fuse: fused equals the separate sweeps on both hosts, every path, zones of one slice (WARP, always on)") { SfMatrix(false); }
+TEST_CASE("FALD star fuse: fused equals the separate sweeps on both hosts, every path, zones of two slices (WARP, always on)") { SfMatrix(true); }
+
+// What the graph is for: a desktop with nothing to balance costs no round-0 sweep beyond S0F's own, and one light costs one
+// zone. On the change-driven path a touched speck zone is swept once even when nothing acts there (S0F leaves its
+// statistic to the list: "pending"), so the count there is the touched speck zones, never the lattice.
+TEST_CASE("FALD star fuse: nothing to balance sweeps no zone, one bright light sweeps its own (WARP, always on)") {
+    const SyRestore restore;
+    const HkFastRestore fastRestore;
+    std::vector<SfPresent> presents;
+    std::vector<unsigned char> flat = SfFlat(0.125f);
+    SfNext(presents, flat, SF_FULL, {}, "a flat 10-nit frame");
+    std::vector<unsigned char> f = SfFlat(0.0125f);
+    for (const RECT& rc : { SfAt(100, 60), SfAt(260, 150), SfAt(420, 200) }) SyPatch(f, rc, FaldSynthHalf(0.5f));
+    SfNext(presents, f, SF_FULL, {}, "three 40-nit specks on 1 nit: all below keepNits");
+    SfNext(presents, f, SF_PART, { { { 590, 10, 620, 40 }, 0.02f } }, "a rect in a zone without a speck");
+    SfNext(presents, f, SF_PART, { { SfAt(100, 60), 0.45f } }, "a rect over one of the dim specks");
+    SfNext(presents, f, SF_FULL, { { SfAt(180, 160), 12.5f } }, "a 1000-nit 2 x 2 light, full");
+    SfNext(presents, f, SF_PART, { { SfAt(180, 160), 0.0125f } }, "the light goes out");
+    SfNext(presents, f, SF_PART, { { SfAt(180, 160), 12.5f } }, "the light comes back");
+    struct Want { uint32_t groups, any; };
+    const Want want[] = { { 0, 0 }, { 0, 0 }, { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 0 }, { 1, 1 } };
+    REQUIRE(presents.size() == sizeof(want) / sizeof(want[0]));
+    std::vector<SfCase> cases;
+    for (int twoSlices = 0; twoSlices < 2; twoSlices++)
+        for (unsigned int coreMode : { FALD_CORE_MODE_C, FALD_CORE_MODE_KC5 }) {
+            SfCase c;
+            c.name = std::string(SfLattice(twoSlices != 0)) + ", core " + FaldCoreModeName(coreMode);
+            c.panel = SfPanel(twoSlices != 0); c.coreMode = coreMode; c.presents = &presents;
+            cases.push_back(std::move(c));
+        }
+    const std::vector<SfResult> res = SfRunAll(cases, SF_KEEP_FUSED);
+    for (size_t k = 0; k < cases.size(); k++) {
+        for (int host = 0; host < 2; host++) {
+            const SfRun& r = host ? res[k].hk[1] : res[k].ov[1];
+            for (size_t i = 0; i < r.st.size(); i++) {
+                const std::string id = cases[k].name + (host ? ", hook: " : ", overlay: ") + presents[i].what;
+                CHECK_MESSAGE(r.st[i].groups == want[i].groups, id << ": round 0's second sweep took " << r.st[i].groups << " zones, expected " << want[i].groups);
+                CHECK_MESSAGE(r.st[i].any == want[i].any, id << ": the gate's word is " << r.st[i].any << ", expected " << want[i].any);
+                CHECK_MESSAGE(r.st[i].acts == want[i].any, id << ": " << r.st[i].acts << " zones act");
+            }
+        }
+        // (the light is pulled, not only listed: out and back it is the same picture, and neither the picture without it)
+        CHECK(res[k].hk[1].out[6] == res[k].hk[1].out[4]);
+        CHECK(res[k].hk[1].out[5] != res[k].hk[1].out[4]);
+        CHECK(res[k].hk[1].out[5] == res[k].hk[1].out[3]);
+    }
+}
+
+// The settings at which a shorter skip rule would be wrong (the list above g_faldStarFuseSource), against the starfield off:
+// evenReach 0 - a flat 1-nit zone's own peak is its target, and between the zone centres that low target reaches a 60-nit
+// speck below its own (a rule on the zone's OWN target or keepNits alone would skip it); even 0 - no pull, but a 4000-nit
+// pixel still comes down to white; strength 0 - no zone acts, the picture is the starfield-off one; nbLo == nbHi - the
+// protection is a step.
+TEST_CASE("FALD star fuse: the settings at the edges of the skip rule, fused equals the separate sweeps (WARP, always on)") {
+    const SyRestore restore;
+    const HkFastRestore fastRestore;
+    std::vector<SfPresent> low, over, night;
+    std::vector<unsigned char> f = SfFlat(0.0125f);
+    SfNext(low, f, SF_FULL, { { SfAt(161, 110), 0.75f } }, "a 60-nit speck beside a flat 1-nit zone");
+    SfNext(low, f, SF_PART, { { SfAt(161, 110), 0.9f } }, "the speck brightens to 72 nits");
+    f = SfFlat(0.0125f);
+    SfNext(over, f, SF_FULL, { { SfAt(200, 110), 50.0f } }, "a 4000-nit speck, white 1000");
+    SfNext(over, f, SF_PART, { { SfAt(200, 110), 40.0f } }, "the speck dims to 3200 nits");
+    f = SfNight();
+    SfNext(night, f, SF_FULL, {}, "the night frame");
+    SfNext(night, f, SF_PART, { { SfAt(300, 40), 10.0f } }, "a light dims");
+    struct Edge { const char* name; const std::vector<SfPresent>* presents; FaldStarfieldSettings fs; bool acts; };
+    std::vector<Edge> edges(4);
+    edges[0] = { "evenReach 0", &low, {}, true };       edges[0].fs.evenReach = 0;
+    edges[1] = { "even 0", &over, {}, true };           edges[1].fs.even = 0.0f;
+    edges[2] = { "strength 0", &night, {}, false };     edges[2].fs.strength = 0.0f;
+    edges[3] = { "nbLo == nbHi", &night, {}, true };    edges[3].fs.nbLo = 0.2f; edges[3].fs.nbHi = 0.2f;
+    struct Layer { bool twoSlices; unsigned int coreMode; };
+    std::vector<SfCase> cases;                       // per layer and edge: the starfield on, then off
+    for (const Layer& l : { Layer{ false, FALD_CORE_MODE_C }, Layer{ false, FALD_CORE_MODE_KC5 }, Layer{ true, FALD_CORE_MODE_KC5 } })
+        for (const Edge& e : edges)
+            for (int star = 1; star >= 0; star--) {
+                SfCase c;
+                c.name = std::string(SfLattice(l.twoSlices)) + ", core " + FaldCoreModeName(l.coreMode) + ", " + e.name + (star ? "" : " (starfield off)");
+                c.panel = SfPanel(l.twoSlices); c.coreMode = l.coreMode; c.star = star != 0; c.fs = e.fs; c.presents = e.presents;
+                cases.push_back(std::move(c));
+            }
+    const std::vector<SfResult> res = SfRunAll(cases, SF_KEEP_FUSED);
+    for (size_t k = 0; k < cases.size(); k += 2) {
+        const Edge& e = edges[(k / 2) % edges.size()];
+        const uint32_t zones = SfZones(cases[k]);
+        for (int host = 0; host < 2; host++) {
+            const SfRun& on = host ? res[k].hk[1] : res[k].ov[1];
+            const SfRun& off = host ? res[k + 1].hk[1] : res[k + 1].ov[1];
+            const std::string id = cases[k].name + (host ? ", hook" : ", overlay");
+            CHECK_MESSAGE(on.st[0].any == (e.acts ? 1u : 0u), id << ": the gate's word is " << on.st[0].any);
+            if (e.acts) CHECK_MESSAGE((on.st[0].groups > 0u && on.st[0].groups < zones), id << ": " << on.st[0].groups << " of " << zones << " zones swept balanced");
+            else CHECK_MESSAGE(on.st[0].groups == 0u, id << ": " << on.st[0].groups << " zones swept balanced");
+            for (size_t i = 0; i < on.out.size(); i++)
+                CHECK_MESSAGE((on.out[i] != off.out[i]) == e.acts, id << ", present " << i << ": the starfield " << (e.acts ? "changed nothing" : "changed the picture"));
+        }
+    }
+}
+
+// Zones that change their kind on the change-driven path: the gate, the list and the standing statistics must follow. Each
+// sequence also runs with every present full: the same pictures.
+TEST_CASE("FALD star fuse: a zone becoming a speck zone, losing its speck, going idle on the change-driven path (WARP, always on)") {
+    const SyRestore restore;
+    const HkFastRestore fastRestore;
+    const RECT light = SfAt(260, 150), block = SfAt(245, 140, 30, 30);
+    std::vector<SfPresent> part;
+    std::vector<unsigned char> f = SfFlat(0.0125f);
+    SfNext(part, f, SF_FULL, { { SfAt(100, 60), 0.5f } }, "one 40-nit speck on 1 nit: idle");
+    SfNext(part, f, SF_PART, { { light, 12.5f } }, "no speck -> a 1000-nit light");
+    SfNext(part, f, SF_PART, { { block, 12.5f } }, "the light grows into a block: no speck zone");
+    SfNext(part, f, SF_PART, { { block, 0.0125f }, { light, 12.5f } }, "the block shrinks to the light");
+    SfNext(part, f, SF_PART, { { light, 0.0125f } }, "the light goes out: idle");
+    std::vector<SfPresent> full = part;
+    for (SfPresent& p : full) p.path = SF_FULL;
+    std::vector<SfCase> cases;                       // per layer: the change-driven path, then every present full
+    for (int twoSlices = 0; twoSlices < 2; twoSlices++)
+        for (unsigned int coreMode : { FALD_CORE_MODE_C, FALD_CORE_MODE_KC5 })
+            for (const std::vector<SfPresent>* l : { &part, &full }) {
+                SfCase c;
+                c.name = std::string(SfLattice(twoSlices != 0)) + ", core " + FaldCoreModeName(coreMode) + (l == &full ? ", all full" : ", change-driven");
+                c.panel = SfPanel(twoSlices != 0); c.coreMode = coreMode; c.presents = l;
+                cases.push_back(std::move(c));
+            }
+    const std::vector<SfResult> res = SfRunAll(cases, SF_KEEP_FUSED);
+    for (size_t k = 0; k < cases.size(); k += 2)
+        for (int host = 0; host < 2; host++) {
+            const SfRun& p = host ? res[k].hk[1] : res[k].ov[1];
+            const SfRun& a = host ? res[k + 1].hk[1] : res[k + 1].ov[1];
+            const std::string id = cases[k].name + (host ? ", hook" : ", overlay");
+            for (size_t i = 0; i < part.size(); i++) {
+                CHECK_MESSAGE(p.out[i] == a.out[i], id << ", present " << i << " (" << part[i].what << "): differs from the full path");
+                CHECK_MESSAGE((p.st[i].any == a.st[i].any && p.st[i].acts == a.st[i].acts), id << ", present " << i << " (" << part[i].what << "): the gate (word "
+                              << p.st[i].any << ", " << p.st[i].acts << " zones) differs from the full path's (word " << a.st[i].any << ", " << a.st[i].acts << " zones)");
+            }
+            CHECK_MESSAGE((p.st[0].any == 0u && p.st[1].any == 1u && p.st[3].any == 1u && p.st[4].any == 0u), id << ": the gate's word went "
+                          << p.st[0].any << " " << p.st[1].any << " " << p.st[2].any << " " << p.st[3].any << " " << p.st[4].any << ", expected 0 1 - 1 0");
+            CHECK_MESSAGE(p.out[4] == p.out[0], id << ": idle again should be the first picture");
+        }
+}
+
+// A plan that moves where nothing is pulled: a 5-nit speck on black grows from 4 to 56 px^2 (its zone's weight falls from 1
+// to 0.95; no LED is driven before or after). The separate sweeps repaint the whole frame for it. The fused graph repaints
+// the rect alone - except in debug view 9, which draws the plan itself: there the whole zone changes colour and the whole
+// frame must be repainted.
+TEST_CASE("FALD star fuse: a plan move that pulls nothing repaints the rect alone, the whole frame in debug view 9 (WARP, always on)") {
+    const SyRestore restore;
+    const HkFastRestore fastRestore;
+    const RECT grown = SfAt(260, 150, 8, 7);
+    std::vector<SfPresent> presents;
+    std::vector<unsigned char> f = SfFlat(0.0f);
+    SfNext(presents, f, SF_FULL, { { SfAt(260, 150), 0.0625f } }, "a 5-nit 2 x 2 speck on black");
+    SfNext(presents, f, SF_PART, { { grown, 0.0625f } }, "it grows to 8 x 7");
+    SfNext(presents, f, SF_FULL, {}, "the same frame in full");
+    std::vector<SfCase> cases;
+    for (int twoSlices = 0; twoSlices < 2; twoSlices++)
+        for (unsigned int coreMode : { FALD_CORE_MODE_C, FALD_CORE_MODE_KC5 })
+            for (unsigned int view : { 0u, 9u }) {
+                SfCase c;
+                c.name = std::string(SfLattice(twoSlices != 0)) + ", core " + FaldCoreModeName(coreMode) + ", view " + std::to_string(view);
+                c.panel = SfPanel(twoSlices != 0); c.coreMode = coreMode; c.debugMode = view; c.presents = &presents;
+                cases.push_back(std::move(c));
+            }
+    auto changedOutside = [&](const std::vector<unsigned char>& a, const std::vector<unsigned char>& b) {
+        size_t n = 0;
+        if (a.size() != b.size() || a.size() != (size_t)kSyW * kSyH * 8u) return n;
+        for (int y = 0; y < kSyH; y++)
+            for (int x = 0; x < kSyW; x++) {
+                if (x >= grown.left && x < grown.right && y >= grown.top && y < grown.bottom) continue;
+                const size_t o = ((size_t)y * kSyW + x) * 8u;
+                if (std::memcmp(&a[o], &b[o], 8) != 0) n++;
+            }
+        return n;
+    };
+    const std::vector<SfResult> res = SfRunAll(cases, SF_KEEP_ALL);
+    for (size_t k = 0; k < cases.size(); k++)
+        for (int host = 0; host < 2; host++)
+            for (int fuse = 0; fuse < 2; fuse++) {
+                const SfRun& r = host ? res[k].hk[fuse] : res[k].ov[fuse];
+                const std::string id = cases[k].name + (host ? ", hook" : ", overlay") + (fuse ? " fused" : " separate sweeps");
+                const bool view9 = cases[k].debugMode == 9u;
+                CHECK_MESSAGE(r.out[1] == r.out[2], id << ": the change-driven present differs from the full one");
+                const size_t moved = changedOutside(r.out[0], r.out[1]);
+                CHECK_MESSAGE((moved > 0) == view9, id << ": " << moved << " pixels changed outside the rect");
+                if (fuse) CHECK_MESSAGE((r.st[1].any == 0u && r.st[1].groups == 1u), id << ": the gate's word " << r.st[1].any << ", "
+                                        << r.st[1].groups << " zones swept (the touched speck zone alone expected)");
+                // (the core off: KC5's own zone statistics move with the speck and may order the repaint themselves)
+                if (cases[k].coreMode == FALD_CORE_MODE_C) {
+                    const uint32_t want = (fuse && !view9) ? 0u : 1u;
+                    CHECK_MESSAGE(r.st[1].pixelInstances == want, id << ": the whole-frame draw has " << r.st[1].pixelInstances << " instances, expected " << want);
+                }
+            }
+}
+
+// Held rects followed by a partial run where the updated plan still has act == 0 (no full-frame repaint):
+// an isolated 1-px star goes 50 -> 130 nits during a held-rects present (drawn with the old 100-nit target),
+// then a partial present updates the plan to 156 nits (act 0 -> 0, drive 0). PixelPass must redraw heldRects too.
+TEST_CASE("FALD star fuse: held rects followed by a partial run repaints the held star (WARP, always on)") {
+    const SyRestore restore;
+    const HkFastRestore fastRestore;
+    const RECT starPx = SfAt(260, 150, 1, 1);
+    std::vector<SfPresent> presents;
+    std::vector<unsigned char> f = SfFlat(0.0f);
+    SfNext(presents, f, SF_FULL, { { starPx, 0.625f } }, "50-nit 1-px star on black");
+    SfNext(presents, f, SF_HELD_RECTS, { { starPx, 1.625f } }, "held rects: star jumps to 130 nits (drawn with old plan)");
+    SfNext(presents, f, SF_PART, {}, "partial settle: plan updates to 156 nits with act=0 and must repaint held rect");
+    SfNext(presents, f, SF_FULL, {}, "the same frame in full");
+    std::vector<SfCase> cases;
+    for (int twoSlices = 0; twoSlices < 2; twoSlices++) {
+        SfCase c;
+        c.name = std::string(SfLattice(twoSlices != 0)) + ", core C";
+        c.panel = SfPanel(twoSlices != 0);
+        c.coreMode = FALD_CORE_MODE_C;
+        c.presents = &presents;
+        cases.push_back(std::move(c));
+    }
+    const std::vector<SfResult> res = SfRunAll(cases, SF_KEEP_ALL);
+    for (size_t k = 0; k < cases.size(); k++)
+        for (int fuse = 0; fuse < 2; fuse++) {
+            const SfRun& hk = res[k].hk[fuse];
+            const std::string id = cases[k].name + (fuse ? ", hook fused" : ", hook separate");
+            CHECK_MESSAGE(hk.out[2] == hk.out[3], id << ": held-rects -> partial differs from full run");
+        }
+}
+// STAR TUNING = AUTO on the two hosts: the overlay resolves the panel file's own settings itself (FaldRunPasses), the hook is
+// handed the resolved numbers in its tuning tail (src/dwm_inject.cpp; the DLL knows nothing of AUTO). The same picture on
+// every path — and not the picture of the stored v1 numbers, on either host.
+TEST_CASE("FALD star AUTO: the overlay's own resolve equals the hook on the host's, every path (WARP, always on)") {
+    const SyRestore restore;
+    const HkFastRestore fastRestore;
+    const std::vector<SfPresent> presents = SfEveryPath(false);
+    std::vector<SfCase> cases;                       // per layer: AUTO, then CUSTOM with the v1 numbers
+    for (int twoSlices = 0; twoSlices < 2; twoSlices++) {
+        const std::vector<char> panel = SfPanel(twoSlices != 0);
+        const FaldStarResolved v = SfResolve(SyPanelFile(panel).path);
+        CHECK(v.areaLo == (twoSlices ? 57.0f : 40.0f));
+        CHECK(v.areaHi == (twoSlices ? 226.0f : 160.0f));
+        CHECK(v.keepNits == 155.0f);
+        CHECK(v.evenReach == 2u);
+        CHECK(v.reach == 1u);
+        CHECK(v.span == (twoSlices ? 15u : 12u));
+        for (unsigned int coreMode : { FALD_CORE_MODE_C, FALD_CORE_MODE_KC5 })
+            for (bool autoTune : { true, false }) {
+                SfCase c;
+                c.name = std::string(SfLattice(twoSlices != 0)) + ", core " + FaldCoreModeName(coreMode) + (autoTune ? ", AUTO" : ", CUSTOM v1");
+                c.panel = panel; c.coreMode = coreMode; c.autoTune = autoTune; c.presents = &presents;
+                cases.push_back(std::move(c));
+            }
+    }
+    const std::vector<SfResult> res = SfRunAll(cases, SF_KEEP_FUSED);
+    for (size_t k = 0; k < cases.size(); k += 2)
+        for (int host = 0; host < 2; host++) {
+            const SfRun& a = host ? res[k].hk[1] : res[k].ov[1];
+            const SfRun& v1 = host ? res[k + 1].hk[1] : res[k + 1].ov[1];
+            CHECK_MESSAGE(a.st[0].any == 1u, cases[k].name << (host ? ", hook" : ", overlay") << ": no zone acts on the first frame");
+            for (size_t i = 0; i < presents.size(); i++)
+                CHECK_MESSAGE(a.out[i] != v1.out[i], cases[k].name << (host ? ", hook" : ", overlay") << ", present " << i << " (" << presents[i].what
+                              << "): the picture of the v1 numbers: AUTO is not in effect");
+        }
+}
+
+// S0's probe reads the source up to 2 x span px past a zone's border, so a zone's star rule hangs on pixels outside the zone:
+// a partial run must sweep the neighbours within that distance too (the rects grown by 2 x FaldStarSpan(areaHi), FaldTouchedZones
+// inflatePx). Each step edits ONLY the far side of a zone border: the 12-px stub on the near side is a short bright spot (pulled
+// to 160 nits) until its continuation makes it a 30-px line (left alone) and again when that goes; the F line ends 17 px past
+// the border its rect does not touch. Without the grown rects the stubs keep the kind they had. Every present also runs in full.
+// (near solid content the rule would let go by itself: nbLo / nbHi 0.9 / 1 keep that out of it. The seven 40-nit specks hold the
+// target at keepNits. Both lattices have borders at x 160 and 240 and y 90.)
+TEST_CASE("FALD star v2: line ending inside neighbour zone matches full path on partial run (WARP, always on)") {
+    const SyRestore restore;
+    const HkFastRestore fastRestore;
+    const float sky = 0.0125f, lit = 12.5f;          // 1 and 1000 nits
+    std::vector<SfPresent> part;
+    std::vector<unsigned char> f = SfFlat(sky);
+    for (const RECT& rc : { SfAt(40, 20), SfAt(120, 60), SfAt(200, 20), SfAt(360, 60), SfAt(520, 20), SfAt(600, 200), SfAt(280, 250) })
+        SyPatch(f, rc, FaldSynthHalf(0.5f));
+    const RECT hOn = SfAt(240, 110, 18, 1), vOn = SfAt(420, 90, 1, 18), fOn = SfAt(177, 200, 5, 1);   // beyond the borders x 240, y 90, x 160
+    SfNext(part, f, SF_FULL, { { SfAt(228, 110, 12, 1), lit }, { SfAt(420, 78, 1, 12), lit }, { SfAt(156, 200, 21, 1), lit } },
+           "two 12-px stubs up to a border, a 21-px line across one");
+    SfNext(part, f, SF_PART, { { hOn, lit } }, "the horizontal stub goes on in the next zone: a line");
+    SfNext(part, f, SF_PART, { { vOn, lit } }, "the vertical one too");
+    SfNext(part, f, SF_PART, { { fOn, lit } }, "the line across the border grows, 17 px from it");
+    SfNext(part, f, SF_PART, { { hOn, sky } }, "the horizontal line ends at the border again");
+    SfNext(part, f, SF_PART, { { vOn, sky } }, "the vertical one too");
+    SfNext(part, f, SF_PART, { { fOn, sky } }, "the third is 21 px again");
+    const uint32_t acts[] = { 4, 3, 2, 0, 1, 2, 4 };   // zones Balance can change (the CPU emulation's): each stub's, the third line's two
+    REQUIRE(part.size() == sizeof(acts) / sizeof(acts[0]));
+    std::vector<SfPresent> full = part;
+    for (SfPresent& p : full) p.path = SF_FULL;
+    std::vector<SfCase> cases;                       // per layer: the change-driven path, then every present full
+    for (int twoSlices = 0; twoSlices < 2; twoSlices++)
+        for (unsigned int coreMode : { FALD_CORE_MODE_C, FALD_CORE_MODE_KC5 })
+            for (const std::vector<SfPresent>* l : { &part, &full }) {
+                SfCase c;
+                c.name = std::string(SfLattice(twoSlices != 0)) + ", core " + FaldCoreModeName(coreMode) + (l == &full ? ", all full" : ", change-driven");
+                c.panel = SfPanel(twoSlices != 0); c.coreMode = coreMode; c.presents = l;
+                c.fs.nbLo = 0.9f; c.fs.nbHi = 1.0f;
+                cases.push_back(std::move(c));
+            }
+    const std::vector<SfResult> res = SfRunAll(cases, SF_KEEP_FUSED);
+    for (size_t k = 0; k < cases.size(); k += 2)
+        for (int host = 0; host < 2; host++) {
+            const SfRun& p = host ? res[k].hk[1] : res[k].ov[1];
+            const SfRun& a = host ? res[k + 1].hk[1] : res[k + 1].ov[1];
+            const std::string id = cases[k].name + (host ? ", hook" : ", overlay");
+            for (size_t i = 0; i < part.size(); i++) {
+                CHECK_MESSAGE(p.out[i] == a.out[i], id << ", present " << i << " (" << part[i].what << "): differs from the full path");
+                CHECK_MESSAGE(p.st[i].acts == acts[i], id << ", present " << i << " (" << part[i].what << "): " << p.st[i].acts << " zones act, expected " << acts[i]);
+                CHECK_MESSAGE(a.st[i].acts == acts[i], id << ", present " << i << " in full (" << part[i].what << "): " << a.st[i].acts << " zones act, expected " << acts[i]);
+            }
+            // what moved lies outside the rects: the stubs, pulled / left alone / pulled (off 1000 nits: 12.5)
+            const struct { int x, y; size_t on, off; const char* what; } stubs[2] = { { 230, 110, 1, 4, "horizontal" }, { 420, 80, 2, 5, "vertical" } };
+            for (const auto& s : stubs) {
+                const float before = SfPx(p.out[s.on - 1], s.x, s.y), line = SfPx(p.out[s.on], s.x, s.y), after = SfPx(p.out[s.off], s.x, s.y);
+                CHECK_MESSAGE(line > 12.0f, id << ": the " << s.what << " line is not left alone: " << line);
+                CHECK_MESSAGE((before < 0.5f * line && after < 0.5f * line), id << ": the " << s.what << " stub " << before << " -> " << line << " -> " << after);
+            }
+        }
+}
+
+// A 1-px line crosses zones as a small lit area (80 px^2 of a zone 80 px wide) and is no star: untouched, the picture bit for
+// bit that of the starfield off. A lone 2 x 2 star beside it is pulled and leaves the lines where they were. AUTO and CUSTOM.
+TEST_CASE("FALD star v2: a 1-px line is left alone while a lone star is pulled (WARP, always on)") {
+    const SyRestore restore;
+    const HkFastRestore fastRestore;
+    const float lit = 12.5f;                         // 1000 nits = the panel's white, on a 1-nit sky
+    const int hx0 = 90, hx1 = 251, hy = 110, vx = 40, vy0 = 20, vy1 = 101, sx = 520, sy = 110;
+    std::vector<SfPresent> presents;
+    std::vector<unsigned char> f = SfFlat(0.0125f);
+    for (const RECT& rc : { SfAt(120, 60), SfAt(200, 20), SfAt(360, 60), SfAt(600, 200), SfAt(280, 250) }) SyPatch(f, rc, FaldSynthHalf(0.5f));
+    SfNext(presents, f, SF_FULL, { { { hx0, hy, hx1, hy + 1 }, lit }, { { vx, vy0, vx + 1, vy1 }, lit } }, "a horizontal and a vertical 1-px line");
+    SfNext(presents, f, SF_PART, { { SfAt(sx, sy), lit } }, "a 2 x 2 star far from both");
+    std::vector<SfCase> cases;                       // per layer and tuning: the starfield on, then off
+    for (int twoSlices = 0; twoSlices < 2; twoSlices++)
+        for (unsigned int coreMode : { FALD_CORE_MODE_C, FALD_CORE_MODE_KC5 })
+            for (bool autoTune : { false, true })
+                for (int star = 1; star >= 0; star--) {
+                    SfCase c;
+                    c.name = std::string(SfLattice(twoSlices != 0)) + ", core " + FaldCoreModeName(coreMode) + (autoTune ? ", AUTO" : ", CUSTOM v1")
+                           + (star ? "" : " (starfield off)");
+                    c.panel = SfPanel(twoSlices != 0); c.coreMode = coreMode; c.autoTune = autoTune; c.star = star != 0; c.presents = &presents;
+                    cases.push_back(std::move(c));
+                }
+    const std::vector<SfResult> res = SfRunAll(cases, SF_KEEP_FUSED);
+    for (size_t k = 0; k < cases.size(); k += 2)
+        for (int host = 0; host < 2; host++) {
+            const SfRun& on = host ? res[k].hk[1] : res[k].ov[1];
+            const SfRun& off = host ? res[k + 1].hk[1] : res[k + 1].ov[1];
+            const std::string id = cases[k].name + (host ? ", hook" : ", overlay");
+            CHECK_MESSAGE((on.st[0].any == 0u && on.st[0].acts == 0u && on.st[0].groups == 0u), id << ": the lines alone: the gate's word " << on.st[0].any << ", "
+                          << on.st[0].acts << " zones act, " << on.st[0].groups << " swept");
+            CHECK_MESSAGE(on.out[0] == off.out[0], id << ": the starfield changed a picture of lines alone");
+            CHECK_MESSAGE((on.st[1].acts == 1u && on.st[1].groups == 1u), id << ": with the star " << on.st[1].acts << " zones act, " << on.st[1].groups << " swept");
+            float starOn = 0.0f, starOff = 0.0f, lo = 1.0e9f, hi = 0.0f;
+            for (int y = sy; y < sy + 2; y++)
+                for (int x = sx; x < sx + 2; x++) { starOn = (std::max)(starOn, SfPx(on.out[1], x, y)); starOff = (std::max)(starOff, SfPx(off.out[1], x, y)); }
+            auto ratio = [&](int x, int y) {
+                const float r = SfPx(on.out[1], x, y) / SfPx(off.out[1], x, y);
+                lo = (std::min)(lo, r); hi = (std::max)(hi, r);
+            };
+            for (int x = hx0; x < hx1; x++) ratio(x, hy);
+            for (int y = vy0; y < vy1; y++) ratio(vx, y);
+            CHECK_MESSAGE((starOff > 10.0f && starOn < 0.5f * starOff), id << ": the star is " << starOff << " with the starfield off and " << starOn << " with it on");
+            CHECK_MESSAGE((lo > 0.99f && hi < 1.01f), id << ": the lines beside a pulled star are at " << lo << " .. " << hi << " of the starfield off");
+        }
 }
 #endif
 #endif

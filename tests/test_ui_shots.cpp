@@ -412,6 +412,14 @@ ui::Snapshot FakeSnapshot() {
     tm.sourcePeakNits = 4000;
     a.settings.hdrColorCorrection.fald.paramsPath = L"D:/Calibration/DLC/fald/PA32UCXR.bin";
     a.settings.hdrColorCorrection.fald.enabled = true;
+    // STAR TUNING: what AUTO reads of the PA32UCXR's HDR panel file (the snapshot's file check, not run here). The SDR
+    // side has no file: its rows show the numbers AUTO falls back to.
+    FaldStarPanelFacts& star = a.faldStarFacts[1];
+    star.valid = true;
+    star.cols = 48; star.rows = 48;
+    star.latW = 3840; star.latH = 2160;
+    star.halfRing = 2;
+    star.area0 = 1150.0f; star.tmin = 0.00102f; star.white = 1842.0f;
     a.settings.windowsToneMap = WindowsToneMap::Auto;
     a.settings.hdrMHC.reportPeakMax = true;   // Auto with the tone map on: 10000 nits
     a.settings.hdrPath = L"D:\\Calibration\\DLC\\results\\PA32UCXR_HDR\\final_hdr.cube";
@@ -545,10 +553,13 @@ TEST_CASE("ui shots: every theme, page and scale renders offscreen (DLUT_UI_SHOT
         { "faldadd", ui::Page::Pipeline, ui::StageId::Fald, 1, false, -1, -1 },
         { "faldstar", ui::Page::Pipeline, ui::StageId::Fald, 0, false, -1, -1, 1180, 760, 23 },
         { "faldnarrow", ui::Page::Pipeline, ui::StageId::Fald, 0, false, -1, -1, 920, 520, 23 },
+        // 26: shot 23 with STAR TUNING on CUSTOM (REACH and KEEP editable, the user's numbers).
+        { "faldcustom", ui::Page::Pipeline, ui::StageId::Fald, 0, false, -1, -1, 1180, 760, 26 },
+        { "faldcustomnarrow", ui::Page::Pipeline, ui::StageId::Fald, 0, false, -1, -1, 920, 520, 26 },
         // 25: shot 23 on BOOST ZONES with the VIEW list open: under the field, and over it where the window is short.
         { "faldview", ui::Page::Pipeline, ui::StageId::Fald, 0, false, -1, -1, 1180, 760, 25 },
         { "faldviewnarrow", ui::Page::Pipeline, ui::StageId::Fald, 0, false, -1, -1, 920, 520, 25 },
-        // (variants 26-28 were the removed flank fade's governor rows)
+        // (variants 27 and 28 were the removed flank fade's governor rows)
         { "gsedit", ui::Page::Pipeline, ui::StageId::Grayscale, 0, false, -1, -1, 1180, 760, 3 },
         { "gseditsdr", ui::Page::Pipeline, ui::StageId::Grayscale, 1, false, -1, -1, 1180, 760, 4 },
         { "whitelist", ui::Page::Settings, ui::StageId::ToneMap, 0, false, -1, -1, 1180, 760, 5 },
@@ -950,10 +961,15 @@ TEST_CASE("ui shots: every theme, page and scale renders offscreen (DLUT_UI_SHOT
                         snap.hookIdle = true;
                         snap.lastStatus = L"Active (DWM Hook)";
                     }
-                } else if (shot.variant == 23 || shot.variant == 25) {
+                } else if (shot.variant == 23 || shot.variant == 25 || shot.variant == 26) {
                     FaldSettings& f = snap.live[0].settings.hdrColorCorrection.fald;
                     f.star.enabled = true;
                     f.star.targetSigma = 0.5f;
+                    if (shot.variant == 26) {
+                        f.star.autoTune = false;
+                        f.star.evenReach = 4;
+                        f.star.keepNits = 120;
+                    }
                     f.debugMode = shot.variant == 25 ? 8 : 1;   // boost zones (a row near the list's end), the gain map
                     f.temporalMode = 3;
                 }

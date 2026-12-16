@@ -2,7 +2,9 @@
 #include "ui/ui_model.h"
 #include "ui/ui_widgets.h"
 #include "ui/ui_snapshot.h"
+#include "actions/actions.h"   // STAR TUNING
 #include <algorithm>
+#include <string>
 
 // ============================================================================
 // Interface view model (src/ui/ui_model.*): the pixel path a display's pipeline is drawn as.
@@ -461,4 +463,93 @@ TEST_CASE("ui: a FALD panel file's summary names its grid, mode, statistic and o
     const std::wstring missing = std::wstring(tmp) + L"desktoplut_no_such_panel_" + std::to_wstring(GetCurrentProcessId()) + L".bin";
     CHECK(FaldPanelFileRefusal(missing, true, 0, 0, &why, &summary) == DWM_HOOK_FALD_REFUSAL_NO_FILE);
     CHECK(summary.empty());
+}
+
+// ---- STAR TUNING [AUTO | CUSTOM] (act::SetFaldStarAuto, act::FaldStarEffectiveOf) ---------------------------------
+
+namespace {
+// A 16 x 9 zone TV: AUTO resolves to 160 / 640 px^2, reach 2, REACH 2, KEEP 110 nits, span 25 px.
+FaldStarPanelFacts TvFacts() {
+    FaldStarPanelFacts f;
+    f.valid = true;
+    f.cols = 16; f.rows = 9; f.latW = 3840; f.latH = 2160;
+    f.halfRing = 2;
+    f.area0 = 18000.0f; f.tmin = 0.002f; f.white = 300.0f;
+    return f;
+}
+bool StoredAre(const FaldStarfieldSettings& s, float lo, float hi, unsigned reach, unsigned even, float keep) {
+    return s.areaLo == lo && s.areaHi == hi && s.reach == reach && s.evenReach == even && s.keepNits == keep;
+}
+}  // namespace
+
+TEST_CASE("STAR TUNING: the first switch to CUSTOM starts from the AUTO numbers, the user's own are never overwritten") {
+    const FaldStarPanelFacts tv = TvFacts();
+    FaldSettings f;
+    REQUIRE(f.star.autoTune);                                    // the default
+    f.star.even = 0.6f; f.star.targetSigma = 1.5f; f.star.enabled = true;
+
+    CHECK_FALSE(act::SetFaldStarAuto(f, true, tv));              // the same value: no edit, nothing stored
+    CHECK(StoredAre(f.star, 40, 160, 2, 8, 100));
+
+    CHECK(act::SetFaldStarAuto(f, false, tv));
+    CHECK_FALSE(f.star.autoTune);
+    CHECK(StoredAre(f.star, 160, 640, 2, 2, 110));               // what AUTO had on screen
+    CHECK(f.star.even == 0.6f); CHECK(f.star.targetSigma == 1.5f); CHECK(f.star.enabled);   // the rest is not AUTO's
+    CHECK_FALSE(act::SetFaldStarAuto(f, false, tv));
+
+    // back to AUTO and to CUSTOM again: the numbers are the user's now (even another panel file's AUTO leaves them)
+    f.star.keepNits = 300.0f;
+    CHECK(act::SetFaldStarAuto(f, true, tv));
+    CHECK(StoredAre(f.star, 160, 640, 2, 2, 300));
+    FaldStarPanelFacts other = tv;
+    other.cols = 96; other.rows = 54; other.area0 = 300.0f;
+    CHECK(act::SetFaldStarAuto(f, false, other));
+    CHECK(StoredAre(f.star, 160, 640, 2, 2, 300));
+
+    // one number moved from the old defaults is enough to be the user's
+    FaldSettings moved;
+    moved.star.evenReach = 5;
+    CHECK(act::SetFaldStarAuto(moved, false, tv));
+    CHECK(StoredAre(moved.star, 40, 160, 2, 5, 100));
+
+    // no usable panel file: AUTO ran on the old defaults, CUSTOM starts there
+    FaldSettings none;
+    CHECK(act::SetFaldStarAuto(none, false, FaldStarPanelFacts{}));
+    CHECK_FALSE(none.star.autoTune);
+    CHECK(StoredAre(none.star, 40, 160, 2, 8, 100));
+}
+
+TEST_CASE("STAR TUNING: switching to CUSTOM never moves the numbers in effect") {
+    for (const FaldStarPanelFacts& facts : { TvFacts(), FaldStarPanelFacts{} }) {
+        FaldSettings f;
+        const act::FaldStarEffective before = act::FaldStarEffectiveOf(f.star, facts);
+        CHECK(std::string(before.source) == (facts.valid ? "auto" : "fallback"));
+        REQUIRE(act::SetFaldStarAuto(f, false, facts));
+        const act::FaldStarEffective after = act::FaldStarEffectiveOf(f.star, facts);
+        CHECK(std::string(after.source) == "custom");
+        CHECK(after.v.areaLo == before.v.areaLo); CHECK(after.v.areaHi == before.v.areaHi);
+        CHECK(after.v.reach == before.v.reach); CHECK(after.v.evenReach == before.v.evenReach);
+        CHECK(after.v.keepNits == before.v.keepNits); CHECK(after.v.span == before.v.span);
+    }
+}
+
+TEST_CASE("STAR TUNING: the numbers in effect — AUTO ignores the stored ones, CUSTOM shows them as the layer clamps them") {
+    FaldStarfieldSettings s;
+    s.areaLo = 30.0f; s.areaHi = 107.0f; s.reach = 3; s.evenReach = 5; s.keepNits = 250.0f;
+    act::FaldStarEffective e = act::FaldStarEffectiveOf(s, TvFacts());
+    CHECK(std::string(e.source) == "auto");
+    CHECK(e.v.areaLo == 160.0f); CHECK(e.v.areaHi == 640.0f); CHECK(e.v.reach == 2u); CHECK(e.v.evenReach == 2u);
+    CHECK(e.v.keepNits == 110.0f); CHECK(e.v.span == 25u);
+    e = act::FaldStarEffectiveOf(s, FaldStarPanelFacts{});
+    CHECK(std::string(e.source) == "fallback");
+    CHECK(FaldStarIsV1Defaults(e.v.keepNits, e.v.evenReach, e.v.areaLo, e.v.areaHi, e.v.reach)); CHECK(e.v.span == 12u);
+    s.autoTune = false;
+    e = act::FaldStarEffectiveOf(s, TvFacts());                  // CUSTOM: the panel file has no say
+    CHECK(std::string(e.source) == "custom");
+    CHECK(e.v.areaLo == 30.0f); CHECK(e.v.areaHi == 107.0f); CHECK(e.v.reach == 3u); CHECK(e.v.evenReach == 5u);
+    CHECK(e.v.keepNits == 250.0f); CHECK(e.v.span == 10u);
+    s.areaHi = 10.0f; s.evenReach = 99; s.keepNits = -1.0f;      // out of range: clamped, and the span follows
+    e = act::FaldStarEffectiveOf(s, TvFacts());
+    CHECK(e.v.areaHi == 30.0f); CHECK(e.v.evenReach == FALD_STAR_EVEN_REACH_MAX); CHECK(e.v.keepNits == 0.0f);
+    CHECK(e.v.span == 5u);
 }
