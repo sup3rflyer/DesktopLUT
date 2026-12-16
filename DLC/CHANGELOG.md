@@ -3,6 +3,28 @@
 DLC (DesktopLUT Calibrator) — an LLM-steered display-calibration harness for
 DesktopLUT (MHC ICC + 3D LUT). Notable changes, newest first.
 
+## v3.2.0 — shipped with DesktopLUT v3.2.0
+
+### Added
+- **Built-in 3-page visual PDF calibration report generator**: summarizes calibration targets, grayscale/color
+  verification, and panel measurements into a self-contained report.
+- **Emissive / OLED panel-class pipeline & multi-panel profiling**: panel-class schema, native emissive
+  measurement policy (dark-floor neutral axis, measured jump dwell, run timing report), sustained HDR peak
+  recording during `characterize`, and `windows.query_monitors` refresh-rate / EDID / DXGI luminance reporting.
+- **Per-display CCSS probe-match from native patches**: builds native spectrometer + colorimeter `.ti3`
+  corrections via `ccxxmake -f` and stages them in the run directory until the build decision completes.
+- **`build_preview` live evidence & rescoring**: dashboard rescoring on header updates and live `build_preview`
+  charts/readouts rendered directly in DesktopLUT's DLC tab.
+- **FALD starfield & FLD5 `ctxpow` profiling**: GPU emulator & starfield verification aligned with DesktopLUT's
+  fused star graph and `ctxpow` zone-statistic pipeline.
+
+### Fixed
+- **Thermal preheat & settle**: warm panels are no longer soaked into a saw-tooth, cold panels soak properly
+  when the cold channel is the peak, and mid-stage re-warm stays able to heat.
+- **Native measurement & rollback hardening**: `build-correction` cleanly returns the display, `calibration.exit`
+  rejects unknown parameters before mutating state, `ccxxmake` settle survives pauses, and IPC contract /
+  subprocess timeout / rollback guards were hardened across the pipeline.
+
 ## v3.1.0 — shipped with DesktopLUT v3.1.0
 
 ### Added
