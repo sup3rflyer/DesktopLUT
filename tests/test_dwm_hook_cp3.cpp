@@ -715,3 +715,50 @@ TEST_CASE("CP3 selective: DwmHookConfigWantsFaldKicker, FaldKickDecide, and Sele
         CHECK(tailKept[1].left == 3840);
     }
 }
+
+TEST_CASE("CP3 selective: DwmHookSelectiveIFlipOverlaysEnabled per-monitor OverlaysEnabled policy under OverlayTestMode=5") {
+    // Three-display setup matching a calibrated primary (0,0), a VRR-passthrough calibrated display (-3840,0),
+    // and an uncalibrated secondary (3840,0).
+    DwmHookSelectivePolicyRow rows[3] = {};
+    rows[0].policyFlags = DWM_HOOK_POLICY_NEEDS_COMPOSITION;
+    rows[0].left = 0;     rows[0].top = 0;
+    rows[1].policyFlags = DWM_HOOK_POLICY_NEEDS_COMPOSITION | DWM_HOOK_POLICY_VRR_PASSTHROUGH;
+    rows[1].left = -3840; rows[1].top = 0;
+    rows[2].policyFlags = 0u;
+    rows[2].left = 3840;  rows[2].top = 0;
+
+    // With OverlayTestMode == 5 active, original OverlaysEnabled() returns FALSE on every display.
+    // 1. Calibrated display (0,0): must force TRUE to disable 25H2's single-plane full-monitor bypass
+    //    (otherwise fullscreen apps like mpv escape into m_overlayPlanes[0] and trigger the OTM debug tint).
+    const bool refCal = DwmHookSelectiveRefuseByPos(rows, 3, /*posAuthoritative=*/true, 0, 0);
+    CHECK(refCal);
+    CHECK(DwmHookSelectiveIFlipOverlaysEnabled(/*overlayTestModePatched=*/true, refCal, /*origRes=*/false));
+
+    // 2. VRR-passthrough display (-3840,0): must pass through origRes (FALSE) so AddPotentialOverlayCandidate
+    //    stays on Path 1 (CDirectFlipInfo -> vt[36]) for native Independent Flip / G-SYNC VRR.
+    const bool refVrr = DwmHookSelectiveRefuseByPos(rows, 3, /*posAuthoritative=*/true, -3840, 0);
+    CHECK_FALSE(refVrr);
+    CHECK_FALSE(DwmHookSelectiveIFlipOverlaysEnabled(/*overlayTestModePatched=*/true, refVrr, /*origRes=*/false));
+
+    // 3. Uncalibrated display (3840,0): also passes through origRes (FALSE).
+    const bool refUncal = DwmHookSelectiveRefuseByPos(rows, 3, /*posAuthoritative=*/true, 3840, 0);
+    CHECK_FALSE(refUncal);
+    CHECK_FALSE(DwmHookSelectiveIFlipOverlaysEnabled(/*overlayTestModePatched=*/true, refUncal, /*origRes=*/false));
+
+    // 4. Unknown / non-authoritative routing fails closed to TRUE whenever any display needs composition,
+    //    and passes through origRes (FALSE) when no display needs composition.
+    const bool refUnknown = DwmHookSelectiveRefuseByPos(rows, 3, /*posAuthoritative=*/false, 3840, 0);
+    CHECK(refUnknown);
+    CHECK(DwmHookSelectiveIFlipOverlaysEnabled(/*overlayTestModePatched=*/true, refUnknown, /*origRes=*/false));
+
+    const DwmHookSelectivePolicyRow uncalOnly[1] = { rows[2] };
+    const bool refUncalOnly = DwmHookSelectiveRefuseByPos(uncalOnly, 1, /*posAuthoritative=*/false, 3840, 0);
+    CHECK_FALSE(refUncalOnly);
+    CHECK_FALSE(DwmHookSelectiveIFlipOverlaysEnabled(/*overlayTestModePatched=*/true, refUncalOnly, /*origRes=*/false));
+
+    // 5. Safety guard: when OverlayTestMode == 5 is NOT active, NEVER force TRUE (passes through origRes).
+    CHECK_FALSE(DwmHookSelectiveIFlipOverlaysEnabled(/*overlayTestModePatched=*/false, /*refuseDirectFlip=*/true, /*origRes=*/false));
+    CHECK(DwmHookSelectiveIFlipOverlaysEnabled(/*overlayTestModePatched=*/false, /*refuseDirectFlip=*/true, /*origRes=*/true));
+    CHECK_FALSE(DwmHookSelectiveIFlipOverlaysEnabled(/*overlayTestModePatched=*/false, /*refuseDirectFlip=*/false, /*origRes=*/false));
+    CHECK(DwmHookSelectiveIFlipOverlaysEnabled(/*overlayTestModePatched=*/false, /*refuseDirectFlip=*/false, /*origRes=*/true));
+}

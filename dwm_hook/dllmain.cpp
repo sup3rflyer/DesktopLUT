@@ -480,6 +480,7 @@ static size_t g_selectiveMpoThunkSize = 0;
 static PRUNTIME_FUNCTION g_selectiveMpoRtFn = NULL;
 #endif
 static std::atomic<CheckIFlipSupport_t> g_selectiveMpoOrig{ NULL };
+static std::atomic<bool> g_selectiveOverlaysOtmActive{ false };
 static bool g_selectiveMpoActive = false;
 
 // CP3 S1: the loaded dwmcore.dll's own identity (RSDS GUID / age / SizeOfImage, read at attach) and whether it is the
@@ -740,6 +741,63 @@ extern "C" bool __fastcall SelectiveOverlaysEnabled_Helper(void* cOverlayContext
 	return block ? false : origRes;
 }
 
+// Invoked ONLY through g_selectiveMpoThunk (which preserves RCX, RDX, R8..R11, XMM0..XMM5 for PGO/IPA callers).
+// Selective iFlip on Windows 11 25H2 (OverlayTestMode == 5, DisableIndependentFlip == 0, non-Selective-MPO):
+// Leaving OverlaysEnabled() original (FALSE under OverlayTestMode == 5) activates 25H2's single-plane full-monitor
+// bypass (AddPotentialOverlayCandidate / CheckAndApplyOverlayConfig), which ignores IsCandidateDirectFlipCompatible ==
+// FALSE and m_planeCaps == 1, promotes unoccluded fullscreen windows (e.g. mpv) into m_overlayPlanes[0], paints the
+// OverlayTestMode >= 1 debug tint into the primary back buffer (causing a ~480 ms FALD LED-lag settle-kick loop), and
+// enables Independent Flip directly via m_fDisableIndependentFlip == 0 without calling vt[36].
+// Returning TRUE for contexts that need composition (while OverlayTestMode == 5 keeps RGB/YUV plane caps at 0) rejects
+// every overlay plane identically to 4ode; returning origRes (FALSE) for uncalibrated / VRR-passthrough / protected
+// contexts keeps Path 1 (CDirectFlipInfo -> vt[36]) active for native Independent Flip / G-SYNC VRR with zero tint.
+extern "C" bool __fastcall SelectiveIFlipOverlaysEnabled_Helper(void* cOverlayContext) noexcept
+{
+	DwmHookCallScope _callScope(g_hookCalls);
+	CheckIFlipSupport_t origFn = g_selectiveMpoOrig.load(std::memory_order_acquire);
+	const bool origRes = origFn ? CallMinHookTrampoline(origFn, cOverlayContext) : false;
+	if (!g_hooksInstalled.load(std::memory_order_acquire))
+		return origRes;
+	const bool otmActive = g_selectiveOverlaysOtmActive.load(std::memory_order_acquire);
+	const bool refuse = otmActive && SelectiveContextRefusesDirectFlip(cOverlayContext);
+	if (!g_hooksInstalled.load(std::memory_order_acquire))
+		return origRes;
+	return DwmHookSelectiveIFlipOverlaysEnabled(otmActive, refuse, origRes);
+}
+
+#if defined(_M_X64)
+static bool InstallIpaSafeOverlaysEnabledHook(void* targetFn, const void* helperFn)
+{
+	if (!targetFn || !helperFn) return false;
+	uint8_t* thunk = (uint8_t*)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+	if (!thunk) return false;
+	const size_t thunkLen = EmitRegisterPreservingBoolThunk(thunk, 4096, helperFn);
+	PRUNTIME_FUNCTION rtFn = (PRUNTIME_FUNCTION)DwmHookWriteBoolThunkUnwindTable(thunk, 4096, thunkLen);
+	DWORD oldProt = 0;
+	if (thunkLen == 0 || !VirtualProtect(thunk, 4096, PAGE_EXECUTE_READ, &oldProt)) {
+		VirtualFree(thunk, 0, MEM_RELEASE);
+		return false;
+	}
+	FlushInstructionCache(GetCurrentProcess(), thunk, thunkLen);
+	if (rtFn) {
+		if (!RtlAddFunctionTable(rtFn, 1, (DWORD64)thunk)) rtFn = NULL;
+	}
+	CheckIFlipSupport_t origOv = NULL;
+	const MH_STATUS mh = HookCreateTracked((PVOID)targetFn, (PVOID)thunk, (PVOID*)&origOv);
+	if (mh != MH_OK || !origOv) {
+		if (mh == MH_OK) (MH_RemoveHook)((PVOID)targetFn);
+		if (rtFn) RtlDeleteFunctionTable(rtFn);
+		VirtualFree(thunk, 0, MEM_RELEASE);
+		return false;
+	}
+	g_selectiveMpoOrig.store(origOv, std::memory_order_release);
+	g_selectiveMpoThunk = thunk;
+	g_selectiveMpoThunkSize = thunkLen;
+	g_selectiveMpoRtFn = rtFn;
+	return true;
+}
+#endif
+
 // No-destructor SEH wrapper around DwmHookReadLoadedModuleIdentity.
 static bool ReadLoadedModuleIdentitySeh(const unsigned char* base, size_t mappedSize,
                                         size_t* outSizeOfImage, uint8_t outGuid[16], uint32_t* outAge)
@@ -890,6 +948,7 @@ static bool RestoreSelectiveIFlipVtableHooks()
 static bool RestorePatchesAndDisableHooks()
 {
 	g_hooksInstalled.store(false, std::memory_order_release);
+	g_selectiveOverlaysOtmActive.store(false, std::memory_order_release);
 	const bool vtablesOk = RestoreSelectiveIFlipVtableHooks();
 	if (g_overlayTestModePatched && g_pOverlayTestMode != NULL) {
 		__try { *g_pOverlayTestMode = g_savedOverlayTestMode; }
@@ -2639,6 +2698,7 @@ static bool AttachWorkerBody(bool& keepLoaded)
 				                              ((globalFlags & DWM_HOOK_GLOBAL_SELECTIVE_MPO) != 0) &&
 				                              (COverlayContext_OverlaysEnabled_orig != NULL);
 				bool selectiveIFlipInstalled = false;
+				bool selectiveIFlipOverlaysHooked = false;
 				bool selectiveMpoInstalled = false;
 				bool directFlipHooked = false;   // any DirectFlip / Independent Flip hook created (DWM_HOOK_CAP_COMPOSITION_PATCHES)
 				// CP4: SDR Gamma 2.2 is wanted on this injection when the user opted in OR this dwm.exe still holds spliced
@@ -2652,16 +2712,34 @@ static bool AttachWorkerBody(bool& keepLoaded)
 				if (wantSelectiveIFlip || wantSdrGamma)
 					resLoaded = LoadVerifiedResolution((const unsigned char*)dwmcore, moduleInfo.SizeOfImage, res);
 				if (wantSelectiveIFlip) {
-					if (resLoaded) {
-						selectiveIFlipInstalled = TryInstallSelectiveIFlipVtableHooks(
-							(const unsigned char*)dwmcore, moduleInfo.SizeOfImage, res);
-					}
-					if (!selectiveIFlipInstalled) {
-						log_to_file("Selective iFlip requested but unavailable on this dwmcore build — falling back to global composition");
+					const bool needPerMonOvThunk = !wantSelectiveMpo && g_l4OverlaysEnabledForceTrue;
+					if (needPerMonOvThunk && (COverlayContext_OverlaysEnabled_orig == NULL || g_pOverlayTestMode == NULL || !g_l4OverlayTestMode)) {
+						log_to_file("Selective iFlip: OverlaysEnabled / OverlayTestMode unavailable — falling back to global composition");
+					} else {
+						if (resLoaded) {
+							selectiveIFlipInstalled = TryInstallSelectiveIFlipVtableHooks(
+								(const unsigned char*)dwmcore, moduleInfo.SizeOfImage, res);
+						}
+						if (!selectiveIFlipInstalled) {
+							log_to_file("Selective iFlip requested but unavailable on this dwmcore build — falling back to global composition");
+						} else if (needPerMonOvThunk) {
+#if defined(_M_X64)
+							selectiveIFlipOverlaysHooked = InstallIpaSafeOverlaysEnabledHook(
+								(void*)COverlayContext_OverlaysEnabled_orig, (const void*)&SelectiveIFlipOverlaysEnabled_Helper);
+#endif
+							if (!selectiveIFlipOverlaysHooked) {
+								log_to_file("Selective iFlip: IPA-safe OverlaysEnabled thunk failed — falling back to global composition");
+								if (!RestoreSelectiveIFlipVtableHooks()) {
+									keepLoaded = true;
+									return false;
+								}
+								selectiveIFlipInstalled = false;
+							}
+						}
 					}
 				}
 				// CP3 S5: Selective MPO stays EXPERIMENTAL and OFF by default: only the explicit opt-in
-				// (DWM_HOOK_GLOBAL_SELECTIVE_MPO) together with an installed Selective iFlip installs it (below).
+				// (DWM_HOOK_GLOBAL_SELECTIVE_MPO) together with an installed Selective iFlip installs it.
 				if ((globalFlags & DWM_HOOK_GLOBAL_SELECTIVE_MPO) != 0) {
 					if (!wantSelectiveIFlip)
 						log_to_file("Selective MPO (EXPERIMENTAL opt-in) requested without Selective iFlip — not installed");
@@ -2669,8 +2747,24 @@ static bool AttachWorkerBody(bool& keepLoaded)
 						log_to_file("Selective MPO (EXPERIMENTAL opt-in) requested, but Selective iFlip is not installed — not installed");
 					else if (COverlayContext_OverlaysEnabled_orig == NULL)
 						log_to_file("Selective MPO (EXPERIMENTAL opt-in) requested, but OverlaysEnabled was not found — not installed");
-					else
+					else {
 						log_to_file("Selective MPO (EXPERIMENTAL opt-in, off by default) requested — installing with Selective iFlip");
+#if defined(_M_X64)
+						if (InstallIpaSafeOverlaysEnabledHook(
+								(void*)COverlayContext_OverlaysEnabled_orig, (const void*)&SelectiveOverlaysEnabled_Helper)) {
+							g_selectiveMpoActive = true;
+							selectiveMpoInstalled = true;
+							log_to_file("Selective MPO (EXPERIMENTAL opt-in, off by default): installed IPA-safe OverlaysEnabled thunk (note: OverlayTestMode untouched)");
+						} else {
+							log_to_file("Selective MPO: IPA-safe OverlaysEnabled thunk failed — falling back to global composition");
+							if (!RestoreSelectiveIFlipVtableHooks()) {
+								keepLoaded = true;
+								return false;
+							}
+							selectiveIFlipInstalled = false;
+						}
+#endif
+					}
 				} else if (selectiveIFlipInstalled) {
 					log_to_file("Selective MPO: off (experimental, opt-in only: DWM_HOOK_GLOBAL_SELECTIVE_MPO)");
 				}
@@ -2891,45 +2985,12 @@ static bool AttachWorkerBody(bool& keepLoaded)
 					}
 				}
 
-				if (selectiveIFlipInstalled && wantSelectiveMpo) {
-#if defined(_M_X64)
-					uint8_t* thunk = (uint8_t*)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-					if (thunk) {
-						const size_t thunkLen = EmitRegisterPreservingBoolThunk(
-							thunk, 4096, (const void*)&SelectiveOverlaysEnabled_Helper);
-						PRUNTIME_FUNCTION rtFn = (PRUNTIME_FUNCTION)DwmHookWriteBoolThunkUnwindTable(thunk, 4096, thunkLen);
-						DWORD oldProt = 0;
-						if (thunkLen > 0 && VirtualProtect(thunk, 4096, PAGE_EXECUTE_READ, &oldProt)) {
-							FlushInstructionCache(GetCurrentProcess(), thunk, thunkLen);
-							if (rtFn) {
-								if (!RtlAddFunctionTable(rtFn, 1, (DWORD64)thunk)) rtFn = NULL;
-							}
-							CheckIFlipSupport_t origMpo = NULL;
-							if (HookCreateTracked((PVOID)COverlayContext_OverlaysEnabled_orig, (PVOID)thunk,
-							                      (PVOID*)&origMpo) == MH_OK) {
-								g_selectiveMpoOrig.store(origMpo, std::memory_order_release);
-								g_selectiveMpoThunk = thunk;
-								g_selectiveMpoThunkSize = thunkLen;
-								g_selectiveMpoRtFn = rtFn;
-								g_selectiveMpoActive = true;
-								selectiveMpoInstalled = true;
-								log_to_file("Selective MPO (EXPERIMENTAL opt-in, off by default): installed IPA-safe OverlaysEnabled thunk (note: OverlayTestMode untouched)");
-							} else {
-								if (rtFn) RtlDeleteFunctionTable(rtFn);
-								VirtualFree(thunk, 0, MEM_RELEASE);
-								log_to_file("Selective MPO: MH_CreateHook failed — falling back to OverlayTestMode=5");
-							}
-						} else {
-							VirtualFree(thunk, 0, MEM_RELEASE);
-						}
-					}
-#endif
-				}
-
 				if (hasRenderWork && !selectiveMpoInstalled && g_pOverlayTestMode != NULL && g_hookLevel >= 4 && g_l4OverlayTestMode)
 				{
 					__try { g_savedOverlayTestMode = *g_pOverlayTestMode; *g_pOverlayTestMode = 5; g_overlayTestModePatched = true; }
 					__except (EXCEPTION_EXECUTE_HANDLER) { g_pOverlayTestMode = NULL; }
+					if (g_overlayTestModePatched)
+						g_selectiveOverlaysOtmActive.store(true, std::memory_order_release);
 					LOG_ONLY_ONCE("Forced OverlayTestMode to 5")
 				}
 				else if (hasRenderWork && !selectiveMpoInstalled && g_pOverlayTestMode == NULL) {
@@ -2953,15 +3014,17 @@ static bool AttachWorkerBody(bool& keepLoaded)
 					}
 				}
 
-				// OverlaysEnabled hook: on 25H2+ use inline-patch (MinHook trampoline
-				// crashes on dwmcore.dll >= 26200.8457 unless wrapped in our IPA-safe thunk). On older builds, use MinHook.
-				// IMPORTANT: Never force OverlaysEnabled=TRUE while OverlayTestMode==5 AND Selective iFlip allows live
-				// Independent Flip — that combination triggers DWM's OverlayTestMode=5 debug overlay tint.
+				// OverlaysEnabled hook: on 25H2+ use inline-patch (or our IPA-safe register-preserving thunk for
+				// Selective iFlip / Selective MPO; a plain MinHook detour crashes on dwmcore.dll >= 26200.8457 because
+				// PGO/IPA callers reuse volatile registers across the call). On older builds, use MinHook.
 				if (!hasRenderWork || selectiveMpoInstalled) {
 					// Standalone SDR Gamma 2.2 needs no OverlaysEnabled patch; Selective MPO uses the IPA-safe thunk above.
 				}
+				else if (selectiveIFlipOverlaysHooked) {
+					LOG_ONLY_ONCE("Selective iFlip: OverlayTestMode=5 with IPA-safe per-monitor OverlaysEnabled thunk (TRUE on composed displays, original on passthrough/uncalibrated)")
+				}
 				else if (selectiveIFlipInstalled) {
-					LOG_ONLY_ONCE("Selective iFlip: OverlayTestMode=5 with OverlaysEnabled left original (avoids debug tint while vt[36] gates iFlip per monitor)")
+					LOG_ONLY_ONCE("Selective iFlip: OverlayTestMode=5 with OverlaysEnabled left original (opt-in '4od')")
 				}
 				else if (g_hookLevel >= 5) {
 					// Level 5: force MinHook (diagnostic — known to crash on 25H2+)
@@ -3011,7 +3074,7 @@ static bool AttachWorkerBody(bool& keepLoaded)
 				// What this injection really put in, for the host (DwmHookSdrGammaStatus::hookCaps). Set before a hook can run:
 				// whichever comes first, a present or the publish after MH_EnableHook below, carries it.
 				const bool compositionPatchesInstalled = directFlipHooked || g_overlayTestModePatched ||
-					g_disableIndependentFlipPatched || g_overlaysEnabledPatchAddr != NULL;
+					g_disableIndependentFlipPatched || g_overlaysEnabledPatchAddr != NULL || selectiveIFlipOverlaysHooked;
 				SetDwmHookAttachCaps(DWM_HOOK_CAP_KNOWN |
 					(compositionPatchesInstalled ? DWM_HOOK_CAP_COMPOSITION_PATCHES : 0u) |
 					(selectiveIFlipInstalled ? DWM_HOOK_CAP_SELECTIVE_IFLIP : 0u) |

@@ -131,3 +131,22 @@ inline bool DwmHookSelectiveRefuseByPos(const DwmHookSelectivePolicyRow* rows, i
     if (outWhy) *outWhy = matched ? DWM_HOOK_SELECTIVE_MATCHED : DWM_HOOK_SELECTIVE_UNMATCHED;
     return matched ? matchedNeedsComp : anyNeedsComp;
 }
+
+// Selective iFlip on Windows 11 25H2 (OverlayTestMode == 5, non-Selective-MPO): what COverlayContext::OverlaysEnabled
+// must return for a context whose selective policy decision is `refuseDirectFlip` and whose original OverlaysEnabled()
+// result is `origRes` (FALSE while OverlayTestMode == 5).
+//   - On a context that NEEDS composition (`refuseDirectFlip == true`), returning TRUE while OverlayTestMode == 5
+//     disables 25H2's single-plane full-monitor bypass (AddPotentialOverlayCandidate / CheckAndApplyOverlayConfig),
+//     so DWM checks the plane caps clamped by OverlayTestMode == 5 (0 RGB/YUV planes), rejects every overlay plane,
+//     never paints the OverlayTestMode >= 1 debug tint into the primary back buffer, and keeps fullscreen windows
+//     100% composed (matching 4ode).
+//   - On an uncalibrated / VRR-passthrough / protected context (`refuseDirectFlip == false`), returning `origRes`
+//     (FALSE under OverlayTestMode == 5) keeps AddPotentialOverlayCandidate on Path 1 (CDirectFlipInfo -> vt[36]) for
+//     native Independent Flip / G-SYNC VRR without populating m_overlayPlanes.
+//   - When OverlayTestMode == 5 is NOT active (`overlayTestModePatched == false`), never force TRUE (would permit real
+//     MPO planes on calibrated multi-plane monitors): pass through `origRes`.
+inline bool DwmHookSelectiveIFlipOverlaysEnabled(bool overlayTestModePatched, bool refuseDirectFlip, bool origRes)
+{
+    if (!overlayTestModePatched) return origRes;
+    return refuseDirectFlip ? true : origRes;
+}
